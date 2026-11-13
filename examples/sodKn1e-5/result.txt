@@ -1,0 +1,20 @@
+Sod shock tube, Kn = 1e-5, 200x2 triangular strip (400 cells), t = 0.15
+Reference: tools/compare_sod.py (UGKS reference + exact Euler), area-weighted L1.
+
+case                 steps  particles  rho(exact) u(exact)  p(exact)  T(exact)
+input_wlsq.conf       823       758     1.2639e-2  3.2375e-2 1.1231e-2 1.5692e-2
+input_legacy.conf     822       779     1.1519e-2  2.6714e-2 9.6205e-3 1.4460e-2
+
+case                 rho(UGKS)  u(UGKS)   p(UGKS)  T(UGKS)
+input_wlsq.conf      4.8700e-3 1.8899e-2 6.4691e-3 5.0968e-3
+input_legacy.conf    5.4243e-3 2.2226e-2 7.0562e-3 6.1020e-3
+
+total variation / extrema
+case                 TV(rho)  TV(u)    TV(T)    rho[min,max]      T[min,max]
+input_wlsq.conf      0.89522  1.91824  1.56564  [0.124973,1.000000] [0.609948,1.281521]
+input_legacy.conf    0.91722  1.79761  1.58207  [0.124974,1.000000] [0.601206,1.280785]
+
+conservation drift (wlsq): mass 8.93e-17, energy -7.11e-17
+legacy vs the pre-change reference output/sod_Kn1e-5_000822.csv:
+  max|d rho| 1.2e-7, max|d u| 1.0e-6, max|d T| 6.4e-7
+  -> a different build (Makefile is modified in the tree), not a code-path regression.

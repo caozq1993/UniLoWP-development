@@ -1,0 +1,78 @@
+# ============================================================================
+#  DSMC (SPARTA) reference for the M=5, Kn=1 argon cylinder in cross flow
+#
+#  Same geometry / gas / wall as ../cylinder_M5_Kn0.1: only the freestream
+#  density is reduced by 10x so that lambda_inf = 1.0 m and Kn = lambda/D = 1.
+#
+#  Gas      : monatomic argon, VHS  d_ref = 4.170566e-10 m, omega = 0.81,
+#             T_ref = 273 K  (mu(273 K) = 2.1154e-5 Pa s)
+#  Freestream: rho_inf = 8.5839964e-8 kg/m^3, T_inf = 273 K, U_inf = 1538.6687 m/s
+#             => n_inf = 1.2947201e18 1/m^3, M = 5, lambda_inf = 1.0 m
+#  Geometry : cylinder D = 1 m (R = 0.5 m) centred at the origin,
+#             isothermal diffuse wall T_w = 273 K,
+#             box x in [-4,8] (4D upstream, 8D downstream), y in [-5,5],
+#             0.01 m slab in z (2d, per unit depth physics)
+#  Knudsen  : Kn = lambda_inf / D = 1.0
+#
+#  Grid     : 360 x 300 base cells => h = 0.0333 m = lambda_inf/30
+#             the cells cut by the surface are refined twice more => h = 0.0083 m
+#  Time step: 3e-6 s  (< wall-cell crossing time and < local tau_c)
+#  Particles: per-cell weighting keeps ~20 simulated particles in every cell
+# ============================================================================
+
+# --- gas / freestream -------------------------------------------------------
+variable nden  equal 1.2947201e18        # rho_inf / m_Ar   [1/m^3]
+variable uinf  equal 1538.6687           # [m/s]
+variable tinf  equal 273.0               # [K]
+variable twall equal 273.0               # [K]
+
+# --- resolution / cost ------------------------------------------------------
+variable ppc   equal 20                  # simulated particles per grid cell
+variable fnum  equal (${nden}/${ppc})    # consistent with global weight cell volume
+variable dt    equal 3.0e-6              # [s]
+
+seed                20261111
+dimension           2
+global              gridcut 0.1 comm/sort yes
+
+# --- box, grid, gas ---------------------------------------------------------
+boundary            o o p
+create_box          -4.0013 7.9987 -5.0013 4.9987 -0.005 0.005
+create_grid         360 300 1 block * * *
+
+species             ar.species Ar
+mixture             gas Ar nrho ${nden} vstream ${uinf} 0.0 0.0 temp ${tinf}
+collide             vss all ar_cyl.vss
+
+# --- isothermal diffuse cylinder -------------------------------------------
+read_surf           cylinder_R0.5_180.surf group cyl invert
+surf_collide        1 diffuse ${twall} 1.0
+surf_modify         cyl collide 1
+
+# --- refine the wall cells (h -> h/4) and assign per-cell weights ----------
+adapt_grid          all refine surf cyl 0.005 iterate 2 cells 2 2 1
+global              weight cell volume
+global              fnum ${fnum}
+
+# --- supersonic inflow at xlo, outflow elsewhere ----------------------------
+fix                 ins emit/face gas xlo
+
+create_particles    gas n 0 twopass
+balance_grid        rcb cell
+
+# --- run: transient, then time-averaged wall fluxes ------------------------
+timestep            ${dt}
+stats_style         step cpu np nattempt ncoll maxlevel
+stats               2000
+
+run                 20000
+
+compute             surfq surf cyl all press shx shy ke
+fix                 wq ave/surf cyl 1 1 1 c_surfq[*] ave running
+dump                wall surf cyl 1000 post/wall_kn1.txt id v1x v1y v2x v2y area f_wq[*]
+
+#- one flow-field snapshot at the end
+compute             fld grid all gas nrho u v ke
+dump                field grid all 100000 post/grid_kn1.txt id xc yc c_fld[*]
+
+run                 80000

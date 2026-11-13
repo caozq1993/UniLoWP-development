@@ -1,0 +1,91 @@
+# ============================================================================
+#  DSMC (SPARTA) reference, M=5 Kn=0.1 argon cylinder -- NEAR-BODY REFINED
+#
+#  Same physics / domain / boundary conditions as in.cylinder_dsmc, the only
+#  difference is the grid: instead of refining just the single layer of cells
+#  cut by the surface, the whole near-body region is refined in 3 nested rings
+#  so that the shock layer and the Knudsen layer are also resolved at h < lam.
+#
+#      level 1   360 x 300  h = 0.03333 m = lam_inf/3      whole box
+#      level 2   r < 1.50   h = 0.01667 m = lam_inf/6
+#      level 3   r < 0.90   h = 0.00833 m = lam_inf/12
+#      level 4   r < 0.65   h = 0.00417 m = lam_inf/24
+#
+#  Purpose: test whether the +10..20 % excess of the wall heat flux on the
+#  front half (DSMC 21.3 vs UGKWP 17.86 at the stagnation point) is caused by
+#  the cell-size effect in the compressed shock layer, where the base grid
+#  h = lam_inf/3 is several local mean free paths.
+#
+#  Time step 2e-6 s: a freestream particle crosses 0.00417 m in 2.7e-6 s, so
+#  the smallest cells are still crossed in less than one step.
+# ============================================================================
+
+# --- gas / freestream -------------------------------------------------------
+variable nden  equal 1.2947201e19        # rho_inf / m_Ar   [1/m^3]
+variable uinf  equal 1538.6687           # [m/s]
+variable tinf  equal 273.0               # [K]
+variable twall equal 273.0               # [K]
+
+# --- resolution / cost ------------------------------------------------------
+variable ppc   equal 20                  # simulated particles per grid cell
+variable fnum  equal (${nden}/${ppc})    # consistent with global weight cell volume
+variable dt    equal 2.0e-6              # [s]
+
+seed                20261110
+dimension           2
+#- gridcut left at its default (one ghost layer): the level-4 cells are 4.17 mm
+#- and a particle moves at most 3.1 mm per step, so one layer is enough, and a
+#- larger cutoff cannot be satisfied by the non-clumped partition of the
+#- graded grid (the surf inside/outside marking then aborts).
+global              comm/sort yes
+
+# --- box, graded grid, gas --------------------------------------------------
+boundary            o o p
+#- box origin shifted by 1.3 mm: it keeps every surface vertex off a grid
+#- line, which the surf->grid inside/outside marking requires (a vertex
+#- exactly on a grid point is an ambiguous cell marking and aborts SPARTA).
+create_box          -4.0013 7.9987 -5.0013 4.9987 -0.005 0.005
+
+region              body   cylinder z 0.0 0.0 1.50 -1.0 1.0
+region              nearw  cylinder z 0.0 0.0 0.90 -1.0 1.0
+region              core   cylinder z 0.0 0.0 0.65 -1.0 1.0
+
+create_grid         360 300 1 levels 4                        &
+                    region 2 body  2 2 1                      &
+                    region 3 nearw 2 2 1                      &
+                    region 4 core  2 2 1 inside any
+
+species             ar.species Ar
+mixture             gas Ar nrho ${nden} vstream ${uinf} 0.0 0.0 temp ${tinf}
+collide             vss all ar_cyl.vss
+
+# --- isothermal diffuse cylinder -------------------------------------------
+read_surf           cylinder_R0.5_180.surf group cyl invert
+surf_collide        1 diffuse ${twall} 1.0
+surf_modify         cyl collide 1
+
+global              weight cell volume
+global              fnum ${fnum}
+
+# --- supersonic inflow at xlo, outflow elsewhere ----------------------------
+fix                 ins emit/face gas xlo
+
+create_particles    gas n 0 twopass
+balance_grid        rcb cell
+
+# --- run: transient, then time-averaged wall fluxes ------------------------
+timestep            ${dt}
+stats_style         step cpu np nattempt ncoll maxlevel
+stats               1000
+
+run                 20000
+
+compute             surfq surf cyl all press shx shy ke
+fix                 wq ave/surf cyl 1 1 1 c_surfq[*] ave running
+dump                wall surf cyl 1000 post/wall_refined.txt id v1x v1y v2x v2y area f_wq[*]
+
+#- one flow-field snapshot at the end, for the shock / wake sanity check
+compute             fld grid all gas nrho u v ke
+dump                field grid all 120000 post/grid_refined.txt id xc yc c_fld[*]
+
+run                 100000

@@ -34,6 +34,15 @@ x in [-0.05, 1.85] dp and r < 0.20 dp: the 90 deg corner expansion fan and
 the first wave cell (x = 1.0-1.5 dp) must be resolved on the throat scale
 (../docs/BYKOV2023_DEBUG_ANALYSIS.md section 27).  With h_throat = 0.0035 and G_T = 0.10 the band
 keeps 3.5 um cells and blends into h_axis 0.03 mm at d = 0.27 mm.
+
+h_core (mm, default 0 = off) refines the whole core of the expansion section,
+x in [-0.1, 2.4] dp and r < 0.9 dp, with the same size everywhere in that box
+and a 0.09 mm/mm linear blend back to h_axis over the following 0.31 mm.  The
+axial wave system of the paper's Fig. 3 (density/temperature trough at
+x = 1.2 dp, recovery at 1.7 dp) spans only ~0.5 dp, i.e. 11 cells at the
+50 um base size; h_core = 0.022 mm doubles that and, because it stays coarser
+than the 30 um wall band's first layer (A/perimeter 2.8e-6 m vs 3.4e-6 m),
+leaves dt essentially unchanged.
 """
 import sys
 
@@ -53,6 +62,8 @@ H_AX = float(sys.argv[2]) if len(sys.argv) > 2 else 0.025
 H_FAR = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
 H_WALL = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
 H_THROAT = float(sys.argv[7]) if len(sys.argv) > 7 else 0.0
+H_CORE = float(sys.argv[8]) if len(sys.argv) > 8 else 0.0
+RECOMB = int(sys.argv[9]) if len(sys.argv) > 9 else 2
 R_AX = 0.7          # the axis band keeps H_AX out to this radius
 X_NOZ = LN + LE + 1.0   # the axial growth starts past the jet window
 G_AX = 0.06         # radial growth, mm of size per mm of radius
@@ -131,6 +142,17 @@ if H_THROAT > 0.0:
     hthroat = "%g+%g*min(y,%g)+%g*sqrt(%s)" % (
         H_THROAT, G_FAN_R, T_Y1, G_T, d2)
     size = "min(%s, %s)" % (size, hthroat)
+if H_CORE > 0.0:
+    #- Isotropic refinement box over the expansion-section core.  The clamped
+    #- squared terms give the distance to the box x in [C_X0, C_X1],
+    #- y <= C_Y1, and G_CORE grows the size back to H_AX 0.56 mm outside it.
+    #- The growth is deliberately gentle: a steep ramp puts a kink in the size
+    #- field, and because the prism cut doubles every quad's skewness, a kink
+    #- at x = C_X1 produced slivers with a 6 um altitude that halved dt.
+    C_X0, C_X1, C_Y1, G_CORE = -0.1, 2.4, 0.9, 0.05
+    dx = "max(0,%g-x)+max(0,x-%g)" % (C_X0, C_X1)
+    hcore = "%g+%g*(%s+max(0,y-%g))" % (H_CORE, G_CORE, dx, C_Y1)
+    size = "min(%s, %s)" % (size, hcore)
 fld = gmsh.model.mesh.field.add("MathEval")
 gmsh.model.mesh.field.setString(fld, "F", size)
 gmsh.model.mesh.field.setAsBackgroundMesh(fld)
@@ -142,7 +164,11 @@ gmsh.option.setNumber("Mesh.MeshSizeMax", H_FAR)
 gmsh.option.setNumber("Mesh.RecombineAll", 1)
 #- 2 = "simple full-quad": guarantees an all-quad mesh and stays fast on
 #- meshes of this size (blossom-based full-quad takes minutes here).
-gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 2)
+#- 0 = blossom full-quad: slower, but it is the only recombination that keeps
+#- the corner of a graded size field from collapsing into slivers -- the
+#- prism cut doubles every quad's skewness into one thin triangle, and dt is
+#- set by the thinnest one.
+gmsh.option.setNumber("Mesh.RecombinationAlgorithm", RECOMB)
 gmsh.option.setNumber("Mesh.RecombineOptimizeTopology", 1)
 
 gmsh.model.mesh.generate(2)
