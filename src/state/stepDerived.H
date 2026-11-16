@@ -76,8 +76,9 @@ public:
     bool isVacuum(const ConservedState& state, const PetscInt c) const;
 
     //- Reference state of the flow (inlet state, or the densest initial
-    //- cell).  It never enters the conservation laws; it scales the
-    //- collision-rate floor of under-resolved cells.
+    //- cell), frozen at start-up.  It never enters the conservation laws; it
+    //- is the fixed scale of the EMPTY/GAS threshold
+    //-     vacRho = max(vacuumFloor, vacuumRatio*refRho).
     void setReference(const Real rhoIn, const Real TIn)
     {
         refRho = rhoIn;
@@ -100,9 +101,6 @@ public:
 
     //- Per-cell parcel mass and live-count target from rho, V and eta.
     PetscErrorCode computeParcelResolution(const ConservedState& state);
-
-    //- Collision rate of the reference state, refRho R refT / muRef.
-    Real nuReference() const;
 
     //- Eq.(62): nu = p/mu of an arbitrary conserved state.
     Real nuOfState(const Cons& w) const;

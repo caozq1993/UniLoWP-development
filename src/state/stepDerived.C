@@ -119,7 +119,6 @@ PetscErrorCode StepDerived::updateStepContext
     const Real            time
 )
 {
-    Real rhoMax = 0;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         const Cons& w = state.total[c];
@@ -138,20 +137,18 @@ PetscErrorCode StepDerived::updateStepContext
             static_cast<double>(w.rhoU.y), static_cast<double>(w.rhoU.z),
             static_cast<double>(w.rhoE)
         );
-        if (mesh.owned(c)) rhoMax = std::max(rhoMax, w.rho);
     }
 
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &rhoMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
-    ));
-
-    vacRho = std::max(props.vacuumFloor, props.vacuumRatio*rhoMax);
+    //- The EMPTY/GAS threshold is built from the FIXED reference density, not
+    //- from the instantaneous maximum.  A transient density spike (a start-up
+    //- shock, a bad energy floor) would otherwise raise vacRho by the same
+    //- factor and declare every physical cell of the domain EMPTY.
+    vacRho = std::max(props.vacuumFloor, props.vacuumRatio*refRho);
 
     LOG
     (
-        2, "[solver] step context: rhoMax=%.6e vacRho=%.6e",
-        static_cast<double>(rhoMax), static_cast<double>(vacRho)
+        2, "[solver] step context: rhoRef=%.6e vacRho=%.6e",
+        static_cast<double>(refRho), static_cast<double>(vacRho)
     );
     return PETSC_SUCCESS;
 }
@@ -222,40 +219,30 @@ PetscErrorCode StepDerived::updateNu(const ConservedState& state)
     const Real Tref  = props.Tref;
     const Real omega = props.omega;
 
-    //- Reference collision rate for under-resolved (near-vacuum) cells.
-    //- It is a regularization of the collision model, not a density floor:
-    //- it keeps eta = horizon*nu and A0 = 1-e^{-eta} non-zero, so a cell can
-    //- still exchange mass with its neighbours and refill.
-    const Real nuRef = nuReference();
-
     if (!primRateValid) PetscCall(computeKineticContext(state));
 
-    PetscInt nVac = 0;
+    //- GAS cells carry the true collision frequency nu = p/mu.  An EMPTY cell
+    //- has no pressure signal: it uses nu = 0, so eta = 0, A0 = A1 = 0, the
+    //- wave flux vanishes and the cell is carried by free-molecular parcels
+    //- only (paper Sec. 4.2, Proposition 2).  No reference rate regularises
+    //- it: keeping A0 > 0 there would let a numerically dead cell radiate a
+    //- fictitious Maxwellian into its live neighbours.
+    PetscInt nEmpty = 0;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         if (!mesh.owned(c)) { nu[c] = 0; continue; }
         const Cons& w = state.total[c];
-        const Real rt = w.rho;
+        const Real T = prim[c].T;
 
-        if (!isVacuum(state, c))
+        if (isVacuum(state, c) || !(T > SMALL_) || !(muRef > 0))
         {
-            const Real T = prim[c].T;
-
-            if (T > SMALL_ && muRef > 0)
-            {
-                const Real mu = muRef*std::pow(T/Tref, omega);
-                nu[c] = rt*gas.R*T/mu;
-            }
-            else
-            {
-                nu[c] = nuRef;
-                ++nVac;
-            }
+            nu[c] = 0;
+            ++nEmpty;
         }
         else
         {
-            nu[c] = nuRef;
-            ++nVac;
+            const Real mu = muRef*std::pow(T/Tref, omega);
+            nu[c] = w.rho*gas.R*T/mu;
         }
 
         PetscCheck
@@ -268,7 +255,7 @@ PetscErrorCode StepDerived::updateNu(const ConservedState& state)
 
     LOG
     (
-        2, "[solver] updateNu: vac/T<=0 cells=%d", static_cast<int>(nVac)
+        2, "[solver] updateNu: EMPTY/T<=0 cells=%d", static_cast<int>(nEmpty)
     );
 
     if (debugLevel() >= 2)
@@ -295,7 +282,6 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
     const Real gammaC = gas.gamma();
     const Real Rgas   = gas.R;
     const Real aRef   = std::sqrt(gammaC*Rgas*std::max(props.Tref, Real(1)));
-    const Real nuRef  = nuReference();
 
     if (!primRateValid) PetscCall(computeKineticContext(state));
 
@@ -316,10 +302,12 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
         }
         else
         {
+            //- EMPTY cell: the rate sum still needs a finite acoustic scale
+            //- (function evaluation only), but nu is exactly zero, hence
+            //- eta = 0 and A0 = A1 = 0.
             speed = aRef;
-            nuC   = nuRef;
+            nuC   = 0;
         }
-        if (!(nuC > 0)) nuC = nuRef;
 
         const Real rate = cellRate[c];
         horizon[c] = (rate > VSMALL_)
@@ -400,18 +388,22 @@ PetscErrorCode StepDerived::computeParcelResolution
 
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        //- A cell at or below vacRho still needs a finite weight: the inflow
-        //- sampler and the refill pass read it before the cell has any state.
-        const Real rhoEff = std::max(state.total[c].rho, vacRho);
-        parcelMassCell[c] = rhoEff*mesh.cellVolume[c]/static_cast<Real>(nRef);
+        //- The parcel mass is the cell's own mass per reference parcel.  It is
+        //- NOT floored at vacRho: a floored mass would turn the W -> P
+        //- conversion of an EMPTY cell into a mass injection.
+        parcelMassCell[c] = state.total[c].rho
+                          *mesh.cellVolume[c]/static_cast<Real>(nRef);
 
         //- e^{-eta} is the WPD particle share, so the live count of a cell is
-        //- that share of the N_r reference parcels.
+        //- that share of the N_r reference parcels.  An EMPTY cell has
+        //- eta = 0, hence the free-molecular count N_r: the W -> P conversion
+        //- and the inflow sampler both work with this scale, and the exact
+        //- split/merge keeps the count bounded as parcels drift away.
         const Real em = (eta[c] >= 0 && eta[c] < 40.0)
             ? std::exp(-eta[c]) : Real(0);
         parcelCountTarget[c] = em*static_cast<Real>(nRef);
 
-        if (!mesh.owned(c)) continue;
+        if (!mesh.owned(c) || !(state.total[c].rho > 0)) continue;
         mMin = std::min(mMin, parcelMassCell[c]);
         mMax = std::max(mMax, parcelMassCell[c]);
         nMin = std::min(nMin, parcelCountTarget[c]);
@@ -422,9 +414,11 @@ PetscErrorCode StepDerived::computeParcelResolution
 
     PetscCheck
     (
-        mMin > 0 && std::isfinite(mMin), mesh.comm, PETSC_ERR_FP,
-        "computeParcelResolution: invalid per-cell parcel mass min=%.6e",
-        static_cast<double>(mMin)
+        mMax > 0 && std::isfinite(mMax) && mMin > 0,
+        mesh.comm, PETSC_ERR_FP,
+        "computeParcelResolution: invalid per-cell parcel mass "
+        "min=%.6e max=%.6e",
+        static_cast<double>(mMin), static_cast<double>(mMax)
     );
 
     Real g[4] = {mMin, mMax, nMin, nMax};
@@ -453,12 +447,6 @@ PetscErrorCode StepDerived::computeParcelResolution
         static_cast<double>(g[0]), static_cast<double>(g[1])
     );
     return PETSC_SUCCESS;
-}
-
-Real StepDerived::nuReference() const
-{
-    return (props.muRef > 0 && refRho > 0 && refT > 0)
-        ? refRho*gas.R*refT/props.muRef : Real(0);
 }
 
 Real StepDerived::nuOfState(const Cons& w) const

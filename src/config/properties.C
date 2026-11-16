@@ -1035,12 +1035,10 @@ PetscErrorCode printProperties(const Props& props)
     LOG
     (
         2, "[properties] numerical guards: eIntFloor=%g "
-        "vacRho=max(%.3e, %.3e*rhoMax) refillFrac=%g every=%d",
+        "vacRho=max(%.3e, %.3e*rhoRef)",
         static_cast<double>(eIntFloor),
         static_cast<double>(props.vacuumFloor),
-        static_cast<double>(props.vacuumRatio),
-        static_cast<double>(vacRefillFrac),
-        static_cast<int>(vacRefillEvery)
+        static_cast<double>(props.vacuumRatio)
     );
     LOG
     (

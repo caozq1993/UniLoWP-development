@@ -28,7 +28,8 @@ PetscErrorCode ParticleChannel::sampleSource
     (
         dt, step, derived.eta, derived.nu, derived.alphaSrc,
         derived.dHdtCell, derived.horizonGrad, state.total,
-        derived.target, derived.cgrad, derived.parcelMassCell, initial
+        derived.target, derived.cgrad, derived.parcelMassCell,
+        state.wave, derived.vacRho, initial
     ));
 
     return PETSC_SUCCESS;

@@ -138,6 +138,8 @@ public:
         const std::vector<RelaxTarget>& target,
         const std::vector<CellGrad>&    grad,
         const std::vector<Real>& mParcel,   // per-cell reference parcel mass
+        const std::vector<Cons>& wave,      // U_W = U - U_P (EMPTY source)
+        const Real   vacRho,                // fixed EMPTY/GAS threshold
         const bool   initial
     );
 

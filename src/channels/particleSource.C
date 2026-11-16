@@ -26,6 +26,8 @@ PetscErrorCode ParticleCloud::sampleWPD
     const std::vector<RelaxTarget>& target,
     const std::vector<CellGrad>&    grad,
     const std::vector<Real>& mParcel,
+    const std::vector<Cons>& wave,
+    const Real vacRho,
     const bool initial
 )
 {
@@ -65,14 +67,16 @@ PetscErrorCode ParticleCloud::sampleWPD
         && tot.size() >= static_cast<std::size_t>(nc)
         && target.size() >= static_cast<std::size_t>(nc)
         && grad.size() >= static_cast<std::size_t>(nc)
-        && mParcel.size() >= static_cast<std::size_t>(nc), mesh->comm,
+        && mParcel.size() >= static_cast<std::size_t>(nc)
+        && wave.size() >= static_cast<std::size_t>(nc), mesh->comm,
         PETSC_ERR_ARG_OUTOFRANGE,
         "sampleWPD(%s): inconsistent input sizes eta=%d nu=%d alpha=%d "
-        "tot=%d target=%d grad=%d mParcel=%d cells=%d", mode,
+        "tot=%d target=%d grad=%d mParcel=%d wave=%d cells=%d", mode,
         static_cast<int>(eta.size()), static_cast<int>(nu.size()),
         static_cast<int>(alpha.size()),
         static_cast<int>(tot.size()), static_cast<int>(target.size()),
         static_cast<int>(grad.size()), static_cast<int>(mParcel.size()),
+        static_cast<int>(wave.size()),
         static_cast<int>(nc)
     );
 
@@ -97,6 +101,9 @@ PetscErrorCode ParticleCloud::sampleWPD
     //- per cell, which was a measurable share of the sampling cost.
     std::vector<Vec3> vNew, posNew;
     std::vector<Real> massNew, eiNew;
+
+    //- Gradients of an EMPTY cell: no reconstruction is meaningful there.
+    const CellGrad zeroGrad;
 
     for (PetscInt c = 0; c < nc; ++c)
     {
@@ -133,7 +140,15 @@ PetscErrorCode ParticleCloud::sampleWPD
         //- Eq.(66)-(67): alpha = max(0, 1 - D_t T) is a cell constant here
         //- (evaluated with the cell mean velocity); the initial seed is the
         //- full e^{-eta} Maxwellian, i.e. alpha = 1.
-        const Real alphaC = initial ? Real(1) : alpha[c];
+        //
+        //- EMPTY cell: A0 = 0 (eta = 0) and nu = 0, so the entire residual
+        //- wave mass of the cell is converted to parcels in one batch,
+        //-     dM = max(W.rho, 0) V,   W = U - U_P,
+        //- with the full weight (share = alpha = Pabs = 1).  The cell then has
+        //- W = 0 and is carried by free-molecular parcels, which is exactly
+        //- the discrete vacuum limit of the paper (Sec. 4.2, Proposition 2).
+        const bool empty = !(w.rho > vacRho);
+        const Real alphaC = (initial || empty) ? Real(1) : alpha[c];
         PetscCheck
         (
             alphaC >= 0 && std::isfinite(alphaC),
@@ -141,8 +156,10 @@ PetscErrorCode ParticleCloud::sampleWPD
             "sampleWPD(%s): invalid alpha[%d]=%.6e", mode,
             static_cast<int>(c), static_cast<double>(alphaC)
         );
-        const Real Pabs = initial ? Real(1) : -std::expm1(-dt*nuC);
-        const Real dMstep = alphaC*Pabs*share*w.rho*Vcell;
+        const Real Pabs = (initial || empty) ? Real(1) : -std::expm1(-dt*nuC);
+        const Real dMstep = empty
+            ? std::max(wave[c].rho, Real(0))*Vcell
+            : alphaC*Pabs*share*w.rho*Vcell;
         PetscCheck
         (
             dMstep >= 0 && std::isfinite(dMstep), mesh->comm, PETSC_ERR_FP,
@@ -158,9 +175,10 @@ PetscErrorCode ParticleCloud::sampleWPD
         //- the next step.  The mass itself is still in tot (wave = tot - wp),
         //- so this only delays the wave -> particle transfer, it does not
         //- duplicate mass.
-        const Real dMtotal = dMstep + sourceCarry[c];
+        const Real dMtotal = empty ? dMstep : dMstep + sourceCarry[c];
         if (!(dMtotal > samplingMassFloor))
         {
+            if (empty) { sourceCarry[c] = 0; continue; }
             sourceCarry[c] = dMtotal;
             carryOut += dMtotal;
             continue;
@@ -171,24 +189,46 @@ PetscErrorCode ParticleCloud::sampleWPD
         sourceCarry[c] = 0;
 
         const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
-        PetscCheck
-        (
-            eInt > 0 && std::isfinite(eInt), mesh->comm, PETSC_ERR_FP,
-            "sampleWPD(%s): positive source mass but invalid internal energy "
-            "at cell %d: dM=%.6e rhoE=%.6e eInt=%.6e", mode,
-            static_cast<int>(c), static_cast<double>(dM),
-            static_cast<double>(w.rhoE), static_cast<double>(eInt)
-        );
+        if (!empty)
+        {
+            PetscCheck
+            (
+                eInt > 0 && std::isfinite(eInt), mesh->comm, PETSC_ERR_FP,
+                "sampleWPD(%s): positive source mass but invalid internal "
+                "energy at cell %d: dM=%.6e rhoE=%.6e eInt=%.6e", mode,
+                static_cast<int>(c), static_cast<double>(dM),
+                static_cast<double>(w.rhoE), static_cast<double>(eInt)
+            );
+        }
         //- Unified relaxation target G of this cell (relaxTarget.H).  A
         //- vacuum or non-positive-temperature state is invalid; the cell-mean
         //- Maxwellian is kept then (q = 0, zero gradient, first order).
         const RelaxTarget& tg = target[c];
-        const bool haveT = tg.valid();
+        const bool haveT = !empty && tg.valid();
         const Vec3 Ucell = haveT ? tg.U : w.rhoU/w.rho;
-        const Real Tcell = haveT ? tg.T : 2.0*eInt/(nDOF*w.rho*Rgas);
+        Real Tcell = 0;
+        if (haveT)
+        {
+            Tcell = tg.T;
+        }
+        else if (empty)
+        {
+            //- The EMPTY state carries no usable Maxwellian.  Use its own
+            //- internal energy when it is positive (so the batch carries the
+            //- residual energy too), and fall back to T_ref otherwise.  The
+            //- window is the same flux window used by the wave channel.
+            const Real Tref = std::max(props->Tref, Real(1));
+            Tcell = (eInt > 0 && std::isfinite(eInt))
+                ? 2.0*eInt/(nDOF*w.rho*Rgas) : Tref;
+            Tcell = std::min(std::max(Tcell, 1.0e-2*Tref), 1.0e2*Tref);
+        }
+        else
+        {
+            Tcell = 2.0*eInt/(nDOF*w.rho*Rgas);
+        }
         //- Eq.(4): the heat flux G itself carries is (1-Pr) q, not q.
         const Vec3 qCell = haveT ? tg.gHeatFlux() : Vec3(0, 0, 0);
-        const CellGrad& gcell = grad[c];
+        const CellGrad& gcell = empty ? zeroGrad : grad[c];
         PetscCheck
         (
             Tcell > 0 && std::isfinite(Tcell), mesh->comm, PETSC_ERR_FP,
@@ -358,7 +398,7 @@ PetscErrorCode ParticleCloud::sampleWPD
                 //- cell-mean alpha; alpha_k below shapes the velocity
                 //- distribution that is actually injected.
                 Real alphaNode = 1.0;
-                if (!initial)
+                if (!initial && !empty)
                 {
                     alphaNode = 1.0 - dHdt[c] - (horizonGrad[c] & vNew[i]);
                     if (!(alphaNode > 0) || !std::isfinite(alphaNode))
@@ -449,7 +489,7 @@ PetscErrorCode ParticleCloud::sampleWPD
             //- forces the batch back onto the cell mean and the per-node alpha
             //- has no effect on the injected distribution.
             Vec3 Usrc = Ucell;
-            if (!initial && alphaC > VSMALL_)
+            if (!initial && !empty && alphaC > VSMALL_)
             {
                 Usrc = Ucell - (Rgas*Tcell/alphaC)*horizonGrad[c];
             }
@@ -963,8 +1003,16 @@ PetscErrorCode ParticleCloud::injectInflow
             if (!(massIn > VSMALL_)) continue;
 
             //- Injected parcels use the owner cell's reference parcel mass,
-            //- so the efflux and the influx share one mass scale.
-            const Real mpp = mParcelCell[static_cast<std::size_t>(c)];
+            //- so the efflux and the influx share one mass scale.  An EMPTY
+            //- owner has m_p = rho V/N_r ~ 0 (its density is dead); the
+            //- inflow must still be resolved, so its parcel scale comes from
+            //- the prescribed inflow density over the same cell volume.
+            Real mpp = mParcelCell[static_cast<std::size_t>(c)];
+            if (!(mpp > VSMALL_))
+            {
+                mpp = mpatch.rho*mesh->cellVolume[c]
+                    /static_cast<Real>(props->refParcelsPerCell);
+            }
             if (!(mpp > VSMALL_)) continue;
 
             Rng rng

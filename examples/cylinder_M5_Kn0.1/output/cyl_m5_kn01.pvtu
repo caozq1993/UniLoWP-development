@@ -24,25 +24,5 @@
 <Piece Source="cyl_m5_kn01_rank9.vtu"/>
 <Piece Source="cyl_m5_kn01_rank10.vtu"/>
 <Piece Source="cyl_m5_kn01_rank11.vtu"/>
-<Piece Source="cyl_m5_kn01_rank12.vtu"/>
-<Piece Source="cyl_m5_kn01_rank13.vtu"/>
-<Piece Source="cyl_m5_kn01_rank14.vtu"/>
-<Piece Source="cyl_m5_kn01_rank15.vtu"/>
-<Piece Source="cyl_m5_kn01_rank16.vtu"/>
-<Piece Source="cyl_m5_kn01_rank17.vtu"/>
-<Piece Source="cyl_m5_kn01_rank18.vtu"/>
-<Piece Source="cyl_m5_kn01_rank19.vtu"/>
-<Piece Source="cyl_m5_kn01_rank20.vtu"/>
-<Piece Source="cyl_m5_kn01_rank21.vtu"/>
-<Piece Source="cyl_m5_kn01_rank22.vtu"/>
-<Piece Source="cyl_m5_kn01_rank23.vtu"/>
-<Piece Source="cyl_m5_kn01_rank24.vtu"/>
-<Piece Source="cyl_m5_kn01_rank25.vtu"/>
-<Piece Source="cyl_m5_kn01_rank26.vtu"/>
-<Piece Source="cyl_m5_kn01_rank27.vtu"/>
-<Piece Source="cyl_m5_kn01_rank28.vtu"/>
-<Piece Source="cyl_m5_kn01_rank29.vtu"/>
-<Piece Source="cyl_m5_kn01_rank30.vtu"/>
-<Piece Source="cyl_m5_kn01_rank31.vtu"/>
 </PUnstructuredGrid>
 </VTKFile>

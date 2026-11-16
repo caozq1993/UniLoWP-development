@@ -19,27 +19,25 @@ namespace wpd
 //-   eIntFloor         internal-energy floor [J/m^3] (updateTotalState).
 //-   samplingMassFloor no wave->particle sampling below this cell mass;
 //-                     0 means "sample any dM > 0".
-//-   vacRefillFrac     target fraction of the nearest live cell in the
-//-                     dead-cell refill, vacRefillEvery its sweep cadence.
 constexpr Real eIntFloor           = 1.0e-12;
 constexpr Real samplingMassFloor   = 0.0;
-constexpr Real vacRefillFrac       = 1.0e-2;
-constexpr PetscInt vacRefillEvery  = 1;
 
 //- Vacuum DETECTION threshold, the only vacuum vocabulary of the solver:
 //-
-//-     vacRho = max(vacuumFloor, vacuumRatio*rhoMax)
+//-     vacRho = max(vacuumFloor, vacuumRatio*rhoRef)
 //-
-//- A cell with rho <= vacRho cannot carry a pressure signal, because T and
-//- |u| are quotients of numerically dead numbers there.  Exactly one
-//- predicate answers that question -- Solver::isVacuum() -- and every
-//- consumer asks it: the CFL activity test, the interface relaxation time,
-//- the dead-cell refill and the reported extrema.
+//- rhoRef is the FIXED reference density read once at start-up (inlet state,
+//- else the densest initial cell), not the instantaneous maximum.  A cell
+//- with rho <= vacRho cannot carry a pressure signal, because T and |u| are
+//- quotients of numerically dead numbers there.  Exactly one predicate
+//- answers that question -- StepDerived::isVacuum() -- and every consumer
+//- asks it: the CFL activity test, the interface relaxation time, the
+//- W -> P conversion and the reported extrema.
 //-
 //- It is NOT a floor.  No state is ever clipped to vacRho, and a cell that
 //- later receives mass becomes live again on its own.  vacuumFloor only
-//- keeps the test defined when rhoMax itself is ~0 (a domain starting empty).
-//- Defaults: 1e-7 of the run maximum, 1e-12 kg/m^3 absolute.
+//- keeps the test defined when rhoRef itself is ~0 (a domain starting empty).
+//- Defaults: 1e-7 of the reference density, 1e-12 kg/m^3 absolute.
 
 //- Slope limiter of the second-order reconstruction, Eq.(64) of the paper.
 //- Every entry acts on the same pair (a,b) -- the upwind one-sided difference
@@ -130,14 +128,11 @@ struct Props
     Real moleculeMass;         // input: molecule mass [kg]; R = k_B/m follows
     PetscInt seed;             // RNG seed
 
-    //- Vacuum detection: vacRho = max(vacuumFloor, vacuumRatio*rhoMax).
+    //- Vacuum detection: vacRho = max(vacuumFloor, vacuumRatio*rhoRef),
+    //- with rhoRef the fixed start-up reference density.
     //- Optional in input.conf; the defaults are 1e-12 and 1e-7.
     Real vacuumFloor;          // absolute [kg/m^3]
-    Real vacuumRatio;          // relative to the run maximum
-
-    //- The sub-grid refill of numerically dead cells (repopulateVacuumCells)
-    //- and its cadence are solver constants; see the numericalGuards block
-    //- at the top of this header.
+    Real vacuumRatio;          // relative to the reference density
 
     //- WPD local kinetic horizon, Eq.(50):
     //-   T_i = CFL_l * Delta t_i,loc,

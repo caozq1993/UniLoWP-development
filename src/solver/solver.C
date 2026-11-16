@@ -97,9 +97,9 @@ PetscErrorCode Solver::initialize()
     //- is fixed by its initial field and its boundary conditions, so the state
     //- is read back from them -- the inflow state when the case has an inlet,
     //- otherwise the densest cell of the initial field.  It never enters the
-    //- conservation laws; it only scales the collision-rate floor of
-    //- under-resolved cells (nuReference).  Its mean free path is printed once
-    //- at start-up as lambda_ref.
+    //- conservation laws; it is the fixed scale of the EMPTY/GAS threshold
+    //- vacRho = max(vacuumFloor, vacuumRatio*refRho).  Its mean free path is
+    //- printed once at start-up as lambda_ref.
     {
         Real ref[3] = {0, 0, 0};      // {has inlet, rho, T}
         for (const MeshPatch& mp : mesh.patches)
@@ -215,7 +215,8 @@ PetscErrorCode Solver::initialize()
 
     PetscCall(cloud.moments(state.particle));
 
-    //- Establish vacRho from the initial state before any pass asks isVacuum().
+    //- Build the fixed EMPTY/GAS threshold from the reference state before
+    //- any pass asks isVacuum().
     PetscCall(derived.updateStepContext(state, step, time));
     PetscCall(derived.updateNu(state));
     PetscCall(derived.computeHorizon(state));
@@ -467,8 +468,9 @@ PetscErrorCode Solver::updateTotalState()
         {
             //- An exactly zero cell keeps its zero state: zeroing is not a
             //- projection of a physical state, it is what the face limiter
-            //- already guarantees (rho >= 0).  Nothing is written here; the
-            //- refill pass gives the cell a fresh source from a live neighbour.
+            //- already guarantees (rho >= 0).  The cell becomes EMPTY; any
+            //- residual wave mass is converted to parcels by the source
+            //- sampler, and the face flux refills it when gas arrives.
             ++nZero;
         }
     }
@@ -860,272 +862,6 @@ PetscErrorCode Solver::checkSteady()
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode Solver::repopulateVacuumCells()
-{
-    //- Sweep cadence is a solver constant (every step): the donor limiter
-    //- leaves 1e-4 of the mass behind per step in a cell whose parcels all
-    //- leave, so a coarser cadence would let such a cell reach denormal
-    //- densities between two sweeps.  The scan is O(N_particle).
-    constexpr PetscInt every = std::max<PetscInt>(1, vacRefillEvery);
-    if (step % every != 0) return PETSC_SUCCESS;
-
-    const PetscInt nc = mesh.nCells;
-
-    //- Cheap gate before any allocation or BFS: a refill requires
-    //-   rho_c < vacRefillFrac * sourceRho_c,  sourceRho_c <= rhoMax,
-    //- so when no owned cell is below vacRefillFrac*rhoMax there is nothing
-    //- to refill and the parcel histogram + two BFS passes are skipped.
-    {
-        Real rhoMaxLocal = 0;
-        for (PetscInt c = 0; c < nc; ++c)
-        {
-            if (mesh.owned(c)) rhoMaxLocal = std::max(rhoMaxLocal, state.total[c].rho);
-        }
-        Real rhoMax = rhoMaxLocal;
-        PetscCallMPI(MPI_Allreduce
-        (
-            MPI_IN_PLACE, &rhoMax, 1, MPIU_REAL, MPI_MAX, mesh.comm
-        ));
-        const Real gate = vacRefillFrac*rhoMax;
-        bool any = false;
-        for (PetscInt c = 0; c < nc && !any; ++c)
-        {
-            if (mesh.owned(c) && state.total[c].rho < gate) any = true;
-        }
-        if (!any) return PETSC_SUCCESS;
-    }
-
-    const std::size_t np = cloud.alive.size();
-    std::vector<PetscInt> head(nc, -1), nxt(np, -1);
-    //- Parcel mass actually held by each cell.  A cell can have a healthy
-    //- TOTAL density while its particle book is nearly empty (all mass in the
-    //- wave book); splitting its last tiny parcel then moves nothing.  The
-    //- donor must be chosen by what the parcel ledger can really give.
-    std::vector<Real> parcelMass(nc, 0);
-    for (std::size_t i = 0; i < np; ++i)
-    {
-        if (!cloud.alive[i]) continue;
-        const PetscInt c = cloud.cell[i];
-        if (c < 0 || c >= nc) continue;
-        nxt[i] = head[c];
-        head[c] = static_cast<PetscInt>(i);
-        parcelMass[c] += cloud.mass[i];
-    }
-
-    //- A cell is numerically dead when its density cannot carry a pressure
-    //- signal.  isVacuum() is a detection threshold only: no state is clipped
-    //- to it, it just selects which cells may serve as a refill source.
-
-    auto pressure = [this](const Cons& w) -> Real
-    {
-        if (!(w.rho > rhoFloorFlux)) return 0;
-        const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
-        if (!(eInt > 0)) return 0;
-        const Real T = 2.0*eInt
-            /(static_cast<Real>(gas.nDOF)*w.rho*gas.R);
-        return w.rho*gas.R*T;
-    };
-
-    //- Nearest live cell for every dead cell: a multi-source BFS on the cell
-    //- adjacency graph.  A fixed 1- or 2-layer ring leaves a dead cluster of
-    //- radius larger than the ring with no source at all, which is how a cell
-    //- could still settle at 1e-35.  The BFS gives every dead cell the density
-    //- of its nearest live cell in O(nCells + nFaces), so the target of a
-    //- refill is always a physical level and never a fraction of another
-    //- dead cell.
-    std::vector<Real> sourceRho(nc, Real(0));
-    std::vector<PetscInt> queue;
-    queue.reserve(static_cast<std::size_t>(nc));
-    for (PetscInt c = 0; c < nc; ++c)
-    {
-        if (!isVacuum(c))
-        {
-            sourceRho[c] = state.total[c].rho;
-            queue.push_back(c);
-        }
-    }
-    for (std::size_t q = 0; q < queue.size(); ++q)
-    {
-        const PetscInt c = queue[q];
-        const Real r = sourceRho[c];
-        const PetscInt nfc = mesh.faceCount(c);
-        for (PetscInt k = 0; k < nfc; ++k)
-        {
-            const PetscInt nb = mesh.otherCell(c, mesh.faceAt(c, k));
-            if (nb < 0 || sourceRho[nb] > 0) continue;
-            sourceRho[nb] = r;
-            queue.push_back(nb);
-        }
-    }
-
-    //- Second BFS seeded ONLY from owned live cells: a corner cell can be
-    //- surrounded by ghosts, so its nearest live cell is often a ghost that
-    //- this rank cannot split a parcel from.  ownerCell records the nearest
-    //- OWNED live cell, whose parcel can actually be split here.
-    std::vector<PetscInt> ownerCell(nc, -1);
-    std::vector<PetscInt> ownerQueue;
-    ownerQueue.reserve(static_cast<std::size_t>(nc));
-    for (PetscInt c = 0; c < nc; ++c)
-    {
-        if (mesh.owned(c) && !isVacuum(c) && head[c] >= 0)
-        {
-            ownerCell[c] = c;
-            ownerQueue.push_back(c);
-        }
-    }
-    for (std::size_t q = 0; q < ownerQueue.size(); ++q)
-    {
-        const PetscInt c = ownerQueue[q];
-        const PetscInt src = ownerCell[c];
-        const PetscInt nfc = mesh.faceCount(c);
-        for (PetscInt k = 0; k < nfc; ++k)
-        {
-            const PetscInt nb = mesh.otherCell(c, mesh.faceAt(c, k));
-            if (nb < 0 || ownerCell[nb] >= 0) continue;
-            ownerCell[nb] = src;
-            ownerQueue.push_back(nb);
-        }
-    }
-
-    PetscInt nRefilled = 0, nSplits = 0;
-
-    for (PetscInt c = 0; c < nc; ++c)
-    {
-        if (!mesh.owned(c)) continue;
-        const Real Vc = mesh.cellVolume[c];
-        if (!(Vc > VSMALL_)) continue;
-
-        //- Target = a small fraction of the pressure-implied density of the
-        //- nearest live cell, not a fraction of an already-decayed neighbour.
-        const Real target = vacRefillFrac*sourceRho[c];
-        if (!(target > 0) || state.total[c].rho >= target) continue;
-
-        //- Donor: the owned face neighbour with the largest parcel mass that
-        //- still sits at a physical density.  Pressure alone selects a cell
-        //- whose wave book is full but whose parcels have all flown out.
-        PetscInt best = -1;
-        Real bestM = 0;
-        const PetscInt nfc = mesh.faceCount(c);
-        for (PetscInt k = 0; k < nfc; ++k)
-        {
-            const PetscInt fk = mesh.faceAt(c, k);
-            if (mesh.faceKind[fk] != FaceKind::internal) continue;
-            const PetscInt o  = mesh.faceOwner[fk];
-            const PetscInt nb = mesh.faceNeighbor[fk];
-            const PetscInt dn = (o == c) ? nb : o;
-            if (!mesh.owned(dn) || head[dn] < 0) continue;
-            if (isVacuum(dn)) continue;
-            //- Pressure is the physical driver; parcel mass is the resource.
-            //- Requiring both keeps the split conservative AND able to move
-            //- a meaningful amount of mass.
-            const Real score = std::min(parcelMass[dn],
-                                        pressure(state.total[dn])*mesh.cellVolume[dn]);
-            if (score > bestM) { bestM = score; best = dn; }
-        }
-        if (best < 0)
-        {
-            //- A domain-corner cell can have ONLY processor faces, so no local
-            //- face neighbour is a parcel holder.  ownerCell[] is the nearest
-            //- OWNED live cell (possibly one ghost layer away) and can supply
-            //- the split: the transfer stays conservative, it just crosses a
-            //- ghost layer instead of a face.
-            const PetscInt src = ownerCell[c];
-            if (src >= 0 && src != c && mesh.owned(src)
-                && head[src] >= 0 && !isVacuum(src)
-                && parcelMass[src] > VSMALL_)
-            {
-                best = src;
-            }
-        }
-        if (best < 0) continue;
-
-        const Real Vn = mesh.cellVolume[best];
-        Real needMass = (target - state.total[c].rho)*Vc;
-        if (!(needMass > VSMALL_)) continue;
-        ++nRefilled;
-
-        //- The largest donor parcel supplies the velocity/energy template.
-        //- A donor whose parcels have all flown out keeps only a micro-parcel,
-        //- so it is still the physical sample to duplicate.
-        PetscInt ip = -1;
-        Real mOld = 0;
-        for (PetscInt j = head[best]; j >= 0;
-             j = nxt[static_cast<std::size_t>(j)])
-        {
-            if (cloud.mass[j] > mOld) { mOld = cloud.mass[j]; ip = j; }
-        }
-        if (ip < 0) continue;
-
-        //- Move at most a quarter of the donor's total content per sweep, and
-        //- never more than the deficit.  Demanding the whole deficit at once
-        //- asks a donor sitting just above the live threshold for ~100% of its
-        //- mass, which the previous "donor above target" guard rejected, and
-        //- the dead cell then stayed dead forever.  A partial transfer always
-        //- makes progress, converges to the target over a few sweeps, and can
-        //- never drain the donor (which would only move the dead cell one face
-        //- over).  The transfer is conservative either way.
-        const Real avail = std::max(state.total[best].rho, Real(0))*Vn;
-        const Real dm = std::min(needMass, 0.25*avail);
-        if (!(dm > VSMALL_)) continue;
-
-        const Vec3 v(cloud.vx[ip], cloud.vy[ip], cloud.vz[ip]);
-        const Real eiP = cloud.ei[ip];
-        const Real eP  = 0.5*magSqr(v) + eiP;
-
-        //- The donor's PARTICLE ledger supplies up to half of its largest
-        //- parcel; the remainder is converted from its equilibrium remainder
-        //- and U_W = U - U_P absorbs it at finishStep.  Halving a micro-parcel
-        //- every step could never move the target (the parcel mass decays
-        //- geometrically), which is why the old fixed rule stalled; taking a
-        //- partial amount that shrinks with the parcel keeps both books exact.
-        const Real takeP = std::min(dm, 0.5*mOld);
-        cloud.mass[ip] = mOld - takeP;
-        parcelMass[best] -= takeP;
-
-        const Vec3 pos = mesh.cellCenter[c];
-        PetscCall(cloud.addParticle
-        (
-            c, pos, v, eiP, dm, cloud.RNGKey[ip]
-        ));
-
-        state.total[best].rho  -= dm/Vn;
-        state.total[best].rhoU -= dm*activeVector(v, mesh.dim)/Vn;
-        state.total[best].rhoE -= dm*eP/Vn;
-        state.total[c].rho     += dm/Vc;
-        state.total[c].rhoU    += dm*activeVector(v, mesh.dim)/Vc;
-        state.total[c].rhoE    += dm*eP/Vc;
-        ++nSplits;
-    }
-
-    if (nRefilled > 0)
-    {
-        //- P0-2 (H3): the refill is conservative (mass is taken from a
-        //- donor cell), but it moves that mass WITHOUT a face flux, so the
-        //- update is no longer Eq.(51).  A cell that emptied out is an
-        //- under-resolution signal.
-        PetscCheck
-        (
-            !props.strictConservation, mesh.comm, PETSC_ERR_FP,
-            "[strictConservation] step %d: %d vacuum cell(s) were refilled "
-            "from a donor (frac=%.3e, vacRho=%.3e); that mass transfer has "
-            "no face flux and is outside Eq.(51). Refine the mesh / reduce "
-            "dt, or set 'strictConservation 0' and declare it in the report.",
-            static_cast<int>(step), static_cast<int>(nRefilled),
-            static_cast<double>(vacRefillFrac), static_cast<double>(derived.vacRho)
-        );
-        LOG
-        (
-            1, "[repair] step=%d vacuum refill: dead cells=%d splits=%d "
-            "frac=%.3e vacRho=%.3e",
-            static_cast<int>(step), static_cast<int>(nRefilled),
-            static_cast<int>(nSplits),
-            static_cast<double>(vacRefillFrac),
-            static_cast<double>(derived.vacRho)
-        );
-    }
-
-    return PETSC_SUCCESS;
-}
 
 PetscErrorCode Solver::evolution(const Real dt)
 {
@@ -1153,9 +889,9 @@ PetscErrorCode Solver::evolution(const Real dt)
     PetscCall(wave.computeFlux(dt, step, time));
     PetscCall(applyIncrement());
 
-    //- Stage 4: give a cell the limiter emptied a conservative source, then
-    //- record the end-of-step minimum density.
-    PetscCall(repopulateVacuumCells());
+    //- Stage 4: record the end-of-step minimum density.  There is no
+    //- repopulation pass: an EMPTY cell is filled by the W -> P conversion of
+    //- the source sampler and by the face flux, never by a mass transfer.
     PetscCall(recordStepMinimum());
 
     //- Stage 5: Eq.(72),(80): U_P from the particle moments, U_W = U - U_P.
@@ -1183,10 +919,9 @@ PetscErrorCode Solver::prepareStep(const Real dt)
     //- target, the collision rate and the local horizon for BOTH channels.
     PetscCall(fields.refresh(state.total));
 
-    //- vacRho must describe THIS state every step.  With an adaptive step
-    //- computeDeltaT has just rebuilt it from the same state; with a fixed
-    //- step nothing else does, so it is rebuilt here (it used to stay frozen
-    //- at the value of the initial field).
+    //- vacRho is built from the FIXED reference density, so it does not
+    //- depend on the current state; updateStepContext is still called to
+    //- validate that every state is finite before any quotient is formed.
     if (!props.adjustTimeStep)
     {
         PetscCall(derived.updateStepContext(state, step, time));
@@ -1219,9 +954,9 @@ PetscErrorCode Solver::prepareStep(const Real dt)
 PetscErrorCode Solver::recordStepMinimum()
 {
     //- The progress row quotes the END-OF-STEP minimum.  applyIncrement
-    //- reports its transient (post-flux, pre-refill) minimum, which is the
-    //- 1e-4-of-a-parcel residual the limiter leaves in an emptied cell and
-    //- says nothing about the state that is actually carried forward.
+    //- reports its transient (post-flux, pre-conversion) minimum, which is
+    //- the 1e-4-of-a-parcel residual the limiter leaves in an emptied cell
+    //- and says nothing about the state that is actually carried forward.
     Real rhoMin = GREAT_;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {

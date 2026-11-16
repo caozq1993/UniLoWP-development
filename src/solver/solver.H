@@ -192,12 +192,10 @@ private:
 
     PetscErrorCode applyIncrement();
 
-    //- Conservative repopulation of a genuinely empty cell: split a parcel of
-    //- an owned neighbour and move half of it (with the same velocity and
-    //- internal energy) into the empty cell, transferring the matching
-    //- moments from the neighbour's total book.  No density floor and no
-    //- mass creation: the split halves sum to the original parcel.
-    PetscErrorCode repopulateVacuumCells();
+    //- Conservative repopulation of a genuinely empty cell is NOT a repair
+    //- pass any more: an EMPTY cell converts its residual wave mass W to
+    //- parcels in the source sampler (see ParticleCloud::sampleWPD), which is
+    //- exactly the discrete vacuum limit A0 = 0.
 
     PetscErrorCode setInitialState();
 };

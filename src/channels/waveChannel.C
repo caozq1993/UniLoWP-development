@@ -141,6 +141,24 @@ PetscErrorCode WaveChannel::computeFlux
 
     auto clean = [&](Cons& W) { sanitiseFace(W, gas); };
 
+    //- Primitive temperature window of the flux evaluation.  A face state
+    //- outside [Tlo,Thi] is not a resolved reconstruction of a live cell: it
+    //- is a quotient of numerically dead numbers or a transient energy spike.
+    //- The window is wide enough for the strongest validated shock
+    //- (Tstag/Tref ~ 7 at Ma = 5) and caps only the flux, never the update.
+    const Real TrefFlux = std::max(props.Tref, Real(1));
+    const Real Tlo = 1.0e-2*TrefFlux;
+    const Real Thi = 1.0e2*TrefFlux;
+    auto clampT = [&](Cons& W)
+    {
+        if (!(W.rho > rhoFloorFlux)) return;
+        const Real eKin = 0.5*magSqr(W.rhoU)/W.rho;
+        const Real T = (gas.gamma() - 1.0)*(W.rhoE - eKin)/(W.rho*gas.R);
+        if (!std::isfinite(T) || (T >= Tlo && T <= Thi)) return;
+        const Real Tc = std::min(std::max(T, Tlo), Thi);
+        W.rhoE = eKin + W.rho*0.5*gas.nDOF*gas.R*Tc;
+    };
+
     //--------------------------------------------------- internal faces
     for (PetscInt f = 0; f < nf; ++f)
     {
@@ -154,16 +172,31 @@ PetscErrorCode WaveChannel::computeFlux
         Vec3 e[3];
         faceFrame(mesh.faceNormal[f], nd, planeNormal, e);
 
+        const bool liveO  = !derived.isVacuum(state, o);
+        const bool liveNb = !derived.isVacuum(state, nb);
+
         Cons totL = recon.faceState(state.total, true,  o, f, e);
         Cons totR = recon.faceState(state.total, false, nb, f, e);
         clean(totL); clean(totR);
+
+        //- An EMPTY side must not contribute to the interface at all: its
+        //- reconstructed state is a quotient of dead numbers.  Zeroing it
+        //- makes interfaceState() see a one-sided half-space, and the A1
+        //- group below is switched off, so F = A0 F(G0) + F_P only.
+        if (!liveO)  totL = Cons();
+        if (!liveNb) totR = Cons();
+        if (liveO)  clampT(totL);
+        if (liveNb) clampT(totR);
 
         //- A1 group (paper Eq.54, 59, 61-63): the interface normal derivative
         //- is an equivalent DISCRETE form of d_x U0 in Eq.(54), built from the
         //- average of the two reconstructed limited Eq.(64) slopes: with
         //- totL = cellO + h/2 s_o and totR = cellN - h/2 s_n the average slope
-        //- is ((totL - cellO) + (cellN - totR))/h.
+        //- is ((totL - cellO) + (cellN - totR))/h.  A GAS-EMPTY interface has
+        //- no two-sided derivative: the one-sided formula would divide the
+        //- live state by the EMPTY one, so the A1 group is left at zero.
         FaceGrad fgrad;
+        if (liveO && liveNb)
         {
             const Real hN = mag(mesh.cellCenter[nb] - mesh.cellCenter[o]);
             PetscCheck(hN > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
@@ -191,12 +224,9 @@ PetscErrorCode WaveChannel::computeFlux
             fillTangentialGrad(fgrad, tg, e, nd);
         }
 
-        //- Only a live cell may set the interface relaxation time.  A
-        //- numerical-vacuum neighbour carries nuRef, which has nothing to do
-        //- with the active side; averaging it in would corrupt tau_face and
-        //- the b_t term on the interface.
-        const bool liveO  = !derived.isVacuum(state, o);
-        const bool liveNb = !derived.isVacuum(state, nb);
+        //- Only a live cell may set the interface relaxation time.  An EMPTY
+        //- side has nu = 0 by construction, and averaging it in would halve
+        //- tau_face and corrupt the b_t term of the live side.
         const Real nuFace = (liveO && liveNb) ? 0.5*(derived.nu[o] + derived.nu[nb])
                           : (liveO ? derived.nu[o] : (liveNb ? derived.nu[nb] : Real(0)));
         //- Eq.(60): eta_ij = T_ij/tau_ij; T_ij = (TL+TR)/2 is the discrete
@@ -239,22 +269,36 @@ PetscErrorCode WaveChannel::computeFlux
         Vec3 e[3];
         faceFrame(nCan, nd, planeNormal, e);
 
+        const FacePack& pk = recon.nbrPacks[f];
+
+        //- Same rule as the interior faces: an EMPTY side contributes
+        //- neither a state nor a relaxation time.  pk.cell is what the
+        //- neighbour rank classifies, so both ranks take the same decision
+        //- and stay bit-identical.
+        const bool liveO = !derived.isVacuum(state, o);
+        const bool liveG = !derived.isVacuumRho(pk.cell.rho);
+
         Cons totLocal = recon.faceState(state.total, true, o, f, e);
         clean(totLocal);
+        if (!liveO) totLocal = Cons();
+        else clampT(totLocal);
 
-        const FacePack& pk = recon.nbrPacks[f];
         Cons totOther;
         totOther.rho  = pk.tot.rho;
         totOther.rhoU = localise(pk.tot.rhoU, e, nd);  // pack is global momentum
         totOther.rhoE = pk.tot.rhoE;
         clean(totOther);
+        if (!liveG) totOther = Cons();
+        else clampT(totOther);
 
         const Cons totL = flip ? totOther : totLocal;
         const Cons totR = flip ? totLocal : totOther;
 
         //- A1 group: the average of the two reconstructed Eq.(64) slopes,
         //- built from the owner-side and the exchanged neighbour cell state.
+        //- Switched off whenever one side is EMPTY (no two-sided derivative).
         FaceGrad fgrad;
+        if (liveO && liveG)
         {
             const Real hN = mag(mesh.cellCenter[ghost] - mesh.cellCenter[o]);
             PetscCheck(hN > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
@@ -291,11 +335,9 @@ PetscErrorCode WaveChannel::computeFlux
         }
 
         const Real nuGhost = derived.nuOfState(state.total[ghost]);
-        //- Same rule as the interior faces: a vacuum side must not contribute
-        //- its nuRef.  pk.tot is what the neighbour rank reconstructs, so both
-        //- ranks take the same decision and stay bit-identical.
-        const bool liveO = !derived.isVacuum(state, o);
-        const bool liveG = !derived.isVacuumRho(pk.tot.rho);
+        //- Same rule as the interior faces: an EMPTY side contributes no
+        //- relaxation time.  The decision above already used the exchanged
+        //- cell state, so both ranks stay bit-identical.
         const Real nuFace = (liveO && liveG) ? 0.5*(derived.nu[o] + nuGhost)
                           : (liveO ? derived.nu[o] : (liveG ? nuGhost : Real(0)));
         const Real TO = derived.horizon[o];
@@ -341,8 +383,15 @@ PetscErrorCode WaveChannel::computeFlux
         Vec3 e[3];
         faceFrame(mesh.faceNormal[f], nd, planeNormal, e);
 
+        //- An EMPTY owner emits no wave flux: eta = 0 gives A0 = A1 = 0, so
+        //- the boundary is carried by the parcels alone (inflow split uses
+        //- e^{-eta} = 1 for an EMPTY cell).
+        const bool liveO = !derived.isVacuum(state, o);
+
         Cons totL = recon.faceState(state.total, true, o, f, e);
         clean(totL);
+        if (!liveO) totL = Cons();
+        else clampT(totL);
         Prim primTL;
         consToPrim(totL, gas, primTL);
 
@@ -362,8 +411,10 @@ PetscErrorCode WaveChannel::computeFlux
         //- A1 group at a boundary face: conservative difference between the
         //- ghost (imposed at the face) and the cell centre, mapped to primitive
         //- gradients about the interface state.  The span is d_n, so the
-        //- factor is 1.
+        //- factor is 1.  Skipped when the owner is EMPTY: its state carries no
+        //- resolvable derivative.
         FaceGrad fgrad;
+        if (liveO)
         {
             const Real invDn = 1.0/wf.dn;
             Cons cellO = state.total[o];
@@ -383,12 +434,12 @@ PetscErrorCode WaveChannel::computeFlux
             fillTangentialGrad(fgrad, tg, e, nd);
         }
 
-        const Real nuFace = derived.nu[o];
+        const Real nuFace = liveO ? derived.nu[o] : Real(0);
         //- Ghost side: the wave/particle split belongs to the CELL population
         //- (U = U_W + U_P), so the ghost face uses the cell horizon as well;
         //- the ghost's own horizon would break A0 + exp(-eta_cell) = 1 at the
-        //- inlet.
-        const Real TL = derived.horizon[o];
+        //- inlet.  An EMPTY owner uses TL = 0, hence eta = 0 and F = 0.
+        const Real TL = liveO ? derived.horizon[o] : Real(0);
         const Real TR = TL;
         Real fluxFace[NQMAX] = {};
         waveFlux
