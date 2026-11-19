@@ -214,14 +214,19 @@ PetscErrorCode WaveChannel::computeFlux
         const Real nuN = derived.nu[nb];
         const Real nuFace = (nuO + nuN > VSMALL_)
             ? 2.0*nuO*nuN/(nuO + nuN) : Real(0);
-        const Real TL = derived.horizon[o];
-        const Real TR = derived.horizon[nb];
+        //- Cell horizon weights: the owner half space uses the owner cell's
+        //- eta, the neighbour half space the neighbour cell's eta.
+        //- etaCell = T_c nu_c is the quantity whose complement exp(-etaCell)
+        //- is the particle fraction of that cell, so this pairing keeps
+        //- A0(etaCell) + exp(-etaCell) = 1 at every face.
+        const Real etaCellOwner = derived.eta[o];
+        const Real etaCellNeighbour = derived.eta[nb];
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            TL, TR, nuFace, dt, fluxFace
+            etaCellOwner, etaCellNeighbour, nuFace, dt, fluxFace
         );
         faceMass[f]   = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
@@ -297,21 +302,27 @@ PetscErrorCode WaveChannel::computeFlux
             fillTangentialGrad(fgrad, tg, e, nd);
         }
 
-        //- Same Eq.(60) interface relaxation time as the interior faces: the
-        //- harmonic mean in nu, so a free-molecular side sets eta_ij = 0.
+        //- The face collision frequency (used for mu_ij and b_t only) is the
+        //- harmonic mean in nu; the horizon weights below are per cell.
         const Real nuG = derived.nuOfState(state.total[ghost]);
         const Real nuFace = (derived.nu[o] + nuG > VSMALL_)
             ? 2.0*derived.nu[o]*nuG/(derived.nu[o] + nuG) : Real(0);
-        const Real TO = derived.horizon[o];
-        const Real TG = derived.horizon[ghost];
-        const Real TL = flip ? TG : TO;
-        const Real TR = flip ? TO : TG;
+        //- The ghost cell cannot be classified locally, but its horizon and
+        //- its collision frequency are already rank-identical (both are
+        //- functions of the exchanged ghost state), so etaCellGhost is well
+        //- defined and equal on the two ranks that share this face.
+        const Real etaCellOwner = derived.eta[o];
+        const Real etaCellGhost = derived.horizon[ghost]*nuG;
+        //- Cell eta of the face's L/R side (not a face average); waveFlux
+        //- applies each one to its own half space.
+        const Real etaCellL = flip ? etaCellGhost : etaCellOwner;
+        const Real etaCellR = flip ? etaCellOwner : etaCellGhost;
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            TL, TR, nuFace, dt, fluxFace
+            etaCellL, etaCellR, nuFace, dt, fluxFace
         );
 
         //- Canonical F points from the lower-rank cell to the higher one; the
@@ -368,13 +379,14 @@ PetscErrorCode WaveChannel::computeFlux
         }
 
         const Real nuFace = liveO ? derived.nu[o] : Real(0);
-        const Real TL = liveO ? derived.horizon[o] : Real(0);
-        const Real TR = TL;
+        const Real etaCellOwner = liveO ? derived.eta[o] : Real(0);
         Real fluxFace[NQMAX] = {};
+        //- The ghost state is imposed, so both half spaces use the owner
+        //- cell's eta.
         waveFlux
         (
             0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
-            TL, TR, nuFace, dt, fluxFace, wf.mirror
+            etaCellOwner, etaCellOwner, nuFace, dt, fluxFace, wf.mirror
         );
         faceMass[f]   = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);

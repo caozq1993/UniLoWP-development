@@ -259,9 +259,11 @@ inline void consGradToPrim
 
 struct GksParts
 {
-    Real fluxEquil[NQMAX];   //- b0 = A0_ij group: F(G0_ij)
-    Real fluxVisc[NQMAX];    //- b_a term: NS stress + Fourier heat (+Shakhov)
-    Real Mdt[NQMAX];         //- b_t term: time-derivative moment
+    Real fluxEquil[NQMAX];    //- b0 group, sum of both half spaces
+    Real fluxEquilPos[NQMAX]; //- b0 group, owner half space (xi_n > 0)
+    Real fluxEquilNeg[NQMAX]; //- b0 group, neighbour half space (xi_n < 0)
+    Real fluxVisc[NQMAX];     //- b_a term: NS stress + Fourier heat (+Shakhov)
+    Real Mdt[NQMAX];          //- b_t term: time-derivative moment
 };
 
 inline void halfSpaceFlux
@@ -419,9 +421,11 @@ inline void computeGksParts
 {
     for (int n = 0; n < NQMAX; ++n)
     {
-        parts.fluxEquil[n] = 0;
-        parts.fluxVisc[n]  = 0;
-        parts.Mdt[n]       = 0;
+        parts.fluxEquil[n]    = 0;
+        parts.fluxEquilPos[n] = 0;
+        parts.fluxEquilNeg[n] = 0;
+        parts.fluxVisc[n]     = 0;
+        parts.Mdt[n]          = 0;
     }
 
     const GksState st = interfaceState(dir, nd, gas, conservedL, conservedR);
@@ -449,12 +453,12 @@ inline void computeGksParts
     else
     {
         const Real s0 = std::sqrt(gas.R*T);
-        Real Fp[NQMAX], Fm[NQMAX];
-        halfSpaceFlux(dir, nd, gas, rho, U, s0, true,  Fp);
-        halfSpaceFlux(dir, nd, gas, rho, U, s0, false, Fm);
+        halfSpaceFlux(dir, nd, gas, rho, U, s0, true,  parts.fluxEquilPos);
+        halfSpaceFlux(dir, nd, gas, rho, U, s0, false, parts.fluxEquilNeg);
         for (int n = 0; n < nd + 2; ++n)
         {
-            parts.fluxEquil[n] = Fp[n] + Fm[n];
+            parts.fluxEquil[n] =
+                parts.fluxEquilPos[n] + parts.fluxEquilNeg[n];
         }
     }
 
@@ -494,19 +498,36 @@ inline void waveFlux
     const Cons&     consR,
     const FaceGrad& g,
     const bool      wallFace,
-    const Real      TL,
-    const Real      TR,
-    const Real      nuFace,
+    const Real      etaCellL,   //- cell eta of the L side (not a face average)
+    const Real      etaCellR,   //- cell eta of the R side (not a face average)
+    const Real      nuFace,     //- face collision frequency (harmonic mean)
     const Real      dtStep,
     Real            F[NQMAX],
     const bool      mirrorFace = false
 )
 {
-    //- Eq.(60): eta_ij = T_ij/tau_ij with T_ij = (TL+TR)/2, tau_ij = 1/nuFace.
-    const Real eta = 0.5*(TL + TR)*nuFace;
+    //- Eq.(60) is applied per cell, not per face: the wave half space that
+    //- enters through the L side carries the horizon weight A0(etaCellL) of
+    //- the cell on that side, and the particle channel of that same cell
+    //- carries exp(-etaCellL).  Only this pairing keeps the identity
+    //- A0(eta_c) + exp(-eta_c) = 1 at a face where eta jumps, and it makes
+    //- a free-molecular (eta -> 0) neighbour invisible to the wave flux of
+    //- the continuum side.
+    Real A0CellL, A1CellL, A0CellR, A1CellR;
+    horizonWeights(etaCellL, A0CellL, A1CellL);
+    horizonWeights(etaCellR, A0CellR, A1CellR);
 
-    Real A0, A1;
-    horizonWeights(eta, A0, A1);
+    //- A1 (NS group) and b_t stay face averaged: they are first- and
+    //- second-order corrections and carry no mass, so no split is involved.
+    const Real A1Face = 0.5*(A1CellL + A1CellR);
+
+    //- Face-average eta.  Its A0 is used only for the imposed wall state;
+    //- the mass-carrying A0 above stays per cell.  A1FaceMeanEta is retained
+    //- for the face-mean horizon weight (not used by the flux, which takes
+    //- the arithmetic mean A1Face of the two cell values).
+    const Real etaFace = 0.5*(etaCellL + etaCellR);
+    Real A0Face, A1FaceMeanEta;
+    horizonWeights(etaFace, A0Face, A1FaceMeanEta);
 
     const bool includeDt = (dtStep > VSMALL_);
 
@@ -518,14 +539,24 @@ inline void waveFlux
     );
 
     const Real tauFace = (nuFace > SMALL_) ? 1.0/nuFace : Real(0);
-    const Real bt = includeDt ? (0.5*dtStep*A0 - A1*tauFace) : Real(0);
+    const Real bt = includeDt
+        ? (0.5*dtStep*A0Face - A1Face*tauFace) : Real(0);
 
     for (int n = 0; n < nd + 2; ++n)
     {
-        F[n] = A0*p.fluxEquil[n];
+        if (wallFace)
+        {
+            //- Wall states are imposed, not split: keep the face weight.
+            F[n] = A0Face*p.fluxEquil[n];
+        }
+        else
+        {
+            F[n] = A0CellL*p.fluxEquilPos[n]
+                 + A0CellR*p.fluxEquilNeg[n];
+        }
         if (!mirrorFace)
         {
-            F[n] += A1*p.fluxVisc[n] + bt*p.Mdt[n];
+            F[n] += A1Face*p.fluxVisc[n] + bt*p.Mdt[n];
         }
     }
 }

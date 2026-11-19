@@ -175,7 +175,6 @@ examples/<case>/
 | `reportInterval`, `writeEverySteps` | log and snapshot frequency |
 | `steadyCheck`, `steadyTol`, `steadyWindow` | steady-state criterion |
 | `steadyAverage`, `steadyAverageStart/End` | averaging window; writes `<stem>_mean.csv` |
-| `strictConservation` | `1` (default): any conservation correction outside Eq.(51) aborts the run; `0`: the correction is only logged (needed by cases with a strong start-up discontinuity) |
 | `output`, `debug`, `seed` | output file, log level, random seed (case identity — must be given in the deck) |
 
 ---
