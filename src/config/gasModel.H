@@ -8,9 +8,6 @@
 namespace wpd
 {
 
-//- Immutable gas model shared by every module.  This is the ONLY place the
-//- collision parameters (R, nDOF, Pr) are stored once they have been derived
-//- from the case configuration; no module reads them back from Props.
 struct GasModel
 {
     Real     R    = 1.0;

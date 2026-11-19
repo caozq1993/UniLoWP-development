@@ -11,15 +11,6 @@
 #include "mesh/mesh.H"
 #include "physics/wallProps.H"
 
-//=====================================================================
-//  Field output, io/fieldWriter.H
-//
-//  The CSV/VTK writers of the solver.  They are handed the per-cell state to
-//  write, so the SAME writer serves the instantaneous snapshot, the
-//  steady-window mean and any post-processed field: no writer reaches back
-//  into the solver for `state.total`.
-//=====================================================================
-
 namespace wpd
 {
 

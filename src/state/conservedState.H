@@ -8,22 +8,6 @@
 #include "core/types.H"
 #include "mesh/mesh.H"
 
-//=====================================================================
-//  Conservative books of the WPD+MC split, state/conservedState.H
-//  Reference: Liu & Xu, arXiv:2606.26915, Eq.(51),(72),(79),(80).
-//
-//    total      U                                   Eq.(51) evolution
-//    particle   U_P = sum_p (m, m xi, m E)           Eq.(72)
-//    wave       U_W = U - U_P                       Eq.(80), diagnostic/IO
-//    increment  dU = -(dt/V) sum_f A_f (F_W + F_P)  Eq.(51) accumulator
-//
-//  The class OWNS the four ledgers and nothing else: it holds no mesh,
-//  no configuration and no derived quantity.  Any pass that changes
-//  `total` outside the regular wave/particle update must call
-//  StepDerived::invalidate() itself -- the state book never calls back
-//  into the solver.
-//=====================================================================
-
 namespace wpd
 {
 
@@ -53,9 +37,13 @@ public:
     PetscErrorCode waveTotals(const Mesh& mesh, Totals& t) const;
     PetscErrorCode particleTotals(const Mesh& mesh, Totals& t) const;
 
+    //- U: conserved Moments (mass, momentum, total energy); the only state.
     std::vector<Cons> total;
+    //- U_W = U - U_P (Eq.80): diagnostic remainder, may be non-realizable.
     std::vector<Cons> wave;
+    //- U_P: the same conserved Moments estimated from the particle ensemble.
     std::vector<Cons> particle;
+    //- Eq.(51) per-step accumulator.
     std::vector<Cons> increment;
 
 private:

@@ -86,10 +86,6 @@ inline std::uint64_t hashMix(std::uint64_t h, const std::uint64_t v)
     return h*1099511628211ull;
 }
 
-//- Centroid quantisation used to build the rank-independent cell/face
-//- identities below.  Two centroids closer than this quantum hash to the
-//- same identity, so it must stay well below the smallest cell.
-//- Mesh::buildGeometry() sets it to min(1 um, h_min/20).
 inline Real& identityQuantum()
 {
     static Real q = 1.0e-6;
@@ -144,13 +140,6 @@ inline PetscInt faceIdentity(const Vec3& centroid)
             static_cast<std::uint32_t>(h ^ (h >> 32))));
 }
 
-//- Per-step stream base: (seed, step, domain) mixed in 64 bits.  The step term
-//- must not be formed in PetscInt arithmetic: `seed + 104729*(step+1)` wraps a
-//- 32-bit signed integer after ~20500 steps, i.e. signed-overflow UB in a run
-//- of any realistic length (`cylinder_M20_Kn1` reaches 70000 steps).  `domain`
-//- separates the independent consumers of a step (seeding, source sampling,
-//- wall collision, survival) so they never draw the same numbers for the same
-//- parcel.
 inline std::uint64_t stepStreamSeed
 (
     const PetscInt      seed,

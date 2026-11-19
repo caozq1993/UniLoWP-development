@@ -10,26 +10,6 @@
 #include "state/conservedState.H"
 #include "state/stepDerived.H"
 
-//=====================================================================
-//  Wall solve, numerics/wallSolve.H
-//
-//  The ghost closure of ONE boundary face, named and separated from the
-//  wave flux that consumes it:
-//
-//    * a wall imposes an emitted Maxwellian at (Uw, Tw) whose density is
-//      fixed by zero normal mass flux (isothermalWall / adiabaticWall);
-//    * a mirror face (symmetry / wedge / slipWall) reflects the interior
-//      face value and must switch off the A1 gradient group;
-//    * every other BC imposes its own ghost (inlet, reservoir, outlet,
-//      vacuum, periodic).
-//
-//  On a wall the solve also produces the one-sided face-value correction of
-//  the PARTICLE channel: the parcel ensemble takes its density from the
-//  in-cell reconstruction but its velocity and temperature are cell means,
-//  so without the correction tau_w and q_w are first order.  The correction
-//  is part of the particle half of the face flux and is booked with F_P.
-//=====================================================================
-
 namespace wpd
 {
 

@@ -6,25 +6,6 @@
 #include "config/gasModel.H"
 #include "core/meshTools.H"
 
-//=====================================================================
-//  Kinetic model layer, kineticModel.H
-//  Reference: Liu & Xu, "Wave-Particle Decomposition for Kinetic
-//  Equations I: Theory and Numerics", arXiv:2606.26915.
-//
-//  This header holds everything that depends on the gas model but not on
-//  the spatial discretisation:
-//
-//    * GasModel               -- R, nDOF, Pr (monatomic / diatomic)
-//    * horizonWeights()       -- Eq.(60): A0 = 1-e^{-eta}, A1 = 1-(1+eta)e^{-eta}
-//    * maxwellHalfMoments()   -- Eq.(3)/(4): half-space Maxwellian moments
-//    * consToPrim()/primToCons()
-//    * fluxTowardsWall(), reflectedWallDensity() -- diffuse-wall mass balance
-//    * faceFrame() and the face-local momentum helpers used by the flux
-//
-//  Nothing here allocates or touches the mesh, so it can be unit-tested
-//  against the paper's closed forms (tools/flux_test.C).
-//=====================================================================
-
 namespace wpd
 {
 
@@ -35,11 +16,6 @@ constexpr Real rhoFloorFlux = 1.0e-12;
 constexpr int VELDIM = 3;
 constexpr int NQMAX  = VELDIM + 2;
 
-//- Eq.(60): horizon decay weights.  A0 is the equilibrium share of the wave,
-//- A1 the share of its first-order (Navier-Stokes) correction.  Both vanish
-//- as eta -> 0 (free molecular) and both tend to one as eta -> infinity
-//- (continuum).  eta is floored at zero and exp is cut at eta = 40 so a
-//- diverging horizon cannot produce NaN or a needless underflow.
 inline void horizonWeights
 (
     const Real eta,
@@ -58,10 +34,6 @@ inline void horizonWeights
     A1 = 1.0 - (1.0 + eta)*em;
 }
 
-//- Half-space Maxwellian moments, Eq.(3) of the paper.  Returns the mass
-//- (A), normal-momentum (B), normal energy (C) and normal heat (D) moments of
-//- the positive (u_n > 0) or negative (u_n < 0) half of a Maxwellian with
-//- density rho, normal velocity Un and most probable speed sig = sqrt(R T).
 inline void maxwellHalfMoments
 (
     const Real rho,
@@ -124,9 +96,6 @@ inline void consToPrim
     prim.T = std::max(p/(W.rho*gas.R), Real(0));
 }
 
-//- Eq.(26): mass flux of a half-space towards a wall.  sgn = +1 means the
-//- face normal points from the owner into the wall, so the incoming half is
-//- the negative one.
 inline Real fluxTowardsWall
 (
     const Real rho,

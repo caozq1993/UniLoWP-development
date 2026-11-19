@@ -19,14 +19,6 @@ inline Real Phi(const Real a)
     return 0.5*std::erfc(-a/std::sqrt(2.0));
 }
 
-//- Adiabatic (zero net heat flux) DIFFUSE wall temperature.
-//-
-//- The emitted Maxwellian is at rest with the density that mass balance gives
-//- (reflectedWallDensity), so the only remaining condition is energy:
-//-     E_out(Tw) = E_in(cell) ,
-//- with both sides taken as half-space energy fluxes (the same moments the
-//- flux kernel uses).  E_out increases monotonically with Tw, so a bisection is
-//- unconditionally safe; 40 steps give ~1e-12 relative on the bracket.
 inline Real adiabaticWallT
 (
     const Real Rgas,
@@ -109,9 +101,6 @@ BoundaryCondition::BoundaryCondition(const MeshPatch& mp)
     }
 }
 
-//----------------------------------------------------------------------------
-//  Channel (1): the analytic / wave ghost state.
-//----------------------------------------------------------------------------
 void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
 {
     const MeshPatch& mp = *in.mp;
@@ -134,10 +123,6 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
             out.isWall = true;
             if (rg <= rhoFloorFlux || Tg <= 0)
             {
-                //- Degenerate (vacuum) owner: keep a well-defined mirror
-                //- instead of a zero ghost.  A zero ghost makes consToPrim
-                //- report T = 0, which turns the face derivative into
-                //- 2*(0 - Tg)/h and the wave flux into a one-sided flux.
                 const Real rhoSafe = std::max(rg, rhoFloorFlux);
                 const Real tSafe   = (Tg > 0)
                     ? Tg : std::max(in.wallT, VSMALL_);
@@ -161,9 +146,6 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
             out.isWall = true;
             if (rg <= rhoFloorFlux || Tg <= 0)
             {
-                //- Near-vacuum owner: impose a defined wall Maxwellian
-                //- (rho -> floor, T = wallT) instead of a zero ghost, so the
-                //- face derivative stays finite and the flux stays two-sided.
                 const Vec3 UwL = localise(mp.U, in.e, nd);
                 const Real rhoSafe = std::max(rg, rhoFloorFlux);
                 const Real tSafe   = (in.wallT > 0)
@@ -201,19 +183,9 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         //----------------------------------------------- adiabaticWall
         case PatchKind::adiabaticWall:
         {
-            //- Fully diffuse (no-slip) wall with ZERO net heat flux: the wall
-            //- temperature is the one that makes the emitted half-space energy
-            //- flux equal the incident one (adiabaticWallT), so nothing is
-            //- added or removed through the wall.  The solved value is cached
-            //- on the patch for the parcel side (collideWall), which cannot see
-            //- the face state.
             out.isWall = true;
             if (rg <= rhoFloorFlux || Tg <= 0)
             {
-                //- Near-vacuum owner: the zero-heat-flux balance has no
-                //- incident energy to match, so use a defined rest
-                //- Maxwellian at the fallback temperature instead of a zero
-                //- ghost (which would make the face derivative T = 0).
                 const Real rhoSafe = std::max(rg, rhoFloorFlux);
                 const Real tSafe   = (Tg > 0)
                     ? Tg : std::max(in.wallT, VSMALL_);
@@ -269,15 +241,6 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         //------------------------------------------------------ reservoir
         case PatchKind::reservoir:
         {
-            //- Reservoir = fixed pressure and temperature, gas AT REST:
-            //- (rho_, T_) is the quiescent state, so p_res = rho_ R T_.
-            //- The ghost is imposed UNCONDITIONALLY (no pressure gate) and
-            //- only its v_n < 0 half is consumed, hence inflow for p_int < p_res,
-            //- outflow for p_int > p_res, and zero net mass flux exactly at
-            //- p_int = p_res -- the fixed point of the mass balance
-            //- (tools/bc_test.C checks M = 0 there).  The face pressure
-            //- (p_int + p_res)/2 pulls p toward p_res from both sides, so an
-            //- over-pressured cell is pushed back.
             out.isWall = false;
             if (rho_ <= rhoFloorFlux || T_ <= 0)
             {
@@ -326,22 +289,12 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
     }
 }
 
-//----------------------------------------------------------------------------
-//  Channel (3): one-way kinetic influx of the patch state.
-//    N = rho*[ sigma*phi(a) - Un*Phi(-a) ],   a = Un/sigma
-//  The net through the face is N - N_out(cell), which equals rho*Un when the
-//  cell sits at the patch state -- the invariant the straight-duct test
-//  checks.
-//----------------------------------------------------------------------------
 BoundaryCondition::Inflow BoundaryCondition::inflow(const Vec3& n) const
 {
     Inflow st;
     st.rho = rho_;
     st.T   = T_;
 
-    //- 'inlet' enters with the patch state drifting: the patch velocity
-    //- projected on the OUTWARD normal (negative on inflow).  'reservoir'
-    //- always enters with gas at rest, whatever the patch says.
     st.Un = (kind_ == PatchKind::inlet) ? (U_ & n) : Real(0);
     return st;
 }
@@ -425,11 +378,6 @@ PetscErrorCode BcSet::initialize(const std::vector<MeshPatch>& mp)
     bc_.reserve(mp.size());
     for (const MeshPatch& p : mp)
     {
-        //- 'reservoir' feeds its parcels with a half-Maxwellian AT REST
-        //- (InfluxLaw::halfMaxwellAtRest: sampleNormal/influxMass ignore U),
-        //- and its ghost is at rest too, so a nonzero patch velocity is
-        //- silently meaningless.  Warn instead of letting a configuration
-        //- believe it sets a moving reservoir.
         if (p.kind == PatchKind::reservoir && mag(p.U) > SMALL_)
         {
             WARN

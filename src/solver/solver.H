@@ -21,24 +21,8 @@
 #include "physics/reconstruction.H"
 #include "physics/relaxTarget.H"
 #include "state/conservedState.H"
+#include "state/regime.H"
 #include "state/stepDerived.H"
-
-//=====================================================================
-//  WPD+MC solver, solver.H
-//  Reference: Liu & Xu, arXiv:2606.26915, Sec. 3 and Fig. 3.
-//
-//  One time step (Fig. 3):
-//
-//    U^n, U_P^n, U_W^n = U^n - U_P^n                       (79)
-//    recover primitives -> tau, G, local horizon T, A0, A1  (50),(60)
-//    wave flux F_W,ij (Eq.57-59)  +  MC particles -> F_P,ij, U_P^{n+1}
-//    U^{n+1} = U^n - dt/V sum_f A_f (F_W,ij + F_P,ij)        (51)
-//    U_W^{n+1} = U^{n+1} - U_P^{n+1}                         (80)
-//
-//  The split is at the PDE level: T_c is the local mesh-scale evolution
-//  time (Eq.50), NOT the global time step, so the particle fraction is
-//  e^{-T_c/tau_c} and is independent of the smallest cell in the mesh.
-//=====================================================================
 
 namespace wpd
 {
@@ -86,16 +70,15 @@ public:
 
     PetscInt particleCount() const { return cloud.count(); }
 
-    //- The one vacuum test of the solver.  rho <= vacRho means the cell is
-    //- numerically dead: its T and |u| carry no physics.  Every pass asks this
-    //- question, so they can never disagree about which cells are alive.
-    bool isVacuumRho(const Real rho) const
+    //- Cumulative defect of the non-conservative switches U := P, one entry
+    //- per particleOnly cell and step (mass, |momentum|, energy).
+    Real defectMassTotal() const { return defectMass; }
+    Real defectMomTotal() const { return defectMomMag; }
+    Real defectEnergyTotal() const { return defectEnergy; }
+
+    bool isResolvable(const PetscInt c) const
     {
-        return derived.isVacuumRho(rho);
-    }
-    bool isVacuum(const PetscInt c) const
-    {
-        return derived.isVacuum(state, c);
+        return derived.isResolvable(state, c);
     }
 
 private:
@@ -120,6 +103,11 @@ private:
     //- primitives, nu, horizon, eta, A0/A1, alpha, particle resolution.
     StepDerived     derived;
 
+    //- Representation of every cell (waveActive / particleOnly) and the
+    //- physical envelope implied by the boundary data.
+    RegimeMap       regimes;
+    Envelope        envelope;
+
     //- Cumulative boundary mass ledger (positive = out of the fluid domain),
     //- indexed by PatchKind and split into the wave and particle channels.
     BoundaryLedger  ledger;
@@ -140,10 +128,6 @@ private:
     PetscInt        nd;
     PetscInt        ncomp;
 
-    //- Steady-window average of the cell state (props.steadyAverage).  One
-    //- sample per time step inside [start, end], weighted by its dt, so the
-    //- variance falls as the window length rather than as the snapshot count.
-    //- The mean is written as the companion '<stem>_mean.csv'.
     std::vector<Cons> meanAccum;
     Real              meanW = 0;
     PetscInt          meanSteps = 0;
@@ -152,6 +136,8 @@ private:
     Real     time;
 
     Real     lastDt = 0;
+    //- dt at which the CFL limiter was last reported (level 1 log).
+    Real     lastCflLogDt = 0;
     Real     lastDrho = 0;
     Real     lastDrhoU = 0;
     Real     lastDrhoE = 0;
@@ -160,12 +146,13 @@ private:
     double   wallStart = 0;
     PetscInt nReportRows = 0;
 
-    //- Realizability envelope (upper side): no state of this gas exceeds the
-    //- stagnation temperature T_cap or the stagnation-enthalpy speed u_cap.
-    Real tCap = 0;
-    Real uCap = 0;
-    Real energySink = 0;
-    PetscInt nEnergyCapped = 0;
+    //- Accumulated defect of the non-conservative switch U^{n+1} := P^{n+1}
+    //- in particleOnly cells (mass, |momentum|, energy).  This is a ledger of
+    //- the representation change, not a conservation law: the switch exists so
+    //- that a near-vacuum cell stays representable by its parcels.
+    Real defectMass = 0;
+    Real defectMomMag = 0;
+    Real defectEnergy = 0;
 
     //- Optional steady monitor (not a time average): it compares the owned
     //- conserved state with the state `steadyWindow` steps earlier.
@@ -191,11 +178,6 @@ private:
     PetscErrorCode computeRelaxationTarget();
 
     PetscErrorCode applyIncrement();
-
-    //- Conservative repopulation of a genuinely empty cell is NOT a repair
-    //- pass any more: an EMPTY cell converts its residual wave mass W to
-    //- parcels in the source sampler (see ParticleCloud::sampleWPD), which is
-    //- exactly the discrete vacuum limit A0 = 0.
 
     PetscErrorCode setInitialState();
 };

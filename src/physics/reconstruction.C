@@ -15,11 +15,6 @@ namespace
 {
 
 
-//- Slope limiter dispatcher.  Every branch takes the same pair
-//- (a = upwind one-sided difference, b = jump to the far cell) and returns
-//- the limited slope in the same units, so the stencil and the interface
-//- reconstruction are untouched by the choice.  All TVD branches return 0
-//- when a and b have opposite signs, i.e. at a local extremum.
 inline Real limitedSlope(const LimiterKind kind, const Real a, const Real b)
 {
     if (kind == LimiterKind::none) return 0.5*(a + b);
@@ -203,13 +198,6 @@ PetscErrorCode Reconstruction::computeFaceIncrements
         }
     }
 
-    //- Eq.(64) needs the ONE-SIDED difference phi_i - phi_{i-1} behind the
-    //- face, not a central gradient: a Green-Gauss gradient at a contact
-    //- discontinuity is built from the already-smeared face value and gives
-    //- a slope at a local extremum, which is exactly what the limiter must
-    //- forbid.  This helper walks the cell's other faces and picks the one
-    //- most anti-parallel to the face direction (the 1-D "i-1" neighbour),
-    //- rescaled to the face spacing.
     auto upwindDifference = [&](const PetscInt c, const PetscInt targetFace,
                                 const Vec3& dvec, const int k) -> Real
     {
@@ -269,11 +257,6 @@ PetscErrorCode Reconstruction::computeFaceIncrements
         }
         else
         {
-            //- Physical boundary: one-sided van Leer slope towards the face,
-            //- clamped to the cell/neighbour extrema.  dFace already spans the
-            //- cell-centre-to-face distance (h/2), so `slope` IS the increment
-            //- to the face; halving it again would leave a one-sided O(h)
-            //- error (the wall would see a state only a quarter-cell out).
             const Vec3 dFace = mesh.faceCenter[f] - mesh.cellCenter[o];
             for (PetscInt k = 0; k < ncg; ++k)
             {
@@ -351,18 +334,11 @@ Real Reconstruction::directionalSlope
     const Vec3&              t
 ) const
 {
-    //- The paper's reconstructed slope, not a cell-centred Green-Gauss
-    //- gradient.  Public entry point used by the horizon material derivative;
-    //- the tangential pass shares dirStencil().
     return slopeFromStencil(phi, c, dirStencil(c, t));
 }
 
 CellGrad Reconstruction::cellGradient(const PetscInt c) const
 {
-    //- One directional slope per Cartesian axis.  slopeFromStencil already
-    //- returns d(phi)/d(axis), so the vector is assembled directly; a
-    //- direction without a straddling neighbour pair stays at zero (that is
-    //- what happens across a one-cell homogeneous layer).
     CellGrad g;
     for (PetscInt d = 0; d < nd; ++d)
     {
@@ -411,9 +387,6 @@ FaceTanGrad Reconstruction::sideTangentialGrad
 
 PetscErrorCode Reconstruction::computeTangentialGradients()
 {
-    //- The face tangent plane is shared by both sides of the face.  Internal
-    //- faces average the two reconstructed slopes; a processor face keeps
-    //- its owner-side value here and averages with the exchanged pack below.
     const Vec3 planeNormal(0, 0, 1);
     PetscInt nFaces = 0;
     for (PetscInt f = 0; f < mesh.nFaces; ++f)
@@ -451,22 +424,18 @@ Cons Reconstruction::faceState
     const Vec3                 e[3]
 ) const
 {
-    //- A near-vacuum cell must not be extrapolated.  A TVD-limited slope may
-    //- still lift the face density up to the neighbour's value, which next to
-    //- a dead cell is orders of magnitude above its own content.  The flux
-    //- leaving such a cell then exceeds its whole mass every step, the
-    //- positivity limiter keeps 1e-4 of it, and the cell can never climb back
-    //- out of the vacuum: it decays geometrically, which is exactly the dead
-    //- cell this refill machinery otherwise has to keep repairing.  Its own
-    //- (first-order) state is the physical face value of a vacuum side.
-    if (!(tot[cell].rho > rhoFloorFlux))
+    //- First-order fallback: the cell-centred state localised to the face
+    //- frame.  It is what a failed reconstruction degrades to.
+    auto firstOrder = [&]()
     {
         Cons w0;
         w0.rho  = tot[cell].rho;
         w0.rhoE = tot[cell].rhoE;
         for (PetscInt k = 0; k < nd; ++k) w0.rhoU[k] = tot[cell].rhoU & e[k];
         return w0;
-    }
+    };
+
+    if (!(tot[cell].rho > rhoFloorFlux)) return firstOrder();
 
     const ConsInc& a = owner ? incOwner[face] : incNbr[face];
     Cons w;
@@ -476,6 +445,16 @@ Cons Reconstruction::faceState
     Vec3 m = tot[cell].rhoU;
     for (PetscInt k = 0; k < nd; ++k) m[k] += a[1 + k];
     for (PetscInt k = 0; k < nd; ++k) w.rhoU[k] = m & e[k];
+
+    //- A linear reconstruction is not positivity preserving: when it leaves
+    //- a non-realizable face state, that side is dropped to first order
+    //- instead of being repaired with a temperature/energy floor.
+    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    if (!std::isfinite(w.rho) || !std::isfinite(w.rhoE)
+        || !(w.rho > 0) || !(eInt > 0) || !std::isfinite(eInt))
+    {
+        return firstOrder();
+    }
     return w;
 }
 
@@ -493,9 +472,6 @@ PetscErrorCode Reconstruction::exchangeFacePacks
     PetscCallMPI(MPI_Comm_size(mesh.comm, &nranks));
     if (nranks == 1) return PETSC_SUCCESS;
 
-    //- Local processor faces: the receiver identifies a pack's crossing face
-    //- as the one whose centroid is nearest (a few dozen per rank, so the
-    //- linear search is negligible and needs no cross-rank numbering).
     std::vector<PetscInt> procFaces;
     for (PetscInt f = 0; f < nf; ++f)
     {
@@ -551,12 +527,6 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         sendRec.push_back(rec);
     }
 
-    //- MPI_Alltoallv requires a RANK-MAJOR send buffer: all entries for
-    //- destination 0, then all for destination 1, ...  The previous code
-    //- packed (face, destination) interleaved, so the counts were right but
-    //- the received payload belonged to the wrong faces; that is why ~800
-    //- processor faces had no matching pack despite every partner centre
-    //- existing.  Pack by destination here.
     const PetscInt nSendFaces = static_cast<PetscInt>(sendCent.size());
     const PetscInt nSend =
         nSendFaces*static_cast<PetscInt>(nranks - 1);

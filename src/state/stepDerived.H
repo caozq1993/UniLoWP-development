@@ -8,30 +8,9 @@
 #include "config/gasModel.H"
 #include "core/types.H"
 #include "mesh/mesh.H"
+#include "state/conservedState.H"
 #include "config/properties.H"
 #include "physics/relaxTarget.H"
-
-//=====================================================================
-//  Per-step derived quantities, state/stepDerived.H
-//
-//  Everything in this class is a FUNCTION of the start-of-step total
-//  state U^n and the mesh:
-//
-//    prim[c]         rho, U, T, a                      (recovered once)
-//    cellRate[c]     sum_f (|u.n_f| + a) A_f           Eq.(50) rate sum
-//    nu[c]           p/mu                              Eq.(62)
-//    horizon[c]      T_c = CFL_l V_c / cellRate_c      Eq.(50)
-//    eta[c]          T_c/tau_c
-//    A0[c], A1[c]    1-e^{-eta}, 1-(1+eta)e^{-eta}     Eq.(60)
-//    alphaSrc[c]     max(0, 1 - D_t T_c)               Eq.(66)
-//    parcelMassCell  rho_c V_c / N_r
-//    parcelCountTarget  e^{-eta_c} N_r
-//
-//  `prim` and `cellRate` are cached; `invalidate()` is the ONLY way to
-//  mark them stale.  It is called explicitly by whoever changes the
-//  total state outside the regular step (a repair, a restart); the state
-//  book never calls back into the solver.
-//=====================================================================
 
 namespace wpd
 {
@@ -61,9 +40,6 @@ public:
     //- (A0 = A1 = alpha = 1, everything else zero).
     void resize(const PetscInt nCells);
 
-    //- A direction with exactly one cell layer is homogeneous: its
-    //- symmetry/wedge faces are mesh artefacts and are excluded from the
-    //- horizon and the CFL sum.
     void computeHomogeneousAxes();
     PetscBool homogeneousFace(const PetscInt face) const;
 
@@ -72,13 +48,12 @@ public:
     void invalidate() { primRateValid = PETSC_FALSE; }
     PetscBool valid() const { return primRateValid; }
 
-    bool isVacuumRho(const Real rho) const { return !(rho > vacRho); }
-    bool isVacuum(const ConservedState& state, const PetscInt c) const;
+    static bool isResolvable(const Cons& w);
+    bool isResolvable(const ConservedState& state, const PetscInt c) const
+    {
+        return isResolvable(state.total[c]);
+    }
 
-    //- Reference state of the flow (inlet state, or the densest initial
-    //- cell), frozen at start-up.  It never enters the conservation laws; it
-    //- is the fixed scale of the EMPTY/GAS threshold
-    //-     vacRho = max(vacuumFloor, vacuumRatio*refRho).
     void setReference(const Real rhoIn, const Real TIn)
     {
         refRho = rhoIn;
@@ -127,16 +102,16 @@ public:
     std::vector<RelaxTarget> target;
     std::vector<CellGrad>    cgrad;
 
-    //- Particle resolution of every cell.
     std::vector<Real>        parcelMassCell;
     std::vector<Real>        parcelCountTarget;
-
-    //- Vacuum detection threshold: vacRho = max(floor, ratio*rhoMax).  It is
-    //- a detection threshold only; no state is clipped to it.
-    Real                     vacRho = 0;
+    std::vector<Real>        parcelMassTarget;
 
     PetscBool                homogeneous[3] =
                              {PETSC_FALSE, PETSC_FALSE, PETSC_FALSE};
+
+    //- Reference density of the case (inlet state, or the densest cell of the
+    //- initial field).  Read-only: it is a reporting scale, not a threshold.
+    Real refDensity() const { return refRho; }
 
 private:
 

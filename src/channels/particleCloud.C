@@ -105,13 +105,15 @@ PetscErrorCode ParticleCloud::evolve
               static_cast<int>(step), static_cast<double>(dt),
               static_cast<int>(nAlive));
 
-    //- The face ledger is NOT reset here: the inlet injection of this step is
-    //- metered before the parcels fly (see Solver::evolution), so the caller
-    //- clears it and both the inflow and the flight book into the same
-    //- per-step ledger that the wave channel turns into dw.
     nSymHits = 0;
+    nDiffuseHits = 0;
     nVacuumEscape = 0;
     pSymImpulse = 0;
+    if (patchHits.size() != mesh->patches.size())
+    {
+        patchHits.assign(mesh->patches.size(), 0);
+    }
+    std::fill(patchHits.begin(), patchHits.end(), 0);
     outbox.clear();
     nMigratedOut = 0;
     nMigratedIn = 0;
@@ -128,20 +130,42 @@ PetscErrorCode ParticleCloud::evolve
             static_cast<int>(ip), static_cast<int>(c)
         );
 
-        //- No collision-time draw and no truncated trajectory: Eq.(73) is
-        //- x^{n+1}=x^n+xi*dt for every persistent particle.  Relaxation is
-        //- deferred until all transport/MPI migration has finished.
         PetscCall(fly(ip, dt, step));
     }
 
     LOG
     (
         2,
-        "[particles] full-dt transport done: alive=%d wallHits=%d "
-        "vacuumEscapes=%d symImpulse=%.6e",
+        "[particles] full-dt transport done: alive=%d specHits=%d "
+        "diffHits=%d vacuumEscapes=%d symImpulse=%.6e",
         static_cast<int>(nAlive), static_cast<int>(nSymHits),
+        static_cast<int>(nDiffuseHits),
         static_cast<int>(nVacuumEscape), static_cast<double>(pSymImpulse)
     );
+
+    if (step <= 1)
+    {
+        PetscInt lh = 0, lx = 0;
+        for (const PetscInt h : patchHits) { lh += h; lx = std::max(lx, h); }
+        PetscInt red[5] = {lh, nDiffuseHits, nSymHits, nVacuumEscape, 0};
+        PetscCallMPI
+        (
+            MPI_Allreduce(MPI_IN_PLACE, red, 4, MPIU_INT, MPI_SUM, mesh->comm)
+        );
+        PetscCallMPI
+        (
+            MPI_Allreduce(&lx, &red[4], 1, MPIU_INT, MPI_MAX, mesh->comm)
+        );
+        LOG
+        (
+            0, "[g2] boundary crossings (global): total=%d "
+            "diffuse=%d specular=%d escape=%d maxLocal=%d nPatches=%d",
+            static_cast<int>(red[0]), static_cast<int>(red[1]),
+            static_cast<int>(red[2]), static_cast<int>(red[3]),
+            static_cast<int>(red[4]),
+            static_cast<int>(mesh->patches.size())
+        );
+    }
     return PETSC_SUCCESS;
 }
 
@@ -173,10 +197,6 @@ PetscErrorCode ParticleCloud::applySurvival
             "applySurvival: particle %d terminal cell %d is invalid or unowned",
             static_cast<int>(ip), static_cast<int>(c)
         );
-        //- Eq.(74): a parcel in cell i is retained with r_i = exp(-dt nu_i),
-        //- the frozen collision rate of its terminal owned cell.  This is the
-        //- paper's single-cell prescription (the same rate the source sampled
-        //- from this cell uses), so survival and source share one r.
         const Real rate = nu[c];
         PetscCheck
         (
@@ -189,9 +209,6 @@ PetscErrorCode ParticleCloud::applySurvival
         rMax = std::max(rMax, r);
         ++candidates;
 
-        //- Eq.(74): retention probability r_i, evaluated after all migration
-        //- has finished so cell[ip] is a valid owned cell.  A separate domain
-        //- tag keeps this stream away from the flight and source streams.
         Rng rng
         (
             cellStreamSeed(stepStreamSeed(props->seed, step, 2), RNGKey[ip])

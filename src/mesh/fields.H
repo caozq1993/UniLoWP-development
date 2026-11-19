@@ -11,11 +11,6 @@
 namespace wpd
 {
 
-//- The total book U on a distributed DMPlex.  Only U needs a halo: the wave
-//- and particle books are diagnostics that no pass reads outside the owned
-//- cells (they are written from the solver arrays directly).
-//-   global Vec carries owned-cell dofs only (PetscSection, ghost dof 0)
-//-   local  Vec carries owned + ghost cells (DMGlobalToLocal)
 class Fields
 {
 public:
@@ -39,9 +34,6 @@ public:
     PetscErrorCode create(Mesh& meshIn, const PetscInt ncompIn);
     PetscErrorCode destroy();
 
-    //- Refresh the local ghosted vector from the global one and read the
-    //- cell states back into the solver array (all local cells).  This is the
-    //- per-step halo fill of U.
     PetscErrorCode refresh(std::vector<Cons>& tot);
 
     //- Write owned-cell states to the global vector (publishes U for the

@@ -54,9 +54,6 @@ PetscErrorCode ParticleCloud::heatFlux
     q.assign(static_cast<std::size_t>(mesh->nCells), Vec3(0, 0, 0));
     if (pi) pi->assign(static_cast<std::size_t>(mesh->nCells), SymTensor());
 
-    //- Cell mean velocity of the TOTAL state: the peculiar velocity xi - U_c
-    //- of Eq.(6) is measured against the full cell population, not the
-    //- particle half.
     std::vector<Vec3> u
     (
         static_cast<std::size_t>(mesh->nCells), Vec3(0, 0, 0)

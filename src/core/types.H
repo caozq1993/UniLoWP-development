@@ -132,9 +132,6 @@ struct Cons
     Cons(const Real r, const Vec3& m, const Real e) : rho(r), rhoU(m), rhoE(e) {}
 };
 
-//- Finite-value test of a conserved state.  It precedes every comparison:
-//- NaN makes both rho < 0 and a vacuum test false, so it must never be
-//- mistaken for either.
 inline bool finiteConserved(const Cons& w)
 {
     return std::isfinite(w.rho) && std::isfinite(w.rhoU.x)
@@ -146,10 +143,6 @@ inline bool finiteConserved(const Cons& w)
 //- boundary layers (kept here so mesh.H does not depend on properties.H).
 enum class PatchKind
 {
-    //- WALL CLASSIFICATION.  Two axes -- energy (adiabatic vs isothermal) and
-    //- tangential momentum (slip = specular vs no-slip = diffuse).  The fourth
-    //- corner (isothermal + specular) is not physical: a specular reflection is
-    //- elastic, it cannot exchange energy.
     symmetry,      //- geometric alias of slipWall (a symmetry plane)
     wedge,         //- geometric alias of slipWall (1-cell-thick cut plane)
     slipWall,      //- ADIABATIC + SLIP: specular image, no mass/energy/shear
@@ -158,11 +151,6 @@ enum class PatchKind
     adiabaticWall, //- ADIABATIC + NO-SLIP: fully diffuse at the wall temperature
                    //- that makes the net wall heat flux zero (solved per face)
     inlet,         //- ghost = patch state (rho, U, T); under subsonic
-                   //- back-pressure it follows the interior state instead
-    //- Fixed pressure p = rho R T, fixed temperature T, gas AT REST (U = 0).
-    //- The ghost is imposed unconditionally, so the face sees reservoir gas
-    //- from both sides: inflow when p_int < p_res, outflow when p_int > p_res,
-    //- and zero net mass flux exactly at p_int = p_res.
     reservoir,
     outlet,        //- zero-gradient copy of the owner state
     vacuum,        //- zero-state ghost: open face, outflow only
@@ -172,9 +160,6 @@ enum class PatchKind
     undefined
 };
 
-//- The ONE user-facing keyword of a patch kind (the only string
-//- parsePatchKind accepts).  Single source for every log line that prints a
-//- boundary type, so a renamed kind cannot keep printing its old name.
 inline const char* patchKindName(const PatchKind kind)
 {
     switch (kind)
@@ -193,9 +178,6 @@ inline const char* patchKindName(const PatchKind kind)
     }
 }
 
-//- Physical state imposed on (or solved for) one boundary patch.  The mesh
-//- stores a PatchSpec per patch; the boundary layer turns it into concrete
-//- ghost states and wall temperatures.
 struct PatchSpec
 {
     PatchKind kind;

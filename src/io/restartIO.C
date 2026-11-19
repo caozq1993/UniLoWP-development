@@ -38,9 +38,6 @@ PetscErrorCode RestartIO::write
 {
     namespace fs = std::filesystem;
 
-    //- PETSc binary restart is serial-only.  A multi-rank run that has already
-    //- reached endTime must not abort while writing an optional file: skip it
-    //- with a loud message instead (the snapshots carry the full state).
     if (PetscGlobalSize > 1)
     {
         LOG

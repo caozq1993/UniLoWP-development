@@ -11,31 +11,6 @@
 #include "config/properties.H"
 #include "core/meshTools.H"
 
-//=====================================================================
-//  Boundary conditions, boundary.H
-//  Reference: Liu & Xu, arXiv:2606.26915, Sec. 3.3.
-//
-//  A boundary patch has THREE channels that must describe the same physics:
-//
-//    (1) ghost()          -- the analytic/wave face state of Eq.(56)-(59);
-//    (2) particleAction() -- what an outgoing parcel does at the face;
-//    (3) influxMass()/sampleNormal() -- how parcels enter the domain.
-//
-//  They live in ONE BoundaryCondition object so a patch can no longer be
-//  changed in one channel and left stale in another.  The standard kinds
-//  are, by behaviour:
-//
-//    symmetry, wedge, slipWall  specular (adiabatic) reflection, no mass,
-//                               energy or shear transfer
-//    isothermalWall             diffuse/specular Maxwell mix at Tw
-//    adiabaticWall              fully diffuse at the Tw that makes the net
-//                               wall heat flux zero (solved per face)
-//    inlet                      fixed drifting state (rho_,U_,T_)
-//    reservoir                  fixed (rho_,T_), gas at rest, imposed ghost
-//    outlet                     transmissive (zero gradient), parcels leave
-//    vacuum                     empty ghost, parcels leave
-//=====================================================================
-
 namespace wpd
 {
 
@@ -103,9 +78,6 @@ public:
     //- Channel (1): analytic ghost state.
     void ghost(const GhostIn& in, GhostOut& out) const;
 
-    //- The state the parcels must be injected with.  Channel (1) and
-    //- channel (3) use the same state: 'inlet' enters with the patch drift,
-    //- 'reservoir' with the patch (rho,T) at rest.
     struct Inflow
     {
         Real rho = 0;

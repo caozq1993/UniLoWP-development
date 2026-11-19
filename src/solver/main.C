@@ -93,10 +93,22 @@ int main(int argc, char** argv)
     }
 
     PetscInt stepGuard = 0;
-    //- Termination is time based (endTime) as in OpenFOAM; there is no
-    //- user-facing step cap.  This constant is a defensive guard that stops a
-    //- corrupt or non-advancing time loop from running forever.
     const PetscInt stepGuardLimit = 20000000;
+
+    auto stage = [&](const char* label, PetscErrorCode ierr) -> PetscErrorCode
+    {
+        if (!ierr) return PETSC_SUCCESS;
+        std::fprintf
+        (
+            stderr, "[fatal] rank=%d step=%d t=%.6e stage=%s ierr=%d\n",
+            static_cast<int>(PetscGlobalRank),
+            static_cast<int>(solver.currentStep()),
+            static_cast<double>(solver.currentTime()), label,
+            static_cast<int>(ierr)
+        );
+        std::fflush(stderr);
+        return ierr;
+    };
 
     while (solver.currentTime() < props.endTime - 1.0e-14)
     {
@@ -121,7 +133,7 @@ int main(int argc, char** argv)
         }
 
         Real dt = 0;
-        PetscCall(solver.computeDeltaT(dt));
+        PetscCall(stage("computeDeltaT", solver.computeDeltaT(dt)));
 
         const Real remaining = props.endTime - solver.currentTime();
         if (dt > remaining) dt = remaining;
@@ -134,31 +146,31 @@ int main(int argc, char** argv)
         );
 
         //- Evolve the solution
-        PetscCall(solver.evolution(dt));
+        PetscCall(stage("evolution", solver.evolution(dt)));
         //- Check for steady-state
-        PetscCall(solver.checkSteady());
+        PetscCall(stage("checkSteady", solver.checkSteady()));
 
         if (solver.currentStep() % props.reportInterval == 0)
         {
-            PetscCall(solver.report("step"));
+            PetscCall(stage("report", solver.report("step")));
         }
 
         if (props.writeEverySteps > 0
             && solver.currentStep() % props.writeEverySteps == 0)
         {
-            PetscCall(solver.writeState
+            PetscCall(stage("writeState", solver.writeState
             (
                 stamped(props.outputFile, solver.currentStep())
-            ));
+            )));
             lastWritten = solver.currentTime();
         }
         else if (props.writeEverySteps <= 0
                  && solver.currentTime() >= nextWrite - 1.0e-14)
         {
-            PetscCall(solver.writeState
+            PetscCall(stage("writeState", solver.writeState
             (
                 stamped(props.outputFile, solver.currentStep())
-            ));
+            )));
             lastWritten = solver.currentTime();
             nextWrite += (props.writeInterval > 0)
                        ? props.writeInterval : GREAT_;
@@ -169,20 +181,20 @@ int main(int argc, char** argv)
 
     if (lastWritten < props.endTime - 1.0e-14)
     {
-        PetscCall(solver.writeState(props.outputFile));
+        PetscCall(stage("writeState-final", solver.writeState(props.outputFile)));
     }
 
     if (props.restartWrite && !props.restartFile.empty())
     {
-        PetscCall(solver.writeRestart(props.restartFile));
+        PetscCall(stage("writeRestart", solver.writeRestart(props.restartFile)));
     }
 
-    PetscCall(solver.report("final"));
+    PetscCall(stage("report-final", solver.report("final")));
 
     {
         Totals book, part;
-        PetscCall(solver.totalsBook(book));
-        PetscCall(solver.totalsParticle(part));
+        PetscCall(stage("totalsBook", solver.totalsBook(book)));
+        PetscCall(stage("totalsParticle", solver.totalsParticle(part)));
 
         const auto wallEnd = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>
@@ -226,11 +238,22 @@ int main(int argc, char** argv)
             static_cast<double>(book.mass),
             static_cast<double>(book.energy)
         );
+        //- Ledger of the representation switches: every particleOnly cell
+        //- replaces Eq.(51) by U := P, and the discarded balance is summed
+        //- here.  It is reported, never fed back.
+        LOG
+        (
+            0,
+            "[main] defect (U:=P): mass=%.12e momentum=%.12e energy=%.12e",
+            static_cast<double>(solver.defectMassTotal()),
+            static_cast<double>(solver.defectMomTotal()),
+            static_cast<double>(solver.defectEnergyTotal())
+        );
     }
 
-    PetscCall(solver.finalize());
-    PetscCall(mesh.destroy());
+    PetscCall(stage("solver.finalize", solver.finalize()));
+    PetscCall(stage("mesh.destroy", mesh.destroy()));
 
-    PetscCall(PetscFinalize());
+    PetscCall(stage("PetscFinalize", PetscFinalize()));
     return 0;
 }

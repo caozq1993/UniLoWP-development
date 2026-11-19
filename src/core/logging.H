@@ -21,12 +21,6 @@ inline int& debugLevel()
     return level;
 }
 
-//- By default levels <= 2 print from rank 0 only: every collectible
-//- aggregate (step context, flux budgets, sampler split, update health) is
-//- already global, and an un-gated parallel run otherwise writes one
-//- identical line per rank per step.  Set LOG_ALL=1 to see every rank
-//- (used when debugging a rank-local asymmetry); owner-specific traces
-//- (a worst cell on its owning rank) use LOG_ANY instead.
 inline bool& logAllRanks()
 {
     static bool all = []()
@@ -37,9 +31,6 @@ inline bool& logAllRanks()
     return all;
 }
 
-//- Short prefix policy: milestones and per-report rows print as "[INFO] ",
-//  diagnostics at level 2 keep "[DEBUG][file:line] " so they remain locatable,
-//  warnings print as "[WARN] " regardless of the configured verbosity.
 inline void logMessage
 (
     const char* file,

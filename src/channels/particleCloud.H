@@ -15,9 +15,8 @@
 namespace wpd
 {
 
-//- Symmetric second-moment tensor of the particle component.  Its isotropic
-//- part is the particle pressure; the deviatoric part is the kinetic stress
-//- that a Maxwellian wave channel cannot carry.
+class ConservedState;
+
 struct SymTensor
 {
     Real xx = 0, yy = 0, zz = 0, xy = 0, xz = 0, yz = 0;
@@ -30,9 +29,6 @@ public:
     Mesh* mesh;                             // mesh
     const Props* props;                           // case configuration
     GasModel gas;                                 // single source of R/nDOF/Pr
-    //- Boundary conditions (owned by Solver).  The parcel channel must
-    //- read the same objects as the analytic channel, otherwise the two
-    //- halves of a boundary drift apart.
     BcSet* bcs = nullptr;
 
     std::vector<Real> x, y, z;                    // position
@@ -49,22 +45,16 @@ public:
     std::vector<Real> crossedEnergy;              // per-face crossed energy
     std::vector<Vec3> crossedMomentum;            // per-face crossed momentum
 
-    //- Per-cell source mass that the random count rounding could not deliver
-    //- in this step.  It is carried to the next step instead of being dropped
-    //- (Ns == 0 would otherwise lose the whole dM of a low-density cell).
     std::vector<Real> sourceCarry;
 
 
     PetscInt nAbsorbed;                           // relaxation sink count
-    PetscInt nSymHits, nVacuumEscape;             // boundary counts
+    PetscInt nSymHits, nDiffuseHits, nVacuumEscape;   // boundary counts
+    std::vector<PetscInt> patchHits;
     Real pSymImpulse;                                      // symmetry-wall impulse
 
     struct Migrant                                // parcel crossing a rank boundary
     {
-        //- The crossing face is identified by its CENTROID: the two ranks
-        //- compute the same geometric point, and the receiver matches the
-        //- nearest local processor face.  (DMPlex point ids are renumbered
-        //- per rank after distribution, so they cannot be used here.)
         Vec3 fc;
         Real x, y, z, vx, vy, vz, ei, mass, rem;  // state + remaining flight time
         PetscInt RNGKey;                          // RNG key
@@ -112,19 +102,6 @@ public:
         const std::vector<Real>& nu
     );
 
-    //- WPD Part I MC source, Eq.(66)-(67) and Eq.(75):
-    //-   P_src,i,k = G_i,k exp(-Phi_i,k(T_i)) alpha_i,k ,
-    //-   alpha_i,k = max(0, 1 - D_t T_i(xi_k)),
-    //-   dM        = (1-e^{-dt nu_i}) e^{-eta_i} alpha_i rho_i V_i .
-    //- Second order: G is the relaxation target of relaxTarget.H, and the
-    //- in-cell field rho(x), U(x), T(x) is its limited linear reconstruction
-    //- (CellGrad).  Positions are uniform in the cell, the parcel mass is
-    //- rho(x_k) weighted, and the velocity of parcel k is drawn from
-    //- N(U(x_k), T(x_k)).  Eq.(75) then projects the WHOLE batch onto the
-    //- cell-mean moments of G -- mass, momentum, total energy, rotational
-    //- energy and the heat flux q -- so A0 + e^{-eta} = 1 still holds
-    //- exactly.  Initial seed P^0 = e^{-eta} G (alpha = 1).
-
     PetscErrorCode sampleWPD
     (
         const Real   dt,
@@ -139,8 +116,16 @@ public:
         const std::vector<CellGrad>&    grad,
         const std::vector<Real>& mParcel,   // per-cell reference parcel mass
         const std::vector<Cons>& wave,      // U_W = U - U_P (EMPTY source)
-        const Real   vacRho,                // fixed EMPTY/GAS threshold
         const bool   initial
+    );
+
+    //- Downward-only mass enclosure: P_mass <= e^{-eta} rho V.  The excess
+    //- stays in W = U - P; velocities and specific internal energy are never
+    //- modified.
+    PetscErrorCode encloseParticleMass
+    (
+        const std::vector<Real>& massTarget,
+        const PetscInt           step
     );
 
 
@@ -155,10 +140,6 @@ public:
         const std::vector<Real>& mParcel
     );
 
-    //- Keep the live count of every cell inside [countTarget/2, 2*countTarget]
-    //- by splitting or merging parcels.  Both operations conserve mass,
-    //- momentum and total energy exactly, so the particle book never moves;
-    //- only the statistical resolution changes.
     PetscErrorCode reweight
     (
         const std::vector<Real>& countTarget,
@@ -167,12 +148,6 @@ public:
 
     PetscErrorCode moments(std::vector<Cons>& wp) const;
 
-    //- WPD particle heat flux, Eq.(6):
-    //-   q_P = (1/V) sum_p m_p 1/2 |xi_p - U_c|^2 (xi_p - U_c).
-    //- Used to split the relaxation target heat flux as q = A1 q_NS + q_P.
-    //- Optional output pi is the particle pressure tensor
-    //- Pi_ij = (1/V) sum_p m_p c_i c_j, so the wall-flux correction can form
-    //- the kinetic residual tau_ij = Pi_ij - p delta_ij in the same sweep.
     PetscErrorCode heatFlux
     (
         const std::vector<Cons>& tot,

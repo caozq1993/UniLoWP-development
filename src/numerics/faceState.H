@@ -6,34 +6,9 @@
 #include "physics/kineticModel.H"
 #include "physics/reconstruction.H"
 
-//=====================================================================
-//  Face-state helpers shared by the wave and particle channels,
-//  numerics/faceState.H
-//=====================================================================
-
 namespace wpd
 {
 
-//- Realizability cleaning for a RECONSTRUCTED face state.  A non-finite or
-//- non-positive limited state falls back to the zero state: the face flux
-//- then receives only the neighbour half-space contribution, which is the
-//- physical one-sided flux of a vacuum face.  No density floor is applied.
-inline void sanitiseFace(Cons& W, const GasModel& gas)
-{
-    if (!std::isfinite(W.rho) || !(W.rho > 0))
-    {
-        W = Cons();
-        return;
-    }
-    const Real eKin = 0.5*magSqr(W.rhoU)/W.rho;
-    const Real eMin = eKin + 1.0e-12*W.rho*gas.R;
-    if (!(W.rhoE >= eMin)) W.rhoE = eMin;
-}
-
-//- Fill the tangential part of the face gradient from the reconstructed
-//- slopes.  The three projections (tg.u0 & e[d], tg.u1 & e[d], tg.u2 & e[d])
-//- do not depend on the test direction, so they are formed once per face
-//- instead of once per (a,d) pair.
 inline void fillTangentialGrad
 (
     FaceGrad&          fgrad,

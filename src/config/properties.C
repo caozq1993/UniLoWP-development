@@ -31,13 +31,15 @@ Props::Props()
     //- file (initFieldsFile) and has no built-in or default state.
     initFieldsFile(""),
     refParcelsPerCell(100), moleculeMass(0.0), seed(12345),
-    vacuumFloor(1.0e-12), vacuumRatio(1.0e-7),
-    CFL_l(1.0), tCapMargin(2.0),
+    //- etaNum = 1e-3: below this A0 the wave channel carries less than a
+    //- tenth of a percent of the cell content, i.e. far below the Monte-Carlo
+    //- noise of U_P (~2%), so such a cell is represented by its parcels alone.
+    CFL_l(1.0), etaNum(1.0e-3), cflParticle(0.5),
+    defectTol(1.0e-8), regimeHysteresis(2),
     //- P1-1 (M1): paper II solves with the Shakhov collision model, so it is
     //- the global default.  'bgk' remains available by name.
     collisionModel("shakhov"), prandtl(2.0/3.0),
     limiter(LimiterKind::vanLeer),
-    strictConservation(PETSC_TRUE),
     endTime(0.0), adjustTimeStep(PETSC_FALSE), deltaT(0.0), maxCo(0.4),
     reportInterval(20), writeInterval(0.15), writeEverySteps(0),
     steadyCheck(PETSC_FALSE), steadyTol(1.0e-4), steadyWindow(200),
@@ -189,9 +191,6 @@ PetscInt getInt
     std::exit(PETSC_ERR_ARG_WRONG);   //- unreachable, silences [[noreturn]]
 }
 
-//- Strict real parser: every character must be consumed (strtod semantics),
-//- so "1e-3x" is rejected instead of silently read as 1e-3.  The communicator
-//- defaults to PETSC_COMM_SELF for call sites outside readProperties.
 Real getReal
 (
     const Dict& d,
@@ -367,9 +366,6 @@ PetscErrorCode readProperties
         }
     };
 
-    //- Every gas/geometry identity below is case data: no default survives in
-    //- the solver, so a deck that forgets one fails here instead of silently
-    //- running with a value nobody chose.
     PetscCall(requireKeys(comm, d, filename, {"dim"}));
     props.dim  = getInt(d, "dim", 0, comm);
     props.meshFile = getStr(d, "mesh.file", props.meshFile);
@@ -379,19 +375,7 @@ PetscErrorCode readProperties
         !props.meshFile.empty(), comm, PETSC_ERR_ARG_WRONG,
         "mesh.file is required: the mesh is read from an external Gmsh .msh"
     );
-    //- There is no axisymmetric switch: axisymmetric cases are a genuine 3-D
-    //- one-layer 5-degree wedge (dim 3), with the two cut planes declared as
-    //- wedge patches.  A 2-D (x, r) planar mesh is not a supported setup.
 
-    //- Gas identity is the DSMC set: (molecule mass, diameter, viscosity
-    //- index, nDOF).  The molecule mass is the input and R = k_B/m follows
-    //- from it, so the two can never disagree.  'R' is rejected rather than
-    //- ignored, so a deck cannot keep a gas constant the solver no longer
-    //- reads.
-    //- Density has no reference input: it comes from the initial field and the
-    //- boundary conditions (solver.initialize picks the reference state out of
-    //- them).  'rhoRef' is rejected rather than ignored for the same reason as
-    //- 'R' -- a deck must not keep a knob that no longer exists.
     PetscCheck
     (
         !has(d, "rhoRef"), comm, PETSC_ERR_ARG_WRONG,
@@ -431,22 +415,6 @@ PetscErrorCode readProperties
     props.dRef   = getReal(d, "dRef", 0.0);
     props.nDOF   = getInt(d, "nDOF", 0, comm);
 
-    //- Vacuum detection, optional: a cell is vacuum when
-    //- rho <= max(vacuumFloor, vacuumRatio*rhoMax).
-    props.vacuumFloor = getReal(d, "vacuumFloor", props.vacuumFloor);
-    props.vacuumRatio = getReal(d, "vacuumRatio", props.vacuumRatio);
-    PetscCheck
-    (
-        props.vacuumFloor > 0 && props.vacuumRatio > 0, comm,
-        PETSC_ERR_ARG_OUTOFRANGE,
-        "'%s': vacuumFloor=%g and vacuumRatio=%g must both be > 0",
-        filename, static_cast<double>(props.vacuumFloor),
-        static_cast<double>(props.vacuumRatio)
-    );
-
-    //- Particle resolution: one integer, the reference parcel count of a
-    //- cell in the free-molecular limit.  m_p,i = rho_i V_i / N_r is the
-    //- parcel mass of cell i and a cell keeps e^{-eta_i} N_r parcels.
     PetscCall(requireKeys
     (
         comm, d, filename, {"refParcelsPerCell"}
@@ -485,13 +453,38 @@ PetscErrorCode readProperties
         static_cast<double>(props.CFL_l)
     );
 
-    props.tCapMargin = getReal(d, "tCapMargin", props.tCapMargin);
+    props.etaNum = getReal(d, "etaNum", props.etaNum);
     PetscCheck
     (
-        props.tCapMargin >= 1.0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "tCapMargin must be >= 1 (got %g): a smaller value clips the physical "
-        "post-shock temperature", static_cast<double>(props.tCapMargin)
+        props.etaNum > 0 && props.etaNum < 0.5, comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "etaNum (A0 resolution threshold) must be in (0, 0.5) (got %g)",
+        static_cast<double>(props.etaNum)
     );
+    props.cflParticle = getReal(d, "cflParticle", props.cflParticle);
+    PetscCheck
+    (
+        props.cflParticle > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "cflParticle must be positive (got %g)",
+        static_cast<double>(props.cflParticle)
+    );
+    props.defectTol = getReal(d, "defectTol", props.defectTol);
+    PetscCheck
+    (
+        props.defectTol > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "defectTol must be positive (got %g)",
+        static_cast<double>(props.defectTol)
+    );
+    props.regimeHysteresis = getInt
+    (
+        d, "regimeHysteresis", props.regimeHysteresis, comm
+    );
+    PetscCheck
+    (
+        props.regimeHysteresis >= 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "regimeHysteresis must be >= 0 (got %d)",
+        static_cast<int>(props.regimeHysteresis)
+    );
+
     PetscCall(requireKeys(comm, d, filename, {"collisionModel"}));
     props.collisionModel = getStr
     (
@@ -504,13 +497,6 @@ PetscErrorCode readProperties
         "collisionModel must be 'bgk' or 'shakhov' (got '%s')",
         props.collisionModel.c_str()
     );
-    //- Pr has no default.  The Shakhov model closes the heat flux with
-    //- kappa = cp*mu/Pr, so Pr is a property of the collision MODEL, not a
-    //- molecular constant: it cannot be derived from (moleculeMass, dRef,
-    //- omega, nDOF).  For a monatomic gas the Chapman-Enskog value is exactly
-    //- 2/3 (kappa = (15/4)(k_B/m)mu with cp = (5/2)(k_B/m)); a multi-atomic
-    //- gas needs its own number, and Eucken, 4*gamma/(9*gamma-5), is only an
-    //- approximation to it (0.737 at nDOF = 5 vs ~0.71 for air).
     PetscCheck
     (
         has(d, "Pr"), comm, PETSC_ERR_ARG_WRONG,
@@ -518,9 +504,6 @@ PetscErrorCode readProperties
         "gas-specific value for a multi-atomic one", filename
     );
     props.prandtl = getReal(d, "Pr", props.prandtl);
-    //- Slope limiter of the second-order reconstruction (Eq.64).  Optional:
-    //- the default is the paper's van Leer limiter, so a plain deck keeps the
-    //- published scheme.  The name is matched case-insensitively.
     {
         std::string name = getStr(d, "limiter", "vanleer");
         std::string lower(name);
@@ -544,11 +527,6 @@ PetscErrorCode readProperties
             );
         }
     }
-    //- Gradient reconstruction.  The weighted least-squares path was removed
-    //- (unstable at Kn = 1 on a cold hypersonic wall), so van Leer Eq.(64) is
-    //- the only scheme.  The key is still read so that a deck asking for wlsq
-    //- fails loudly instead of silently running a different reconstruction.
-    //- Case-insensitive.
     {
         std::string name = getStr(d, "reconstruction", "vanleer");
         std::string lower(name);
@@ -563,12 +541,6 @@ PetscErrorCode readProperties
             "scheme", filename, name.c_str()
         );
     }
-    //- Wall treatment.  The ablation switches were removed: the pressure split
-    //- of the wave channel (A0 carries the wall pressure only, A1 the shear and
-    //- heat) with the reconstructed incident face state and the particle-side
-    //- one-sided O(h) correction is the only wall model left.  Re-stating the
-    //- production values stays legal; any other value aborts instead of
-    //- silently running a different closure.
     {
         auto lower = [](std::string s)
         {
@@ -608,13 +580,14 @@ PetscErrorCode readProperties
         "'%s': Pr=%g must be positive", filename,
         static_cast<double>(props.prandtl)
     );
-    //- P0-2 (H3): strict conservation.  With 1 (default) any repair outside
-    //- Eq.(51) aborts with the offending cell; 0 restores the historical
-    //- silent projection and must be declared in the report.
-    props.strictConservation = static_cast<PetscBool>
+    PetscCheck
     (
-        getInt(d, "strictConservation",
-               static_cast<PetscInt>(props.strictConservation), comm)
+        !has(d, "strictConservation"),
+        comm, PETSC_ERR_ARG_WRONG,
+        "'%s': 'strictConservation' is retired -- Eq.(51) is the only state "
+        "update, the envelope caps and the realizable-ball / deficit repairs "
+        "no longer exist, and an invariant violation aborts",
+        filename
     );
     PetscCheck
     (
@@ -653,9 +626,6 @@ PetscErrorCode readProperties
         "reportInterval must be positive (got %d)",
         static_cast<int>(props.reportInterval)
     );
-    //- OpenFOAM-style consistency: with adjustTimeStep off the fixed deltaT is
-    //- the time step, so it must be positive; with it on, maxCo is the limiter
-    //- and is the quantity that must be positive.
     if (props.adjustTimeStep)
     {
         PetscCheck
@@ -699,9 +669,6 @@ PetscErrorCode readProperties
         "steadyTol/steadyWindow must be positive and steadyMinSteps >= 0"
     );
 
-    //- Steady-window average: the two times define both the sample count
-    //- (one sample per time step inside the window) and the stationarity
-    //- assumption, so no additional "number of snapshots" knob is needed.
     props.steadyAverage = static_cast<PetscBool>
     (
         getInt(d, "steadyAverage", static_cast<PetscInt>(props.steadyAverage), comm)
@@ -816,11 +783,6 @@ PetscErrorCode readProperties
         "at least one 'gmsh.<group> <kind>' entry is required"
     );
 
-    //- The Maxwell accommodation coefficient is CASE DATA, not a solver
-    //- constant: it sets the diffuse/specular mix on thermally accommodating
-    //- walls, so a case that has an isothermalWall or adiabaticWall must give
-    //- it explicitly.  A case whose boundaries are all symmetry/inlet/outlet
-    //- (e.g. the Sod tube) has no such wall and does not need it.
     PetscBool hasDiffuseWall = PETSC_FALSE;
     for (const auto& idSpec : props.gmshPatches)
     {
@@ -863,20 +825,6 @@ PetscErrorCode readProperties
         static_cast<double>(props.wallAvgStart)
     );
 
-    //- Gas viscosity is a GAS PROPERTY, never a flow label, and it may be given
-    //- in either form a kinetic/DSMC code itself uses:
-    //-   * 'dRef'  -- molecular diameter at Tref (DSMC input, preferred): the
-    //-                gas is fully defined by (moleculeMass, omega, dRef) and
-    //-                mu_ref and lambda_ref follow from it;
-    //-   * 'muRef' -- dynamic viscosity at Tref (CFD input), for papers that
-    //-                quote mu instead of a diameter.
-    //- 'alpha' is the VSS scattering exponent (1 = VHS, the default).  It is
-    //- NOT part of the gas viscosity: it acts only on the reported mean free
-    //- path, so for a given gas input it never moves the flow.
-    //- Exactly one of the two.  Kn is NEVER an input: it is a number of the
-    //- CASE, read off by choosing the geometry so that lambda_ref = L*Kn.  A
-    //- leftover 'Kn' key is rejected, not ignored, so a config cannot keep a
-    //- label the solver does not read.
     PetscCheck
     (
         !has(d, "Kn"), comm, PETSC_ERR_ARG_WRONG,
@@ -900,19 +848,6 @@ PetscErrorCode readProperties
         filename, static_cast<double>(props.alpha)
     );
 
-    //- VHS viscosity relation (Bird, Molecular Gas Dynamics, Eq. 4.41):
-    //-     mu_ref = Cw sqrt(m k_B T_ref)/(pi d_ref^2),
-    //-     Cw     = 15 sqrt(pi)/[2 (5-2w)(7-2w)],
-    //- with sigma_T = pi d_ref^2 the total collision cross-section.
-    //- VSS keeps sigma_T but deflects by cos(theta) = 2 U^(1/alpha) - 1, so
-    //- the momentum-transfer cross-section shrinks to
-    //-     sigma_M = <1 - cos theta> sigma_T = [2/(alpha+1)] pi d_ref^2,
-    //- which is why the mean free path (Props::meanFreePath) carries the
-    //- factor (alpha+1)/2 and the sqrt(2) of the mean RELATIVE speed:
-    //-     lambda_M = [(alpha+1)/2] 1/(sqrt(2) n pi d_ref^2).
-    //- alpha = 1 is VHS and the factor is exactly 1.0.  mu_ref never sees
-    //- alpha: the solver relaxes with nu = p/mu, so alpha would otherwise move
-    //- the flow, which it must not.
     const Real Cw =
         15.0*std::sqrt(kPi)
        /(2.0*(5.0 - 2.0*props.omega)*(7.0 - 2.0*props.omega));
@@ -956,16 +891,6 @@ PetscErrorCode readProperties
 
 Real Props::meanFreePath(const Real rho) const
 {
-    //- VHS/VSS mean free path of the gas at density rho:
-    //-   lambda_M = [(alpha+1)/2] 1/(sqrt(2) n sigma_T),
-    //-   n = rho/m = rho R/k_B,   sigma_T = pi d_ref^2.
-    //- A density alone fixes it because T cancels (p = rho R T and
-    //- n = p/(k_B T) = rho R/k_B), so the diagnostic is evaluated at the
-    //- reference state the flow itself provides.
-    //- With mu_ref as the gas input, d_ref has been eliminated, leaving
-    //-   lambda_M = [(alpha+1)/2] mu_ref/(sqrt(2) Cw rho sqrt(R T_ref)).
-    //- Check at w = 0.5 (hard sphere): sqrt(2) Cw = 0.783321 and
-    //- A = lambda rho sqrt(R T)/mu = 16/(5 sqrt(2 pi)) = 1.276615.
     if (!(rho > 0)) return Real(0);
 
     const Real lamVss = 0.5*(alpha + 1.0);
@@ -1031,14 +956,6 @@ PetscErrorCode printProperties(const Props& props)
         1.0/std::sqrt(static_cast<double>(props.refParcelsPerCell)),
         static_cast<double>(props.moleculeMass),
         static_cast<int>(props.seed)
-    );
-    LOG
-    (
-        2, "[properties] numerical guards: eIntFloor=%g "
-        "vacRho=max(%.3e, %.3e*rhoRef)",
-        static_cast<double>(eIntFloor),
-        static_cast<double>(props.vacuumFloor),
-        static_cast<double>(props.vacuumRatio)
     );
     LOG
     (

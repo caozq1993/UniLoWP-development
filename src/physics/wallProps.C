@@ -19,9 +19,6 @@ void WallProps::evaluate
     Data&       d
 )
 {
-    //- Paper definitions, evaluated on the TOTAL face flux (wave + particle):
-    //- normal momentum -> pressure, tangential momentum -> wall shear,
-    //- energy flux in the wall frame -> wall heat flux.
     d.p   = Fm & n;
     d.tau = Fm - d.p*n;
     d.q   = Fe - (Uw & Fm);
@@ -53,7 +50,6 @@ void WallProps::accumulate(Data& a, const Data& d, Real w)
     a.qPart += w*d.qPart;
     a.Tw    += w*d.Tw;
     a.Tghost += w*d.Tghost;  a.rhoGhost  += w*d.rhoGhost;
-    a.thetaF += w*d.thetaF;
     a.eta    += w*d.eta;     a.a0        += w*d.a0;
 }
 
@@ -68,7 +64,6 @@ void WallProps::mean(Data& out, const Data& a, Real wAcc)
     out.qPart   = a.qPart*inv;
     out.Tw      = a.Tw*inv;
     out.Tghost  = a.Tghost*inv;   out.rhoGhost  = a.rhoGhost*inv;
-    out.thetaF  = a.thetaF*inv;
     out.eta     = a.eta*inv;      out.a0       = a.a0*inv;
 }
 
@@ -82,10 +77,7 @@ PetscErrorCode WallProps::write
 {
     namespace fs = std::filesystem;
 
-    //- Full wall surface record.  The first block is geometry + total fluxes;
-    //- the wave/particle split and the imposed wall state follow, so a wall
-    //- plot never needs to re-derive anything from the volume solution.
-    constexpr PetscInt nCols = 26;
+    constexpr PetscInt nCols = 25;
     std::vector<double> local;
     local.reserve(static_cast<std::size_t>(diag.size()*nCols));
     for (const Data& d : diag)
@@ -113,7 +105,6 @@ PetscErrorCode WallProps::write
         local.push_back(d.Tw);
         local.push_back(d.Tghost);
         local.push_back(d.rhoGhost);
-        local.push_back(d.thetaF);
         local.push_back(d.eta);
         local.push_back(d.a0);
     }
@@ -176,7 +167,7 @@ PetscErrorCode WallProps::write
     out << "x,y,z,nx,ny,nz,theta_deg,area,"
            "p_w,p_w_wave,p_w_part,"
            "tau_x,tau_y,tau_z,tau,tau_wave,tau_part,"
-           "q_w,q_w_wave,q_w_part,Tw,Tghost,rhoGhost,thetaF,eta,a0\n";
+           "q_w,q_w_wave,q_w_part,Tw,Tghost,rhoGhost,eta,a0\n";
     out << std::setprecision(17);
     for (const PetscInt i : order)
     {

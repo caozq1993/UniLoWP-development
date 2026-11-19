@@ -18,9 +18,6 @@ void ConservedState::zeroIncrement()
 
 void ConservedState::updateWave(const Mesh& mesh)
 {
-    //- The wave book is the residual of the particle moments, not an
-    //- independently evolved state, so U = U_W + U_P holds cell by cell
-    //- by construction.
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         if (!mesh.owned(c))

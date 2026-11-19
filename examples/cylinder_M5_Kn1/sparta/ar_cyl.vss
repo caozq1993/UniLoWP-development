@@ -1,7 +1,0 @@
-# VHS collision parameters matching the wpdMC unilowp input.conf:
-#   dRef = 4.170566e-10 m, omega = 0.81, Tref = 273 K  (mu(273) = 2.1154e-5 Pa s)
-# alpha = 1 makes VSS identical to VHS (Bird 1994, isotropic scattering).
-#
-# species  diam(m)       omega  tref   alpha
-
-Ar         4.170566e-10  0.81   273.0  1.0

@@ -19,10 +19,6 @@ enum class RegionShape
     cylinder
 };
 
-//- One "region NAME { ... }" block of the initFields file.  The solver has no
-//- base state, so every region must set rho and T; U is optional and defaults
-//- to zero.  Regions are applied in file order and must together cover the
-//- whole domain.
 struct InitRegion
 {
     std::string name;

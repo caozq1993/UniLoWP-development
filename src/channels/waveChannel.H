@@ -17,20 +17,6 @@
 #include "state/stepDerived.H"
 #include "physics/wallProps.H"
 
-//=====================================================================
-//  Wave channel: Eq.(51),(57)-(59) face flux F_W and its ledger,
-//  channels/waveChannel.H
-//
-//  The wave channel owns everything that is a function of ONE face state
-//  reconstructed from U^n: the GKS half-space fluxes, the NS (A1) group,
-//  the wall treatment, the positivity factor theta and the per-patch
-//  wave/particle outflow ledger.  Its ONLY output is `state.increment`,
-//  the Eq.(51) accumulator; `state.total` is never touched here.
-//
-//  All per-face scratch lives in Buffers, allocated once per mesh and
-//  reused, so a step performs no face-sized allocation.
-//=====================================================================
-
 namespace wpd
 {
 
@@ -63,11 +49,16 @@ public:
     //- Size the wall-face diagnostics and fix the averaging window.
     void initializeWallDiagnostics();
 
+    std::vector<Real> cellDrainWave;
+    std::vector<Real> cellDrainPart;
+
     //- Per-wall-face instantaneous snapshot and its time accumulator.
     std::vector<WallProps::Data> wallDiag;
     std::vector<WallProps::Data> wallAccum;
     std::vector<Real>            wallAccumW;
     Real                         wallAvgFrom = 0;
+
+    void dumpCellFlux(const PetscInt c) const;
 
 private:
 
@@ -97,12 +88,10 @@ private:
         std::vector<Real> wallCorrEnergy;
         std::vector<Real> wallRhoF;
         std::vector<Real> wallTF;
-        std::vector<Real> thetaF;
-        //- Positivity-factor pass.
+        //- Flux bookkeeping of the wave pass.
         std::vector<Real> fm;
         std::vector<Real> fe;
         std::vector<Vec3> fpv;
-        std::vector<Real> cap;
     };
     Buffers buf;
 

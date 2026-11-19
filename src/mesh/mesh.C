@@ -260,6 +260,33 @@ PetscErrorCode Mesh::buildConnectivity()
         static_cast<int>(nBoundary), static_cast<int>(nUnused)
     );
 
+    {
+        PetscInt lc[4] = {nInternal, nProcessor, nBoundary, nUnused};
+        PetscInt gc[4] = {0, 0, 0, 0};
+        PetscCallMPI(MPI_Allreduce(lc, gc, 4, MPIU_INT, MPI_SUM, comm));
+
+        PetscInt selfNb = 0;
+        for (PetscInt f = 0; f < nFaces; ++f)
+        {
+            if (faceKind[f] == FaceKind::unused) continue;
+            if (faceNeighbor[f] == faceOwner[f]) ++selfNb;
+        }
+        PetscInt gSelf = 0;
+        PetscCallMPI
+        (
+            MPI_Allreduce(&selfNb, &gSelf, 1, MPIU_INT, MPI_SUM, comm)
+        );
+
+        LOG
+        (
+            0, "[g1] face audit (global): internal=%d processor=%d "
+            "boundary=%d unused=%d selfNeighbour=%d",
+            static_cast<int>(gc[0]), static_cast<int>(gc[1]),
+            static_cast<int>(gc[2]), static_cast<int>(gc[3]),
+            static_cast<int>(gSelf)
+        );
+    }
+
     return PETSC_SUCCESS;
 }
 
@@ -282,9 +309,6 @@ PetscErrorCode Mesh::faceVertexPoints
         return PETSC_SUCCESS;
     }
 
-    //- 3-D: the face cone is its edges.  Walk the edge cycle so the returned
-    //- list is the actual polygon boundary order (a crossed fan would cancel
-    //- the face normal to zero and destroy the cell volume).
     std::vector<PetscInt> ea, eb;
     for (PetscInt i = 0; i < nv; ++i)
     {
@@ -369,10 +393,6 @@ PetscErrorCode Mesh::buildGeometry()
 {
     LOG(2, "[mesh] buildGeometry: cell centres and face frames");
 
-    //- Smallest face diameter of the mesh (global).  This bounds the
-    //- shortest distance between two distinct cell/face centroids, so it is
-    //- the right scale for the identity quantum: adjacent centroids must
-    //- land in different quantisation bins.
     Real hFaceMin = GREAT_;
 
     cellCenter.assign(nCells, Vec3(0, 0, 0));
@@ -401,9 +421,6 @@ PetscErrorCode Mesh::buildGeometry()
         }
         faceCenter[f] = fc/static_cast<Real>(nvf);
 
-        //- Face diameter (max vertex distance from the first vertex).  Its
-        //- global minimum over the mesh is the length scale for the identity
-        //- quantum used below.
         {
             const Vec3& p0 = vertices[verts[0] - vertexStart];
             Real diam = 0;
@@ -531,10 +548,6 @@ PetscErrorCode Mesh::buildGeometry()
             static_cast<double>(identityQuantum()), static_cast<double>(gh)
         );
     }
-
-    //- Hash map for processor-face matching across ranks.  Only processor
-    //- faces need cross-rank identities; duplicate identities are rejected
-    //- instead of silently coupling a parcel/state to the wrong face.
 
     //- Convex-cell volume: sum of face pyramids from the centroid.
     for (PetscInt c = 0; c < nCells; ++c)
@@ -704,6 +717,24 @@ PetscErrorCode Mesh::classifyPatches(const Props& props)
         for (const PetscInt f : kv.second) facePatch[f] = p;
     }
 
+    {
+        PetscInt nPatched = 0;
+        for (PetscInt f = 0; f < nFaces; ++f)
+        {
+            if (facePatch[f] >= 0) ++nPatched;
+        }
+        PetscInt loc[2] = {nPatched, static_cast<PetscInt>(patches.size())};
+        PetscInt glb[2] = {0, 0};
+        PetscCallMPI(MPI_Allreduce(loc, glb, 1, MPIU_INT, MPI_SUM, comm));
+        PetscCallMPI(MPI_Allreduce(loc + 1, glb + 1, 1, MPIU_INT,
+                                   MPI_MAX, comm));
+        LOG
+        (
+            0, "[g1] patch audit (global): patchedFaces=%d maxLocalPatches=%d",
+            static_cast<int>(glb[0]), static_cast<int>(glb[1])
+        );
+    }
+
     //- Per-patch summary is printed once by BcSet::initialize.
 
     return PETSC_SUCCESS;
@@ -732,9 +763,6 @@ PetscErrorCode Mesh::orderedCellVertices
     std::vector<PetscInt>& verts
 ) const
 {
-    //- Collect the unique vertices and order them by polar angle around the
-    //- cell centroid.  This is valid for the convex cells used here and,
-    //- unlike following the cone order, never yields a crossed polygon.
     std::vector<PetscInt> uniq;
     std::vector<PetscInt> fv;
     const PetscInt nf = faceCount(cell);
@@ -759,19 +787,12 @@ PetscErrorCode Mesh::orderedCellVertices
 
     if (dim == 3)
     {
-        //- Hexahedron: VTK expects (bottom quad 0-3, matching top quad 4-7),
-        //- each quad cyclic and CCW seen from outside the cell.  Build that
-        //- order from the DMPlex face/edge connectivity so it also works for
-        //- skewed hexes, not only the axis-aligned box.
         if (uniq.size() == 8)
         {
             auto cyclicFace =
                 [&](const PetscInt f, std::vector<PetscInt>& fv)
                 -> PetscErrorCode
             {
-                //- Boundary order is already cyclic; flip it so the fan normal
-                //- agrees with the cell-outward face normal (VTK wants each
-                //- hex quad CCW as seen from outside the cell).
                 PetscCall(faceVertexPoints(f, fv));
 
                 Vec3 nrm(0, 0, 0);
@@ -876,10 +897,6 @@ PetscErrorCode Mesh::orderedCellVertices
                 for (const PetscInt v : ordered) complete = complete && (v >= 0);
                 if (complete)
                 {
-                    //- Orientation check: VTK expects a positively oriented
-                    //- hexahedron.  Reverse both matching quads (which keeps
-                    //- the bottom/top pairing intact) if the signed volume is
-                    //- negative.
                     auto P = [&](const int k) -> Vec3
                     {
                         return vertices[ordered[k] - vertexStart];

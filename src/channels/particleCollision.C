@@ -39,9 +39,6 @@ PetscErrorCode ParticleCloud::collideWall
     }
     else
     {
-        //- Isothermal wall: wallT.  Adiabatic wall: the temperature the ghost
-        //- solved for zero net heat flux this step (cached on the patch,
-        //- one-step lag because the parcel pass runs before the flux pass).
         Real Tw = (props->wallT > 0) ? props->wallT : props->Tref;
         if (patch >= 0 && mesh->patches[patch].kind == PatchKind::adiabaticWall
             && mesh->patches[patch].TwSolved > 0)

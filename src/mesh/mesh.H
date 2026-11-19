@@ -23,10 +23,6 @@ struct MeshPatch : PatchSpec
 {
     std::string name;
     std::vector<PetscInt> faces;   // face-local indices
-    //- Wall temperature solved by BoundaryCondition::ghost() for an
-    //- 'adiabaticWall' (zero net heat flux).  Written from a const ghost() so
-    //- the parcel side (ParticleCloud::collideWall) can thermalise at the same
-    //- value; < 0 means "not solved yet, use wallT".
     mutable Real TwSolved = -1.0;
 };
 

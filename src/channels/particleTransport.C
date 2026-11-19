@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -30,10 +32,6 @@ PetscErrorCode ParticleCloud::fly
     Real rem = travel;
     PetscInt nZeros = 0;
 
-    //- ONE stream per (parcel, step) for the whole flight.  Re-seeding it at
-    //- every wall hit (the old code did that inside the collision branch) made
-    //- a parcel that reflects twice in one step draw the SAME random numbers
-    //- twice, i.e. take the identical post-collision velocity at every hit.
     Rng rng
     (
         cellStreamSeed(stepStreamSeed(props->seed, step, 1), RNGKey[ip])
@@ -70,12 +68,6 @@ PetscErrorCode ParticleCloud::fly
             break;
         }
 
-        //- A run of zero-length crossings means the face geometry is
-        //- degenerate (the face-centre plane is inconsistent with the cell),
-        //- so no displacement can be booked.  Bound the loop instead of aborting
-        //- the whole run: the abandoned residual is a sub-nanometre remnant
-        //- strictly inside the current cell, and every face actually crossed is
-        //- still booked in the ledger.
         if (bestT <= 0)
         {
             if (++nZeros > 64)
@@ -100,11 +92,6 @@ PetscErrorCode ParticleCloud::fly
         rem -= bestT;
 
         const PetscInt nb = mesh->otherCell(c, bestF);
-        //- The push-out that keeps the parcel on the interior side of a face
-        //- must be representable at the absolute coordinate scale: in a
-        //- degenerate wedge cell (V ~ 6e-18 m^3) 1e-10*sqrt(V) is below one
-        //- ULP of x, so xp would not move at all and the parcel would re-cross
-        //- the same face until maxSub is exhausted.
         const Real xScale = std::fabs(xp.x) + std::fabs(xp.y) + std::fabs(xp.z);
         const Real epsDist = std::max
         (
@@ -175,9 +162,12 @@ PetscErrorCode ParticleCloud::fly
             mpatch.name.c_str()
         );
 
-        //- Channel (2) is a property of the boundary condition, not a second
-        //- switch table here: the wave ghost and the parcel response of a
-        //- patch can no longer disagree.
+        //- [g2] Per-patch hit tally of this step.
+        if (static_cast<std::size_t>(patch) < patchHits.size())
+        {
+            ++patchHits[patch];
+        }
+
         switch ((*bcs)[patch].particleAction())
         {
             case ParticleAction::specular:
@@ -198,6 +188,7 @@ PetscErrorCode ParticleCloud::fly
                 const Real eBefore = eip;
 
                 PetscCall(collideWall(ip, rng, bestF));
+                ++nDiffuseHits;
                 vp = Vec3(vx[ip], vy[ip], vz[ip]);
 
                 const Vec3 dp = mp*activeVector(vp - vBefore, mesh->dim);
@@ -213,11 +204,6 @@ PetscErrorCode ParticleCloud::fly
 
             case ParticleAction::periodic:
             {
-                //- Homogeneous direction: the periodic image of a one-cell
-                //- layer is the cell itself, so the parcel re-enters at the
-                //- OPPOSITE face with an UNCHANGED velocity (a mirror would
-                //- reverse the drift and destroy the tangential flow).  It
-                //- stays in this cell, so the crossing ledger is untouched.
                 PetscInt opp = -1;
                 Real bestDot = GREAT_;
                 const PetscInt nfc = mesh->faceCount(c);
@@ -250,7 +236,7 @@ PetscErrorCode ParticleCloud::fly
                                        *activeVector(vp, mesh->dim);
                 crossedEnergy[bestF] += static_cast<Real>(sgn)*mp
                                  *(0.5*magSqr(vp) + eip);
-
+    
                 (*bcs)[patch].accountEscape(mp);
                 alive[ip] = 0;
                 --nAlive;
@@ -260,13 +246,6 @@ PetscErrorCode ParticleCloud::fly
         }
     }
 
-    //- Bounded transport: the loop above must consume the whole travel.  A
-    //- parcel that keeps crossing faces after maxSub sub-steps is trapped in a
-    //- sub-nanometre geometric sliver (the degenerate wedge/axis cells of a
-    //- revolved mesh, where face planes are inconsistent with the cell).  Its
-    //- remaining travel is many orders below any physical scale, so accept the
-    //- residual instead of aborting the run: every face actually crossed is
-    //- booked in the ledger and the parcel stays inside the current cell.
     if (rem > VSMALL_)
     {
         LOG
@@ -287,9 +266,6 @@ PetscErrorCode ParticleCloud::fly
     vz[ip] = vp.z;
     cell[ip] = c;
 
-    //- Final containment check (guards silent tracking failures).  The
-    //- tolerance is floored at a representable multiple of the coordinate
-    //- magnitude so that degenerate cells cannot report a false violation.
     const Real tol = std::max
     (
         1.0e-8*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
@@ -337,9 +313,6 @@ PetscErrorCode ParticleCloud::exchangeParticles
         return PETSC_SUCCESS;
     }
 
-    //- Local processor faces and their centroids: the receiver identifies a
-    //- migrated parcel's crossing face as the nearest one (a few dozen faces
-    //- per rank, so the linear search is negligible).
     std::vector<PetscInt> procFaces;
     for (PetscInt f = 0; f < mesh->nFaces; ++f)
     {
@@ -358,7 +331,7 @@ PetscErrorCode ParticleCloud::exchangeParticles
     };
 
     const int nRanks = static_cast<int>(PetscGlobalSize);
-    constexpr PetscInt maxRounds = 20;
+    constexpr PetscInt maxRounds = 50;
 
     for (PetscInt round = 0; round < maxRounds; ++round)
     {
@@ -387,10 +360,6 @@ PetscErrorCode ParticleCloud::exchangeParticles
                 mesh->comm, PETSC_ERR_PLIB,
                 "migrant parcel has no matching local processor face"
             );
-            //- Destination = the rank that OWNS the ghost cell across the
-            //- face.  This is a mesh property and does not depend on the
-            //- state-pack exchange having matched, so migration cannot be
-            //- dropped by a missing pack.
             const PetscInt r = mesh->cellRemoteRank[mesh->faceNeighbor[f]];
             PetscCheck
             (
@@ -462,9 +431,6 @@ PetscErrorCode ParticleCloud::exchangeParticles
 
         for (int k = 0; k < nRec; ++k)
         {
-            //- Copy through memcpy instead of reinterpreting the char buffer:
-            //- a unaligned reinterpret_cast<const Migrant*> is undefined
-            //- behaviour (and TSAN/ASAN flag it even when it happens to work).
             Migrant m;
             std::memcpy
             (
@@ -486,12 +452,41 @@ PetscErrorCode ParticleCloud::exchangeParticles
                 "received parcel lands in a ghost cell"
             );
 
-            const Vec3 n = mesh->faceNormal[f];
-            const Real epsDist = 1.0e-10
-                *std::sqrt(std::max(mesh->cellVolume[c], VSMALL_));
+            const Vec3 n = mesh->outwardNormal(c, f);
+            const Real xScale = std::fabs(m.x) + std::fabs(m.y)
+                              + std::fabs(m.z);
+            const Real epsDist = std::max
+            (
+                1.0e-10*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
+                64.0*std::numeric_limits<Real>::epsilon()*xScale
+            );
             const Vec3 v(m.vx, m.vy, m.vz);
             Vec3 pos(m.x, m.y, m.z);
-            pos -= n*epsDist;   // into the owner across the face
+            const Real vm = mag(v);
+            if (vm > VSMALL_)
+            {
+                pos += v*(epsDist/vm);
+            }
+            else
+            {
+                pos -= n*epsDist;
+            }
+            const Real tol = std::max
+            (
+                1.0e-8*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
+                4.0*std::numeric_limits<Real>::epsilon()
+                    *(std::fabs(pos.x) + std::fabs(pos.y) + std::fabs(pos.z))
+            );
+            if (!mesh->insideCell(c, pos, tol))
+            {
+                LOG
+                (
+                    2, "[mpi] migrant landed outside cell %d "
+                    "(rem=%.3e); snapped to the cell centre",
+                    static_cast<int>(c), static_cast<double>(m.rem)
+                );
+                pos = mesh->cellCenter[c];
+            }
 
             PetscCall
             (

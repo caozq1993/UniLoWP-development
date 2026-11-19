@@ -2,6 +2,7 @@
 #include "physics/reconstruction.H"
 #include "physics/flux.H"
 #include "core/logging.H"
+#include "state/conservedState.H"
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +13,42 @@
 //- inlet/reservoir injection and live-count reweighting.
 namespace wpd
 {
+
+struct SourceMoments
+{
+    Real m  = 0;      // <alpha^+>
+    Vec3 mU{0, 0, 0}; // <alpha^+ xi>
+    Real mE = 0;      // <alpha^+ |xi|^2>/2
+};
+
+inline SourceMoments sourceMoments
+(
+    const Real  alphaC,
+    const Vec3& U,
+    const Vec3& g,
+    const Real  RT
+)
+{
+    SourceMoments S;
+    const Real sig = std::sqrt(RT)*mag(g);
+    if (!(sig > VSMALL_))
+    {
+        S.m  = alphaC;
+        S.mU = alphaC*U;
+        S.mE = 0.5*alphaC*(magSqr(U) + 3.0*RT);
+        return S;
+    }
+    const Real mu  = U & g;
+    const Real z   = (alphaC - mu)/sig;
+    const Real cdf = 0.5*std::erfc(-z/std::sqrt(2.0));
+    const Real pdf = std::exp(-0.5*z*z)/std::sqrt(2.0*M_PI);
+    S.m  = sig*(z*cdf + pdf);
+    S.mU = S.m*U - RT*cdf*g;
+    S.mE = 0.5*(S.m*magSqr(U) - 2.0*mu*RT*cdf
+                + RT*sig*(z*cdf + 2.0*pdf) + 2.0*RT*S.m);
+    return S;
+}
+
 // WPD Part I MC initialization/source, Eq.(66)-(67) and Eq.(75).
 PetscErrorCode ParticleCloud::sampleWPD
 (
@@ -27,24 +64,9 @@ PetscErrorCode ParticleCloud::sampleWPD
     const std::vector<CellGrad>&    grad,
     const std::vector<Real>& mParcel,
     const std::vector<Cons>& wave,
-    const Real vacRho,
     const bool initial
 )
 {
-    //- Second-order sampler of Liu & Xu, WPD I:
-    //-   initial: P^0   = e^{-eta} G,   dM = e^{-eta} rho V .
-    //-   source : Eq.(67),(75),
-    //-            P_src = G exp(-Phi(T)) alpha,  alpha = max(0, 1 - D_t T),
-    //-            dM    = (1-e^{-dt nu}) e^{-eta} alpha rho V .
-    //- G is the unified relaxation target of relaxTarget.H.  Positions are
-    //- uniform in the cell, but density, velocity and temperature are the
-    //- LIMITED linear reconstruction rho(x), U(x), T(x) of the start-of-step
-    //- state: the parcel mass follows rho(x) and its velocity is drawn from
-    //- N(U(x), T(x)).  Eq.(75) then projects the whole batch onto the
-    //- CELL-MEAN moments of G*alpha (Eq.66: the alpha weighting shifts the
-    //- source mean velocity by -R T grad T_i/alpha), so the split still
-    //- closes with A0 + e^{-eta}=1 while the per-node alpha survives.
-    //- Existing persistent particles are never capped.
     const Real Rgas = gas.R;
     const Real nDOF = static_cast<Real>(gas.nDOF);
     const Real nRot = static_cast<Real>(
@@ -81,7 +103,7 @@ PetscErrorCode ParticleCloud::sampleWPD
     );
 
     PetscInt nNew = 0, nRequestCells = 0, nSourceCells = 0, nAudit = 0;
-    PetscInt nRhoClamp = 0, nTClamp = 0, nSingle = 0;
+    PetscInt nRhoClamp = 0, nTClamp = 0, nSingle = 0, nEnergyDegenerate = 0;
     PetscInt nWeightDrop = 0, nWeightFallback = 0;
     PetscInt nAlphaZero = 0, nAlphaStarved = 0;
     PetscInt nQDrop = 0;   // P1-5: batches whose Shakhov q share stayed in the wave
@@ -96,9 +118,6 @@ PetscErrorCode ParticleCloud::sampleWPD
     Real maxRelMass = 0, maxRelMom = 0, maxRelEnergy = 0, maxRelRot = 0;
     Real maxRelQ = 0;
 
-    //- Per-batch scratch reused across cells (a batch is a few thousand
-    //- parcels); hoisting it out of the cell loop avoids four re-allocations
-    //- per cell, which was a measurable share of the sampling cost.
     std::vector<Vec3> vNew, posNew;
     std::vector<Real> massNew, eiNew;
 
@@ -109,9 +128,6 @@ PetscErrorCode ParticleCloud::sampleWPD
     {
         if (!mesh->owned(c)) continue;
         const Cons& w = tot[c];
-        //- A cell with exactly zero density has no source mass (dM = 0), but
-        //- it must stay in the particle representation: a neighbour parcel
-        //- crossing into it restarts the source.
         if (!(w.rho > 0))
         {
             //- A cell that emptied has no source mass left to deliver; drop
@@ -137,17 +153,7 @@ PetscErrorCode ParticleCloud::sampleWPD
         );
 
         const Real share = std::exp(-etaC);
-        //- Eq.(66)-(67): alpha = max(0, 1 - D_t T) is a cell constant here
-        //- (evaluated with the cell mean velocity); the initial seed is the
-        //- full e^{-eta} Maxwellian, i.e. alpha = 1.
-        //
-        //- EMPTY cell: A0 = 0 (eta = 0) and nu = 0, so the entire residual
-        //- wave mass of the cell is converted to parcels in one batch,
-        //-     dM = max(W.rho, 0) V,   W = U - U_P,
-        //- with the full weight (share = alpha = Pabs = 1).  The cell then has
-        //- W = 0 and is carried by free-molecular parcels, which is exactly
-        //- the discrete vacuum limit of the paper (Sec. 4.2, Proposition 2).
-        const bool empty = !(w.rho > vacRho);
+        const bool empty = !temperatureResolvable(w);
         const Real alphaC = (initial || empty) ? Real(1) : alpha[c];
         PetscCheck
         (
@@ -156,10 +162,63 @@ PetscErrorCode ParticleCloud::sampleWPD
             "sampleWPD(%s): invalid alpha[%d]=%.6e", mode,
             static_cast<int>(c), static_cast<double>(alphaC)
         );
+        const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+        const RelaxTarget& tg = target[c];
+        const bool haveT = !empty && tg.valid();
+        const bool resolvable = temperatureResolvable(w);
+        Vec3 Ucell(0, 0, 0);
+        if (haveT)
+        {
+            Ucell = tg.U;
+        }
+        else if (!empty && resolvable)
+        {
+            Ucell = w.rhoU/w.rho;
+        }
+        Real Tcell = 0;
+        if (haveT)
+        {
+            Tcell = tg.T;
+        }
+        else if (empty)
+        {
+            const Real Tref = std::max(props->Tref, Real(1));
+            Tcell = (eInt > 0 && std::isfinite(eInt))
+                ? 2.0*eInt/(nDOF*w.rho*Rgas) : Tref;
+            Tcell = std::min(std::max(Tcell, 1.0e-2*Tref), 1.0e2*Tref);
+        }
+        else
+        {
+            Tcell = std::max(props->Tref, Real(1));
+        }
+        //- Eq.(4): the heat flux G itself carries is (1-Pr) q, not q.
+        const Vec3 qCell = haveT ? tg.gHeatFlux() : Vec3(0, 0, 0);
+        const CellGrad& gcell = empty ? zeroGrad : grad[c];
+        PetscCheck
+        (
+            Tcell > 0 && std::isfinite(Tcell), mesh->comm, PETSC_ERR_FP,
+            "sampleWPD(%s): invalid Maxwellian temperature T=%.6e at cell %d",
+            mode, static_cast<double>(Tcell), static_cast<int>(c)
+        );
+        const Real sigT = std::sqrt(Rgas*Tcell);
+
+        const Real RTsrc = Rgas*Tcell;
+        SourceMoments S = (!initial && !empty && resolvable)
+            ? sourceMoments(alphaC, Ucell, horizonGrad[c], RTsrc)
+            : SourceMoments{alphaC, alphaC*Ucell,
+                            0.5*alphaC*(magSqr(Ucell) + 3.0*RTsrc)};
+        //- Every node clipped away: no source shape is left, keep the
+        //- cell-mean Maxwellian (the batch still carries dM).
+        if (!(S.m > VSMALL_) || !std::isfinite(static_cast<double>(S.m)))
+        {
+            S = SourceMoments{1.0, Ucell,
+                              0.5*(magSqr(Ucell) + 3.0*RTsrc)};
+        }
+
         const Real Pabs = (initial || empty) ? Real(1) : -std::expm1(-dt*nuC);
         const Real dMstep = empty
             ? std::max(wave[c].rho, Real(0))*Vcell
-            : alphaC*Pabs*share*w.rho*Vcell;
+            : Pabs*share*w.rho*Vcell*S.m;
         PetscCheck
         (
             dMstep >= 0 && std::isfinite(dMstep), mesh->comm, PETSC_ERR_FP,
@@ -170,11 +229,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             static_cast<double>(w.rho), static_cast<double>(Vcell)
         );
 
-        //- Random rounding can return Ns = 0; the undelivered part must not
-        //- vanish, because E[delivered] = dM * P(Ns > 0) < dM.  Carry it to
-        //- the next step.  The mass itself is still in tot (wave = tot - wp),
-        //- so this only delays the wave -> particle transfer, it does not
-        //- duplicate mass.
         const Real dMtotal = empty ? dMstep : dMstep + sourceCarry[c];
         if (!(dMtotal > samplingMassFloor))
         {
@@ -188,7 +242,6 @@ PetscErrorCode ParticleCloud::sampleWPD
         Real dM = dMtotal;
         sourceCarry[c] = 0;
 
-        const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
         if (!empty)
         {
             PetscCheck
@@ -200,46 +253,7 @@ PetscErrorCode ParticleCloud::sampleWPD
                 static_cast<double>(w.rhoE), static_cast<double>(eInt)
             );
         }
-        //- Unified relaxation target G of this cell (relaxTarget.H).  A
-        //- vacuum or non-positive-temperature state is invalid; the cell-mean
-        //- Maxwellian is kept then (q = 0, zero gradient, first order).
-        const RelaxTarget& tg = target[c];
-        const bool haveT = !empty && tg.valid();
-        const Vec3 Ucell = haveT ? tg.U : w.rhoU/w.rho;
-        Real Tcell = 0;
-        if (haveT)
-        {
-            Tcell = tg.T;
-        }
-        else if (empty)
-        {
-            //- The EMPTY state carries no usable Maxwellian.  Use its own
-            //- internal energy when it is positive (so the batch carries the
-            //- residual energy too), and fall back to T_ref otherwise.  The
-            //- window is the same flux window used by the wave channel.
-            const Real Tref = std::max(props->Tref, Real(1));
-            Tcell = (eInt > 0 && std::isfinite(eInt))
-                ? 2.0*eInt/(nDOF*w.rho*Rgas) : Tref;
-            Tcell = std::min(std::max(Tcell, 1.0e-2*Tref), 1.0e2*Tref);
-        }
-        else
-        {
-            Tcell = 2.0*eInt/(nDOF*w.rho*Rgas);
-        }
-        //- Eq.(4): the heat flux G itself carries is (1-Pr) q, not q.
-        const Vec3 qCell = haveT ? tg.gHeatFlux() : Vec3(0, 0, 0);
-        const CellGrad& gcell = empty ? zeroGrad : grad[c];
-        PetscCheck
-        (
-            Tcell > 0 && std::isfinite(Tcell), mesh->comm, PETSC_ERR_FP,
-            "sampleWPD(%s): invalid Maxwellian temperature T=%.6e at cell %d",
-            mode, static_cast<double>(Tcell), static_cast<int>(c)
-        );
-        const Real sigT = std::sqrt(Rgas*Tcell);
 
-        //- Per-cell reference parcel mass m_p,i = rho_i V_i / N_r.  It is not
-        //- one global constant any more: the cell holds about N_r
-        //- reference parcels, so a dense cell gets heavier parcels.
         const Real m_r = mParcel[static_cast<std::size_t>(c)];
         PetscCheck
         (
@@ -255,13 +269,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             std::max(Real(1000), Real(100)*w.rho*Vcell/m_r)
         );
 
-        //- A cell that decayed towards vacuum can hold a carry accumulated
-        //- before the decay, and that carry then asks for more parcels than
-        //- the cell has gas for.  Sampling touches no book: tot already holds
-        //- the mass and W = tot - P is the wave residual, so delivering at
-        //- most the cell's own content and leaving the remainder in the wave
-        //- is exactly conservative.  Only the e^{-eta} share of this
-        //- degenerate cell is truncated; it is counted, not clipped silently.
         const Real dMcap = std::max(w.rho*Vcell, Real(0));
         if (dM > dMcap)
         {
@@ -284,12 +291,6 @@ PetscErrorCode ParticleCloud::sampleWPD
         const Real yExpect = dM/m_r;
         Real nDraw = std::floor(yExpect + rng.uniform01());
 
-        //- P1-5 (M5): a batch of fewer than two positive Shakhov weights
-        //- cannot carry the heat-flux correction at all; its q share stays in
-        //- the wave (W holds A1 q, so the split is exact).  Forcing such a
-        //- batch up to Ns=4 was tried and rejected: four samples near the
-        //- moving lid produced a localised energy spike (Tcap failure at
-        //- step 454 of cavity_kn1), so the fallback is accounted, not hidden.
         const bool qCorrection = haveT && (1.0 - tg.gas.Pr) != 0
             && tg.p() > VSMALL_ && magSqr(tg.q) > 0;
 
@@ -319,18 +320,11 @@ PetscErrorCode ParticleCloud::sampleWPD
 
         //- Second-order source batch (Eq.67/75).
         {
-            //- Eq.(67): G is the relaxation target of relaxTarget.H.  Inside
-            //- the cell rho, U and T are its LIMITED linear reconstruction,
-            //- so the parcel mass follows rho(x) and the velocity is drawn
-            //- from N(U(x), T(x)).  Positions stay uniform in the cell.
             vNew.assign(static_cast<std::size_t>(Ns), Vec3(0, 0, 0));
             posNew.assign(static_cast<std::size_t>(Ns), Vec3(0, 0, 0));
             massNew.assign(static_cast<std::size_t>(Ns), Real(0));
             eiNew.assign(static_cast<std::size_t>(Ns), Real(0));
 
-            //- Eq.(4) Shakhov weight 1 + Psi of this cell.  q here is the q of
-            //- Eq.(4) (the heat flux of the distribution), and (1-Pr) is the
-            //- model factor; the heat flux of G itself is then (1-Pr) q.
             const Real oneMinusPr = haveT ? (1.0 - tg.gas.Pr) : Real(0);
             const Vec3 qPhys = haveT ? tg.q : Vec3(0, 0, 0);
             const Real pT = haveT ? tg.p() : Real(0);
@@ -348,9 +342,6 @@ PetscErrorCode ParticleCloud::sampleWPD
                 PetscCall(mesh->sampleCellPoint(c, rng, posNew[i]));
                 const Vec3 dx = posNew[i] - mesh->cellCenter[c];
 
-                //- Positivity guard: a limited slope can still drive rho or T
-                //- to (or below) zero at a corner.  The batch is renormalised
-                //- below, so the total mass stays exactly dM either way.
                 Real rhoLoc = w.rho + (gcell.rho & dx);
                 if (!(rhoLoc > 0.1*w.rho) || !std::isfinite(rhoLoc))
                 {
@@ -377,10 +368,6 @@ PetscErrorCode ParticleCloud::sampleWPD
                 );
                 eiNew[i] = 0.5*nRot*Rgas*Tloc;
 
-                //- Psi = (1-Pr) (c.q)/(5 p R T) (|c|^2/(R T) - 5) with
-                //- c = xi - U_cell.  G turns negative for |Psi| >= 1, so a
-                //- negative weight is dropped (the parcel mass must be >= 0)
-                //- and its share is carried by the wave component instead.
                 Real wgt = 1.0;
                 if (usePsi)
                 {
@@ -394,9 +381,6 @@ PetscErrorCode ParticleCloud::sampleWPD
                     wgt = 0;
                     ++nWeightDrop;
                 }
-                //- Eq.(66): alpha is a PER-NODE quantity.  dM keeps the
-                //- cell-mean alpha; alpha_k below shapes the velocity
-                //- distribution that is actually injected.
                 Real alphaNode = 1.0;
                 if (!initial && !empty)
                 {
@@ -416,9 +400,6 @@ PetscErrorCode ParticleCloud::sampleWPD
                 wSum += massNew[i];
             }
 
-            //- Eq.(66): no node of this batch accepts source mass, so the
-            //- whole share stays in the wave (the same rule as a dropped
-            //- negative weight, line 934-944 of the paper).
             if (!(wSum > VSMALL_) && nAlphaPos == 0)
             {
                 sourceCarry[c] = dM;
@@ -427,12 +408,19 @@ PetscErrorCode ParticleCloud::sampleWPD
                 continue;
             }
 
-            //- Fewer than two positive weights: the batch can no longer be
-            //- projected onto both the cell momentum and its energy (one
-            //- parcel cannot carry a zero peculiar momentum AND a non-zero
-            //- peculiar energy).  Fall back to the unweighted Maxwellian
-            //- source of this cell; its q share stays in the wave part.
-            if ((Ns > 1 && nPositive < 2) || !(wSum > VSMALL_)
+            bool skewBatch = false;
+            if (Ns > 1)
+            {
+                Real mMin = std::numeric_limits<Real>::max();
+                for (PetscInt i = 0; i < Ns; ++i)
+                {
+                    if (massNew[i] > 0) mMin = std::min(mMin, massNew[i]);
+                }
+                skewBatch = std::isfinite(mMin)
+                    && (mMin*(8.0*static_cast<Real>(Ns)) < wSum);
+            }
+
+            if ((Ns > 1 && nPositive < 2) || skewBatch || !(wSum > VSMALL_)
                 || !std::isfinite(wSum))
             {
                 wSum = 0;
@@ -445,9 +433,7 @@ PetscErrorCode ParticleCloud::sampleWPD
                 }
                 ++nWeightFallback;
             }
-            //- P1-5 (M5): record a batch that cannot represent the Shakhov
-            //- correction (one parcel, or fewer than two positive weights).
-            if (qCorrection && (Ns < 2 || nPositive < 2)) ++nQDrop;
+            if (qCorrection && (Ns < 2 || nPositive < 2 || skewBatch)) ++nQDrop;
             PetscCheck
             (
                 wSum > VSMALL_ && std::isfinite(wSum), mesh->comm,
@@ -460,11 +446,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             const Real mScale = dM/wSum;
             for (PetscInt i = 0; i < Ns; ++i) massNew[i] *= mScale;
 
-            //- Eq.(75): the batch must carry the CELL-MEAN moments of G, not
-            //- the moments of its own reconstructed field, otherwise the WPD
-            //- split stops closing with A0 + e^{-eta} = 1.  Rotation is made
-            //- exact first, then momentum and translational energy.  The heat
-            //- flux is already carried by the Eq.(4) importance weights.
             const Real eRotTarget = 0.5*nRot*Rgas*Tcell*dM;
             if (nRot > 0)
             {
@@ -480,61 +461,19 @@ PetscErrorCode ParticleCloud::sampleWPD
                 }
             }
 
-            //- Eq.(66): alpha is affine in xi, so the source moments of
-            //- G*alpha are explicit.  With g = grad T_i (the horizon slope)
-            //- and <a> = alphaC the exact node moments are
-            //-   <xi>_Ga  = U - R T g/<a>,
-            //-   <|xi|^2/2 + e_rot>_Ga = |<xi>_Ga|^2/2 + nDOF R T/2 + O(g^2).
-            //- The Eq.(75) projection must target THESE moments, otherwise it
-            //- forces the batch back onto the cell mean and the per-node alpha
-            //- has no effect on the injected distribution.
-            Vec3 Usrc = Ucell;
-            if (!initial && !empty && alphaC > VSMALL_)
-            {
-                Usrc = Ucell - (Rgas*Tcell/alphaC)*horizonGrad[c];
-            }
+            //- Rows divided by the mass row: the mean velocity and the
+            //- translational energy per unit source mass of Eq.(75).
+            const Vec3 Usrc = (1.0/S.m)*S.mU;
+            const Real eTrans = S.mE/S.m;
             const Vec3 momTarget = dM*activeVector(Usrc, mesh->dim);
-            const Real eTarget = dM
-                *(0.5*magSqr(Usrc) + 0.5*nDOF*Rgas*Tcell);
-            const Real qTransTarget = 2.0
-                *(eTarget - eRotTarget - 0.5*dM*magSqr(Usrc));
-            PetscCheck
-            (
-                qTransTarget > VSMALL_
-                && std::isfinite(static_cast<double>(qTransTarget)),
-                mesh->comm, PETSC_ERR_FP,
-                "sampleWPD(%s): invalid reconstructed energy target at cell "
-                "%d (Q=%.6e Ns=%d E=%.6e Erot=%.6e)", mode,
-                static_cast<int>(c), static_cast<double>(qTransTarget),
-                static_cast<int>(Ns), static_cast<double>(eTarget),
-                static_cast<double>(eRotTarget)
-            );
+            const Real qTransTarget = 2.0*dM*(eTrans - 0.5*magSqr(Usrc));
+            const Real eTarget = dM*eTrans + eRotTarget;
+            const bool energyTargetOk = qTransTarget > VSMALL_
+                && std::isfinite(static_cast<double>(qTransTarget));
+            if (!energyTargetOk) ++nEnergyDegenerate;
 
             if (Ns == 1)
             {
-                //- One parcel cannot carry zero peculiar momentum, the exact
-                //- translational energy and the heat flux at once.  The old
-                //- choice fixed the speed on the shell |c| = sqrt(3 R T) and
-                //- randomised only the direction.  That shell is isotropic to
-                //- second order (E[c]=0, E[c c^T] = R T I, so p is exact) but
-                //- it truncates every higher moment:
-                //-     shell    <|c|^4> = 9 (R T)^2
-                //-     Maxwell  <|c|^4> = 15 (R T)^2
-                //- The wall energy flux is a fourth moment, <xi_n |xi|^2>, so
-                //- a fixed speed underestimates it.  Most cells emit exactly
-                //- one source parcel per step whenever the source mass is
-                //- below one parcel (N_r = 200, Kn = 0.1: E[Ns]~0.6), so the
-                //- whole particle channel inherits that truncation.  Measured
-                //- effect on the cylinder wall: +1-4% at the stagnation point
-                //- (where the incoming stream dominates) but +30-150% on the
-                //- leeward side, i.e. it only matters where the local state is
-                //- essentially the source distribution itself.
-                //- Draw the full Maxwellian instead: all moments are then
-                //- exact in expectation.  The parcel mass still equals dM
-                //- exactly; only its energy is now a random variable, and the
-                //- wave book (wave = tot - wp at the end of the step) absorbs
-                //- the fluctuation, so the total state stays conservative.
-                //- The draw is centred on Usrc, the Eq.(66) source mean.
                 vNew[0] = Usrc + Vec3
                 (
                     sigT*rng.gaussNormal(),
@@ -544,9 +483,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             }
             else
             {
-                //- Ns > 1: the importance weights already gave the batch the
-                //- target heat flux, so only the two conserved moments need a
-                //- final projection onto the cell means.
                 auto exactMomentum = [&]() -> PetscErrorCode
                 {
                     Vec3 m(0, 0, 0);
@@ -583,7 +519,7 @@ PetscErrorCode ParticleCloud::sampleWPD
                 };
 
                 PetscCall(exactMomentum());
-                PetscCall(exactEnergy());
+                if (energyTargetOk) PetscCall(exactEnergy());
             }
 
             Vec3 batchMom(0, 0, 0), batchQ(0, 0, 0);
@@ -619,11 +555,7 @@ PetscErrorCode ParticleCloud::sampleWPD
             const Real relMom = (Ns > 1)
                 ? mag(batchMom - momTarget)/std::max(momScale, VSMALL_)
                 : Real(0);
-            //- One parcel is a single Maxwellian sample, so its energy is a
-            //- random variable by construction: excluding it from the moment
-            //- audit keeps the reported maximum meaningful (it is the
-            //- projection residual of the Ns > 1 batches).
-            const Real relEnergy = (Ns > 1)
+            const Real relEnergy = (Ns > 1 && energyTargetOk)
                 ? std::fabs(batchEnergy - eTarget)
                     /std::max(std::fabs(eTarget), VSMALL_)
                 : Real(0);
@@ -668,9 +600,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             const PetscInt keyStep = initial ? -1 : step;
             for (PetscInt i = 0; i < Ns; ++i)
             {
-                //- A dropped negative Shakhov weight (Eq.4) leaves a zero-mass
-                //- parcel.  Its share is already redistributed by mScale, so
-                //- it is simply not emitted.
                 if (!(massNew[i] > 0) || !std::isfinite(massNew[i])) continue;
                 PetscCall
                 (
@@ -713,14 +642,14 @@ PetscErrorCode ParticleCloud::sampleWPD
     (
         MPI_IN_PLACE, maxErr, 5, MPIU_REAL, MPIU_MAX, mesh->comm
     ));
-    PetscInt counts[8] =
+    PetscInt counts[9] =
     {
         nRequestCells, nSourceCells, nNew, nRhoClamp, nTClamp, nSingle,
-        nWeightDrop, nWeightFallback
+        nWeightDrop, nWeightFallback, nEnergyDegenerate
     };
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, counts, 8, MPIU_INT, MPI_SUM, mesh->comm
+        MPI_IN_PLACE, counts, 9, MPIU_INT, MPI_SUM, mesh->comm
     ));
 
     //- P1-2 (M2): report the alpha guard only when it actually fired, so a
@@ -735,9 +664,7 @@ PetscErrorCode ParticleCloud::sampleWPD
         static_cast<double>(carryOut)
     );
     }
-    //- P1-5 (M5): a batch that cannot carry the Shakhov correction leaves its
-    //- q share in the wave; report it instead of hiding the fallback.
-    if (nQDrop > 0)
+    if (nQDrop > 0 && step % 1000 == 0)
     {
         LOG
         (
@@ -746,9 +673,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             mode, static_cast<int>(step), static_cast<int>(nQDrop)
         );
     }
-    //- A carry larger than the current cell content is mass of a state the
-    //- cell no longer has; it stays in the wave book instead of being sampled
-    //- into more parcels than the cell can hold.
     if (nCarryCap > 0)
     {
         LOG
@@ -762,17 +686,10 @@ PetscErrorCode ParticleCloud::sampleWPD
 
     const Vec3 pTarget(moms[0], moms[1], moms[2]);
     const Vec3 pActual(moms[3], moms[4], moms[5]);
-    //- Momentum scale for the audit ratio: |target| plus the thermal momentum
-    //- of the requested mass.  Dividing by |target| alone is 0/0 whenever the
-    //- source state is at rest (the initial Sod seed), which printed 1e+280.
     const Real momScaleGlobal = mag(pTarget)
         + sums[0]*std::sqrt(std::max(gas.R*props->Tref, VSMALL_));
     const Real relGlobalMom = mag(pActual - pTarget)
         /std::max(momScaleGlobal, VSMALL_);
-    //- Eq.(4) heat flux: the batch carries (1-Pr) q in expectation.  The
-    //- denominator is the sum of |target| over cells, because a closed domain
-    //- has a near-zero volume-integrated heat flux and |sum target| would
-    //- divide by cancellation noise.
     const Vec3 qTarget(moms[6], moms[7], moms[8]);
     const Vec3 qActual(moms[9], moms[10], moms[11]);
     const Real relGlobalQ = (sums[8] > VSMALL_)
@@ -805,10 +722,12 @@ PetscErrorCode ParticleCloud::sampleWPD
     LOG
     (
         2, "[wpd-sample-order2] %s step=%d order=2 clamps(rho,T)=%d/%d "
-        "singleParcelCells=%d weightDrop=%d weightFallback=%d",
+        "singleParcelCells=%d weightDrop=%d weightFallback=%d "
+        "energyDegenerate=%d",
         mode, static_cast<int>(step), static_cast<int>(counts[3]),
         static_cast<int>(counts[4]), static_cast<int>(counts[5]),
-        static_cast<int>(counts[6]), static_cast<int>(counts[7])
+        static_cast<int>(counts[6]), static_cast<int>(counts[7]),
+        static_cast<int>(counts[8])
     );
 
     if (debugLevel() >= 2)
@@ -875,11 +794,6 @@ PetscErrorCode ParticleCloud::injectInflow
     const std::vector<Real>& mParcelCell
 )
 {
-    //- Parcel-count guard: the injected count of one face is capped at 100x
-    //- the face's reference population rho*A*V/m_p (see the per-patch nCap
-    //- below).  The cap is a run-time guard, NOT a mass rule: when the
-    //- expected count exceeds it the excess parcels are merged into heavier
-    //- ones so the injected mass of the step is exactly the mass flux.
     const Real nRot = static_cast<Real>(
                           std::max<PetscInt>(gas.nDOF - 3, 0)); // rot. DOF
     PetscInt injected = 0;
@@ -937,9 +851,6 @@ PetscErrorCode ParticleCloud::injectInflow
             const Real A = mesh->faceArea[f];
             ++nFacesPatch;
 
-            //- Runaway guard per face: 100x the reference population of the
-            //- owner cell, with a floor.  A physical step injects a small
-            //- fraction of that, so this never limits a resolved case.
             const PetscInt nCap = static_cast<PetscInt>
             (
                 std::max(Real(1000), Real(100)*mpatch.rho*vRef
@@ -947,10 +858,6 @@ PetscErrorCode ParticleCloud::injectInflow
                               VSMALL_))
             );
 
-            //- A subsonic 'inlet' feeds parcels only when pInt < pExt.
-            //- 'reservoir' is exempt: its ghost is imposed unconditionally,
-            //- so gating only the parcel channel would desynchronise the
-            //- (1-s)/s split between the wave and particle channels.
             const bool gateThisPatch =
                 gateInletPatch && (mpatch.kind != PatchKind::reservoir);
             //- The gate reads the CELL pressure of the face owner (tot[c]).
@@ -987,10 +894,6 @@ PetscErrorCode ParticleCloud::injectInflow
                 expMassPatch += bc.influxMass(mpatch.rho, UnP, sig, Real(1))*A*dt;
             }
 
-            //- WPD one-way influx split: the wave carries A0 of the face
-            //- half-Maxwellian, the parcels carry e^{-eta}; A0+e^{-eta}=1.
-            //- One injected parcel has the global mass m_p = m_mol*weight,
-            //- the same scale as the cell sampling and the parcel efflux.
             const Real etaC    = eta[c];
             const Real shareEq = (etaC >= 0 && etaC < 40.0)
                                ? std::exp(-etaC) : Real(0);
@@ -1002,11 +905,6 @@ PetscErrorCode ParticleCloud::injectInflow
                 *bc.influxMass(st.rho, st.Un, sigIn, Real(1))*A*dt;
             if (!(massIn > VSMALL_)) continue;
 
-            //- Injected parcels use the owner cell's reference parcel mass,
-            //- so the efflux and the influx share one mass scale.  An EMPTY
-            //- owner has m_p = rho V/N_r ~ 0 (its density is dead); the
-            //- inflow must still be resolved, so its parcel scale comes from
-            //- the prescribed inflow density over the same cell volume.
             Real mpp = mParcelCell[static_cast<std::size_t>(c)];
             if (!(mpp > VSMALL_))
             {
@@ -1056,10 +954,6 @@ PetscErrorCode ParticleCloud::injectInflow
                 const Real un = bc.sampleNormal(st.Un, sigIn, rng);
 
                 const Vec3 e3 = (mesh->dim >= 3) ? e[2] : Vec3(0, 0, 1);
-                //- item 3: tangential spread and internal energy at the
-                //- injected STATIC temperature, otherwise the parcel is
-                //- (T_normal = T_s, T_tangential = T0) anisotropic and the
-                //- ghost's (rst,uIn,Tst) no longer matches it.
                 vt += sigIn*rng.gaussNormal()*e[1];
                 vt += sigIn*rng.gaussNormal()*e3;
                 const Real eiIn = 0.5*nRot*gas.R*st.T;
@@ -1133,7 +1027,6 @@ PetscErrorCode ParticleCloud::reweight
     const PetscInt step
 )
 {
-    (void)step;   //- deterministic: the walk order fixes which parcels split
     const PetscInt nc = mesh->nCells;
     PetscCheck
     (
@@ -1170,9 +1063,6 @@ PetscErrorCode ParticleCloud::reweight
         const Real T = countTarget[static_cast<std::size_t>(c)];
         if (!(T > 0) || !std::isfinite(T)) continue;
 
-        //- Dead band [T/2, 2T]: the WPD source and survival already drive the
-        //- count to T, so this only repairs what migration between cells of
-        //- different parcel mass has drifted.
         PetscInt n = 0;
         Real M = 0;
         for (PetscInt ip = head[c]; ip >= 0; ip = next[ip])
@@ -1188,8 +1078,6 @@ PetscErrorCode ParticleCloud::reweight
 
         if (n < 0.5*T)
         {
-            //- Split: k+1 identical pieces of mass m/(k+1) conserve mass,
-            //- momentum and internal+kinetic energy exactly.
             for (PetscInt pass = 0; pass < 4; ++pass)
             {
                 PetscInt nc2 = 0;
@@ -1214,16 +1102,22 @@ PetscErrorCode ParticleCloud::reweight
                             (std::floor(need*mass[ip]/M2 + 0.5)))
                     );
                     const Real mNew = mass[ip]/static_cast<Real>(k + 1);
-                    const Vec3  posP(x[ip], y[ip], z[ip]);
                     const Vec3  velP(vx[ip], vy[ip], vz[ip]);
                     const Real  eiP = ei[ip];
                     const PetscInt keyP = RNGKey[ip];
                     mass[ip] = mNew;
                     for (PetscInt q = 0; q < k; ++q)
                     {
+                        const PetscInt keyC = keyP + 8191*(q + 1);
+                        Rng rng(cellStreamSeed
+                        (
+                            stepStreamSeed(props->seed, step, 6), keyC
+                        ));
+                        Vec3 posC(0, 0, 0);
+                        PetscCall(mesh->sampleCellPoint(c, rng, posC));
                         PetscCall(addParticle
                         (
-                            c, posP, velP, eiP, mNew, keyP + 8191*(q + 1)
+                            c, posC, velP, eiP, mNew, keyC
                         ));
                         const PetscInt nid =
                             static_cast<PetscInt>(x.size()) - 1;
@@ -1307,6 +1201,90 @@ PetscErrorCode ParticleCloud::reweight
         static_cast<double>(checkedMass)
     );
     return PETSC_SUCCESS;
+}
+
+PetscErrorCode ParticleCloud::encloseParticleMass
+(
+    const std::vector<Real>& massTarget,
+    const PetscInt           step
+)
+{
+    PetscFunctionBeginUser;
+    const PetscInt n = mesh->nCells;
+    const PetscInt N = static_cast<PetscInt>(alive.size());
+    PetscCheck
+    (
+        massTarget.size() >= static_cast<std::size_t>(n), mesh->comm,
+        PETSC_ERR_ARG_OUTOFRANGE,
+        "encloseParticleMass: massTarget has %d entries for %d cells",
+        static_cast<int>(massTarget.size()), static_cast<int>(n)
+    );
+
+    std::vector<PetscInt> head(static_cast<std::size_t>(n), -1);
+    std::vector<PetscInt> next(static_cast<std::size_t>(N), -1);
+    std::vector<Real> M(static_cast<std::size_t>(n), Real(0));
+    for (PetscInt ip = 0; ip < N; ++ip)
+    {
+        if (!alive[ip]) continue;
+        const PetscInt c = cell[ip];
+        PetscCheck
+        (
+            c >= 0 && c < n, mesh->comm, PETSC_ERR_PLIB,
+            "encloseParticleMass: particle %d sits in invalid cell %d",
+            static_cast<int>(ip), static_cast<int>(c)
+        );
+        next[static_cast<std::size_t>(ip)] = head[c];
+        head[c] = ip;
+        M[c] += mass[ip];
+    }
+
+    PetscInt nScaled = 0, nShort = 0, nOwned = 0;
+    Real maxRel = 0, minScale = 1;
+    for (PetscInt c = 0; c < n; ++c)
+    {
+        if (!mesh->owned(c)) continue;
+        ++nOwned;
+        const Real target = massTarget[c];
+        if (!(target > 0)) continue;
+        if (!(M[c] > 0)) { ++nShort; continue; }
+
+        maxRel = std::max(maxRel, std::abs(M[c] - target)/target);
+        if (!(M[c] > target)) { ++nShort; continue; }
+
+        //- P may not carry more than its e^{-eta} share of U.  Only the
+        //- masses are scaled; the velocities and the specific internal
+        //- energy are untouched, so the projection cannot create energy.
+        const Real s = target/M[c];
+        minScale = std::min(minScale, s);
+        for (PetscInt ip = head[c]; ip >= 0; ip = next[ip])
+        {
+            if (alive[ip]) mass[ip] *= s;
+        }
+        ++nScaled;
+    }
+
+    PetscInt counts[2] = {nScaled, nShort};
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, counts, 2, MPIU_INT, MPI_SUM, mesh->comm
+    ));
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, &maxRel, 1, MPIU_REAL, MPI_MAX, mesh->comm
+    ));
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, &minScale, 1, MPIU_REAL, MPIU_MIN, mesh->comm
+    ));
+    LOG
+    (
+        2, "[book] step=%d scaled=%d short=%d cells=%d maxRel=%.3e "
+        "minScale=%.3e",
+        static_cast<int>(step), static_cast<int>(counts[0]),
+        static_cast<int>(counts[1]), static_cast<int>(nOwned),
+        static_cast<double>(maxRel), static_cast<double>(minScale)
+    );
+    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 }

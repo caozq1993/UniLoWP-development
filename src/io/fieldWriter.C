@@ -293,10 +293,6 @@ PetscErrorCode FieldWriter::writeVTK
         int type = 7;                       // VTK_POLYGON
         if (mesh.dim == 3)
         {
-            //- VTK ordering for wedge/pyramid is fixed by the DMPlex cone
-            //- order only for the hex path used by the current wedge meshes;
-            //- the prism/pyramid types are tagged so ParaView no longer sees
-            //- them as generic polygons.
             switch (nv)
             {
                 case 4:  type = 10; break;   // VTK_TETRA
@@ -319,9 +315,6 @@ PetscErrorCode FieldWriter::writeVTK
     const char* const* names = (mesh.dim == 3) ? names3 : names2;
     const int nField = (mesh.dim == 3) ? 7 : 6;
 
-    //- Evaluate the primitive state ONCE per owned cell, then emit one pass
-    //- per field.  Previously every field repeated the same density /
-    //- momentum / energy conversion, i.e. 6-7x redundant work per write.
     std::vector<Real> fields[7];
     for (int k = 0; k < nField; ++k)
     {

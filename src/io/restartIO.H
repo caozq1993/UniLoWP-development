@@ -9,18 +9,6 @@
 #include "channels/particleCloud.H"
 #include "state/conservedState.H"
 
-//=====================================================================
-//  Binary restart, io/restartIO.H
-//
-//  Format v3: magic, mesh size, the four books U and U_W, and every live
-//  parcel of Eq.(73)-(75).  The file is serial-only, so the writer skips a
-//  multi-rank run with a loud message instead of aborting at endTime.
-//
-//  Reading restores the books and the parcel pool only.  Everything that is
-//  a function of the state (derived context, reconstruction, fields) is
-//  rebuilt by the caller, which owns that ordering.
-//=====================================================================
-
 namespace wpd
 {
 

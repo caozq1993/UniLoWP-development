@@ -1,5 +1,11 @@
 #include "channels/particleChannel.H"
 
+#include "core/trace.H"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
 namespace wpd
 {
 
@@ -29,7 +35,7 @@ PetscErrorCode ParticleChannel::sampleSource
         dt, step, derived.eta, derived.nu, derived.alphaSrc,
         derived.dHdtCell, derived.horizonGrad, state.total,
         derived.target, derived.cgrad, derived.parcelMassCell,
-        state.wave, derived.vacRho, initial
+        state.wave, initial
     ));
 
     return PETSC_SUCCESS;
@@ -42,47 +48,48 @@ PetscErrorCode ParticleChannel::advance
     const std::vector<PetscInt>& procRank
 )
 {
+    WPD_TRACE(step, "particles:enter");
     if (initialPending)
     {
         //- P^0 = e^{-eta} G from the initial Maxwellian (alpha = 1).
         PetscCall(sampleSource(dt, step, true));
+        WPD_TRACE(step, "particles:initialSample");
         initialPending = PETSC_FALSE;
     }
 
-    //- P1-7 (O5): the boundary influx is taken at t^n and the parcels fly with
-    //- THIS step, so they contribute to the same step's F_P and the face sees
-    //- the one-way split A0 + e^{-eta} = 1 exactly.  The per-step face ledger
-    //- must start empty and be cleared BEFORE the inlet is metered:
-    //- injectInflow books the injected parcels into crossedMass/Energy/
-    //- Momentum, and the flight below books the crossings of the same step.
-    //- The wave channel sums wave + particle on each face, so clearing the
-    //- ledger after the injection would silently discard the whole inflow and
-    //- drain an open domain.
+    PetscCall(cloud.encloseParticleMass(derived.parcelMassTarget, step));
+    WPD_TRACE(step, "particles:encloseParticleMass");
+
     cloud.resetLedger();
     PetscCall(cloud.injectInflow
     (
         dt, step, state.total, derived.eta, derived.parcelMassCell
     ));
+    WPD_TRACE(step, "particles:injectInflow");
 
     //- Eq.(73): every persistent parcel flies for the full dt; all face
     //- crossings along that trajectory contribute to the MC flux F_P.
     cloud.setProcRank(procRank);
     PetscCall(cloud.evolve(dt, step));
+    WPD_TRACE(step, "particles:evolve");
+
     PetscCall(cloud.exchangeParticles(step));
+    WPD_TRACE(step, "particles:exchange");
 
     //- Eq.(74): survival uses the frozen collision rate nu_i of the terminal
     //- owned cell of the trajectory flown above.
     PetscCall(cloud.applySurvival(dt, step, derived.nu));
+    WPD_TRACE(step, "particles:applySurvival");
 
     if (cloud.needsCompact()) PetscCall(cloud.compact());
+    WPD_TRACE(step, "particles:compact");
 
     //- Eq.(67),(75): sample the new source from the start-of-step state.
     PetscCall(sampleSource(dt, step, false));
+    WPD_TRACE(step, "particles:sampleSource");
 
-    //- Repair the live count of cells that migration has drifted away from
-    //- e^{-eta} N_r.  Splits and merges are exactly conservative, so this
-    //- changes only the statistical resolution, never the state.
     PetscCall(cloud.reweight(derived.parcelCountTarget, step));
+    WPD_TRACE(step, "particles:reweight");
 
     return PETSC_SUCCESS;
 }

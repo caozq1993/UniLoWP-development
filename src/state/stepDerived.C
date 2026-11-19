@@ -46,17 +46,13 @@ void StepDerived::resize(const PetscInt nCells)
 
     parcelMassCell.assign(n, Real(0));
     parcelCountTarget.assign(n, Real(0));
+    parcelMassTarget.assign(n, Real(0));
 
-    vacRho = 0;
     primRateValid = PETSC_FALSE;
 }
 
 void StepDerived::computeHomogeneousAxes()
 {
-    //- A direction with a single cell layer is homogeneous (the Sod strip,
-    //- a 1-D nozzle pipe).  Symmetry faces normal to such a direction are
-    //- mesh artefacts and must not enter the local evolution time of Eq.(50),
-    //- otherwise the 1-D strip would receive half the paper's horizon.
     const PetscInt nc = mesh.nCells;
     Real lo[3] = {GREAT_, GREAT_, GREAT_};
     Real hi[3] = {-GREAT_, -GREAT_, -GREAT_};
@@ -103,13 +99,12 @@ PetscBool StepDerived::homogeneousFace(const PetscInt face) const
     return PETSC_FALSE;
 }
 
-bool StepDerived::isVacuum
-(
-    const ConservedState& state,
-    const PetscInt        c
-) const
+bool StepDerived::isResolvable(const Cons& w)
 {
-    return isVacuumRho(state.total[c].rho);
+    if (!(w.rho > 0) || !std::isfinite(w.rho)) return false;
+    if (!std::isfinite(w.rhoE)) return false;
+    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    return (eInt > 0) && std::isfinite(eInt);
 }
 
 PetscErrorCode StepDerived::updateStepContext
@@ -139,16 +134,10 @@ PetscErrorCode StepDerived::updateStepContext
         );
     }
 
-    //- The EMPTY/GAS threshold is built from the FIXED reference density, not
-    //- from the instantaneous maximum.  A transient density spike (a start-up
-    //- shock, a bad energy floor) would otherwise raise vacRho by the same
-    //- factor and declare every physical cell of the domain EMPTY.
-    vacRho = std::max(props.vacuumFloor, props.vacuumRatio*refRho);
-
     LOG
     (
-        2, "[solver] step context: rhoRef=%.6e vacRho=%.6e",
-        static_cast<double>(refRho), static_cast<double>(vacRho)
+        2, "[solver] step context: rhoRef=%.6e",
+        static_cast<double>(refRho)
     );
     return PETSC_SUCCESS;
 }
@@ -158,13 +147,6 @@ PetscErrorCode StepDerived::computeKineticContext
     const ConservedState& state
 )
 {
-    //- One recovery of (rho, U, T, a) and of the Eq.(50) face-rate sum
-    //-   rate[c] = sum_f (|u.n_f| + a) A_f,
-    //- with the homogeneous (mesh-artefact) faces skipped, exactly as in the
-    //- local time scale of Eq.(50).  The CFL step and the horizon are the SAME
-    //- sum on the same state, and the collision rate, the source factor and
-    //- the relaxation target need the same primitives, so both are built here
-    //- once per step and reused until the total state changes.
     const Real gammaC = gas.gamma();
     const Real Rgas   = gas.R;
     const Real ndof   = static_cast<Real>(gas.nDOF);
@@ -221,12 +203,6 @@ PetscErrorCode StepDerived::updateNu(const ConservedState& state)
 
     if (!primRateValid) PetscCall(computeKineticContext(state));
 
-    //- GAS cells carry the true collision frequency nu = p/mu.  An EMPTY cell
-    //- has no pressure signal: it uses nu = 0, so eta = 0, A0 = A1 = 0, the
-    //- wave flux vanishes and the cell is carried by free-molecular parcels
-    //- only (paper Sec. 4.2, Proposition 2).  No reference rate regularises
-    //- it: keeping A0 > 0 there would let a numerically dead cell radiate a
-    //- fictitious Maxwellian into its live neighbours.
     PetscInt nEmpty = 0;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
@@ -234,7 +210,7 @@ PetscErrorCode StepDerived::updateNu(const ConservedState& state)
         const Cons& w = state.total[c];
         const Real T = prim[c].T;
 
-        if (isVacuum(state, c) || !(T > SMALL_) || !(muRef > 0))
+        if (!isResolvable(state, c) || !(T > SMALL_) || !(muRef > 0))
         {
             nu[c] = 0;
             ++nEmpty;
@@ -275,10 +251,6 @@ PetscErrorCode StepDerived::updateNu(const ConservedState& state)
 
 PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
 {
-    //- Eq.(50):  T_i = CFL_l V_i / sum_j (|u_i.n_ij| + a_i) A_ij, i.e.
-    //- CFL_l V_i / cellRate[i].  Eq.(60): eta_i = T_i/tau_i, A0 = 1-e^{-eta},
-    //- A1 = 1-(1+eta)e^{-eta}.  Rate and primitives come from
-    //- computeKineticContext().
     const Real gammaC = gas.gamma();
     const Real Rgas   = gas.R;
     const Real aRef   = std::sqrt(gammaC*Rgas*std::max(props.Tref, Real(1)));
@@ -302,9 +274,6 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
         }
         else
         {
-            //- EMPTY cell: the rate sum still needs a finite acoustic scale
-            //- (function evaluation only), but nu is exactly zero, hence
-            //- eta = 0 and A0 = A1 = 0.
             speed = aRef;
             nuC   = 0;
         }
@@ -316,7 +285,7 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
 
         horizonWeights(eta[c], A0[c], A1[c]);
 
-        if (!isVacuum(state, c) && speed > 0)
+        if (isResolvable(state, c) && speed > 0)
         {
             etaLo = std::min(etaLo, eta[c]);
             etaHi = std::max(etaHi, eta[c]);
@@ -388,20 +357,14 @@ PetscErrorCode StepDerived::computeParcelResolution
 
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        //- The parcel mass is the cell's own mass per reference parcel.  It is
-        //- NOT floored at vacRho: a floored mass would turn the W -> P
-        //- conversion of an EMPTY cell into a mass injection.
         parcelMassCell[c] = state.total[c].rho
                           *mesh.cellVolume[c]/static_cast<Real>(nRef);
 
-        //- e^{-eta} is the WPD particle share, so the live count of a cell is
-        //- that share of the N_r reference parcels.  An EMPTY cell has
-        //- eta = 0, hence the free-molecular count N_r: the W -> P conversion
-        //- and the inflow sampler both work with this scale, and the exact
-        //- split/merge keeps the count bounded as parcels drift away.
         const Real em = (eta[c] >= 0 && eta[c] < 40.0)
             ? std::exp(-eta[c]) : Real(0);
         parcelCountTarget[c] = em*static_cast<Real>(nRef);
+
+        parcelMassTarget[c] = em*state.total[c].rho*mesh.cellVolume[c];
 
         if (!mesh.owned(c) || !(state.total[c].rho > 0)) continue;
         mMin = std::min(mMin, parcelMassCell[c]);

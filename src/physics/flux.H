@@ -6,45 +6,9 @@
 #include "physics/kineticModel.H"
 #include "physics/relaxTarget.H"
 
-//=====================================================================
-//  WPD wave flux, flux.H
-//  Reference: Liu & Xu, "Wave-Particle Decomposition for Kinetic
-//  Equations I: Theory and Numerics", arXiv:2606.26915, Sec. 2.4 and 3.1.
-//
-//  The wave component is the local relaxation history
-//
-//      W = A0(eta) G0 - A1(eta) tau D_t G0 + O(tau^2 D_t^2 G0),      (41)
-//      A0 = 1 - e^{-eta},   A1 = 1 - (1+eta) e^{-eta},   eta = T/tau. (42)
-//
-//  At a cell interface the paper truncates the horizon integral at T_ij
-//  and keeps the time integral over the step [0,dt], Eq.(56)-(59):
-//
-//      f_W,ij(t,xi) = G0 [ A0 - A1 tau a_ij + (A0 t - A1 tau) a_t,ij ],
-//      F_W,ij = (xi.n) psi G0 (b0 + b_a a_ij + b_t a_t,ij),
-//      b0 = A0,   b_a = -A1 tau,   b_t = dt/2 A0 - A1 tau .
-//
-//  In the discrete flux below:
-//    * F_E   is the gas-kinetic interface equilibrium, i.e. the b0 term
-//            (half-space moment matching of the two reconstructed states);
-//    * F_NS  is the b_a term, the Navier-Stokes stress and Fourier heat of
-//            the reconstructed face gradients, with the Shakhov heat-flux
-//            correction q*(1/Pr - 1) folded into the same first-order group
-//            so that A1 multiplies it exactly once (Remark 1);
-//    * M_dt  is the b_t term, the time-derivative moment of the equilibrium
-//            flux required by the paper's [0,dt] time average.
-//
-//  INVARIANTS (paper Sec. 4):
-//    eta -> 0 : A0, A1 -> 0, the wave flux vanishes, F -> F_P  (rarefied);
-//    eta -> inf: A0, A1 -> 1, F_W -> F_E + F_NS, the particle share
-//                e^{-eta} -> 0                                  (continuum).
-//=====================================================================
-
 namespace wpd
 {
 
-//- Navier-Stokes stress and normal heat flux from the face primitive
-//- gradients (Newtonian, Fourier).  qn is the BGK Fourier heat; the Shakhov
-//- correction is added by computeGksParts.
 inline void nsStress
 (
     const Real      mu,
@@ -66,11 +30,6 @@ inline void nsStress
         tn[a] = (a == dir) ? (visc - bulk) : visc;
     }
 
-    //- BGK Fourier heat: kappa = cp * mu (Pr = 1).  computeGksParts adds
-    //- (1/Pr - 1) qn, so the total is cp * mu / Pr * dT -- the same kappa
-    //- used by the second-order sampler in solver.C.  Writing
-    //- cp/R here (dimensionless) dropped one factor R, i.e. a 208x heat
-    //- flux deficit for argon in SI units.
     qn = -gas.cp()*mu*g.dT[dir];
 }
 
@@ -200,11 +159,6 @@ inline void integralDtMoment
     Mdt[1 + nd] += dt_T*(cpR*rho*U[dir]*gas.R);
 }
 
-//- The SINGLE interface equilibrium G0_ij of paper Eq.(52)-(55).  The two
-//- reconstructed half-space distributions are matched into one Maxwellian
-//- (rho_ij, U_ij, T_ij), and the wave coefficients a_m and a_t are then
-//- perturbations of THAT same G0.  Eq.(57) writes b0, b_a and b_t all
-//- multiplying one G0_ij, so the A0, A1 and b_t groups must share it.
 struct GksState
 {
     Real rho = 0;
@@ -213,11 +167,6 @@ struct GksState
     Real p   = 0;
 };
 
-//- Half-space moment matching of the two reconstructed states:
-//-   rho_ij = sum_s <f_s^+->_1,   rho_ij U_ij = sum_s <xi f_s^+->_1,
-//-   rho_ij (|U_ij|^2/2 + e_ij) = sum_s <|xi|^2/2 f_s^+->_1 .
-//- A numerical-vacuum face (no particles crossing either way) returns the
-//- zero state, which is the physical one-sided limit.
 inline GksState interfaceState
 (
     const int       dir,
@@ -275,13 +224,6 @@ struct FaceGradCons
     Real drhoE     = 0;
 };
 
-//- Map dU/dn of the conserved variables to the primitive gradients of
-//- Eq.(61)-(63), linearised about the interface state (rho, U, T).  This is
-//- the exact inverse of U = (rho, rho u, rho E):
-//-
-//-   du_a = (d(rho u_a) - u_a d rho)/rho,
-//-   dT   = [(gamma-1)(d(rho E) - u.d(rho u) + |u|^2/2 d rho)
-//-           - R T d rho]/(rho R).
 inline void consGradToPrim
 (
     const FaceGradCons& gc,
@@ -322,11 +264,6 @@ struct GksParts
     Real Mdt[NQMAX];         //- b_t term: time-derivative moment
 };
 
-//- Exact flux of ONE half-space Maxwellian, i.e. the contribution of
-//- f_L^+ (positive = true) or f_R^- (positive = false) to the interface
-//- moments.  The flux is a linear functional of the distribution, so the two
-//- halves of the SAME interface state G0_ij add up to its full flux, and
-//- computeGksParts sums them before applying the single A0_ij of Eq.(60).
 inline void halfSpaceFlux
 (
     const int       dir,
@@ -362,9 +299,6 @@ inline void halfSpaceFlux
     F[1 + nd] = 0.5*(D + (st + nTan*sig*sig)*B);
 }
 
-//- Wall interface flux: the net half-space moment of the incident (cell-side)
-//- state and the wall-emitted state.  Both states must already be in the face
-//- frame (e0 = outward normal), so xi_n > 0 leaves the domain.
 inline void wallInterfaceFlux
 (
     const int       nd,
@@ -393,14 +327,6 @@ inline void wallInterfaceFlux
     for (int n = 0; n < NQMAX; ++n) F[n] = Fi[n] + Fe[n];
 }
 
-//- Net diffuse-wall flux functional Phi(rho, U, T) of the particle book.
-//-   incident half-space : Maxwellian (rho, U, T);
-//-   emitted half-space  : (Uw, Tw) Maxwellian whose density is fixed by
-//-                         Eq.(27), so the mass component is exactly zero
-//-                         (paper II, Sec. 3.1: the normal mass flux of each
-//-                         component vanishes at a diffuse wall).
-//- Phi is the functional used by the one-sided correction of the particle
-//- channel; see docs/WALL_PARTICLE_ONESIDED_CORRECTION.md.
 inline bool wallParticleNetFlux
 (
     const int       nd,
@@ -444,16 +370,6 @@ inline bool wallParticleNetFlux
     return true;
 }
 
-//- One-sided face-value correction of the PARTICLE channel at a wall:
-//-
-//-   delta F = Phi(rho_P, u_P + d du/dn, T_P + d dT/dn) - Phi(rho_P, u_P, T_P)
-//-
-//- with d the cell-centre-to-face distance and (du/dn, dT/dn) the LIMITED
-//- one-sided normal slopes of the cell.  Derivation: the parcel ensemble
-//- samples the mass density from the in-cell reconstruction but its velocity
-//- and temperature are the cell means, so the parcel book equals the particle
-//- flux at the cell centroid; Phi is linear in the density, which the sampler
-//- already carries, so the density must NOT be extrapolated again.
 inline bool wallParticleFaceCorrection
 (
     const int       nd,
@@ -487,10 +403,6 @@ inline bool wallParticleFaceCorrection
     return true;
 }
 
-//- One-sided interface equilibrium and its first-order corrections.
-//- The interface equilibrium is the half-space moment matching of the two
-//- reconstructed states (the gas-kinetic GKS construction, paper Eq.(52)-(55)
-//- with the coefficients a_m determined by the reconstructed slopes).
 inline void computeGksParts
 (
     const int       dir,
@@ -527,9 +439,6 @@ inline void computeGksParts
 
     if (wallFace)
     {
-        //- Wall split: the equilibrium channel carries pressure only.  Mass is
-        //- exactly zero because the ghost is the mass-balanced emitted
-        //- Maxwellian; wall shear and heat ride the A1 group.
         parts.fluxEquil[0] = 0;
         for (int a = 0; a < nd; ++a)
         {
@@ -539,10 +448,6 @@ inline void computeGksParts
     }
     else
     {
-        //- Eq.(57) b0 group: (xi.n) psi G0_ij with ONE interface equilibrium.
-        //- The flux is linear in the distribution, so F(G0_ij) is exactly the
-        //- xi.n>0 half of G0_ij plus its xi.n<0 half; summing the two halves
-        //- here leaves a single A0_ij multiplying the result.
         const Real s0 = std::sqrt(gas.R*T);
         Real Fp[NQMAX], Fm[NQMAX];
         halfSpaceFlux(dir, nd, gas, rho, U, s0, true,  Fp);
@@ -580,32 +485,6 @@ inline void computeGksParts
     }
 }
 
-//- Paper Eq.(57)-(59): the WPD wave interface flux.
-//-   F_W = A0_ij F(G0_ij) + A1_ij F_NS + b_t M_dt ,
-//-   b_t = dt/2 A0_ij - A1_ij tau_ij .
-//-
-//- On a MIRROR face (symmetry, wedge, slip wall) the ghost is the specular
-//- image of the owner state, so the exact boundary condition is the pure
-//- equilibrium flux: mass and tangential momentum zero, normal momentum p.
-//- The A1/b_t group is a one-sided normal-gradient correction and must not
-//- act there -- the mirror has d/dn = 0, and a symmetry plane carries no
-//- viscous traction.  The A0 term is retained: on the single-cell wedge layer
-//- the two wedge faces must keep their pressure so that the cylindrical area
-//- difference of the radial faces is balanced (the surface integral of a
-//- uniform pressure over a closed wedge cell is exactly zero).
-//-
-//- Eq.(60) defines a single horizon weight per interface,
-//-
-//-   eta_ij = T_ij/tau_ij,  A0_ij = 1 - e^{-eta_ij},  A1_ij = 1-(1+eta)e^{-eta},
-//-
-//- and Eq.(57) applies that A0_ij to ONE G0_ij.  T and tau are cell
-//- quantities, so the interface value is the arithmetic mean of the two
-//- sides: T_ij = (T_i + T_j)/2 and tau_ij = 1/nu_ij, hence
-//- eta_ij = T_ij/tau_ij = (T_i + T_j) nu_ij/2.  Applying a different A0 to
-//- each half-space background would make the b_a correction act on a state
-//- the b0 group never carried, i.e. it would no longer be the expansion of a
-//- single G0_ij.  A1 multiplies the first-order group exactly once
-//- (Remark 1); the factor tau in b_t is required by the time average.
 inline void waveFlux
 (
     const int       dir,

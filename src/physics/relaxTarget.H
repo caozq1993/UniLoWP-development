@@ -7,40 +7,9 @@
 #include "physics/kineticModel.H"
 #include "core/meshTools.H"
 
-//=====================================================================
-//  Unified relaxation target, relaxTarget.H
-//
-//  Both channels of the WPD split relax to the SAME distribution
-//
-//      G = M (1 + Psi),
-//      Psi = (1-Pr)/(5 p R T) (c.q) (|c|^2/(R T) - 5),
-//
-//  i.e. the Shakhov model of paper Eq.(4).  Psi is orthogonal to 1, c and
-//  |c|^2, so G has exactly the moments (rho, rho U, rho E) of the cell.  The
-//  q in Eq.(4) is the heat flux of the DISTRIBUTION, q = <1/2|c|^2 c f>, and
-//  the (1-Pr) factor makes the heat flux of G itself (1-Pr) q -- that is what
-//  yields the correct Prandtl number.  Pr = 1 collapses G to the Maxwellian.
-//
-//  Keeping rho, U, T and q in one object is what makes the two channels
-//  consistent:
-//
-//    * the wave flux takes the A0 half-space moments of M and lets the A1
-//      group carry q (flux.H, computeGksParts),
-//    * the particle sampler projects its batch onto the moments of this
-//      same G, including q (particleCloud.C, sampleWPD).
-//
-//  The name is deliberately NOT "equilibrium distribution": for q != 0 G is
-//  a first-order Chapman-Enskog (Shakhov) distribution, while the local
-//  equilibrium is the Maxwellian M.
-//=====================================================================
-
 namespace wpd
 {
 
-//- Limited cell-centred gradient of the primitive fields, one vector per
-//- variable (rho, T, u_x, u_y, u_z).  reconstruction.C builds it from the
-//- paper's reconstructed directional slopes (Eq.64), so the in-cell field
-//- the sampler sees is the same discretisation as the face flux.
 struct CellGrad
 {
     Vec3 rho{0, 0, 0};
@@ -68,10 +37,21 @@ struct RelaxTarget
     Real p() const     { return rho*gas.R*T; }
     Real sigma() const { return std::sqrt(gas.R*T); }
 
-    //- Heat flux actually carried by G.  Eq.(4)'s correction is built so that
-    //- <1/2|c|^2 c G> = (1-Pr) q; the missing Pr q is the collision operator's
-    //- work and is what reproduces kappa = cp mu / Pr.
-    Vec3 gHeatFlux() const { return (1.0 - gas.Pr)*q; }
+    static constexpr Real qRealizeMax = 0.2;
+
+    //- Heat flux of the realisable G: q is shrunk radially when the bound is
+    //- violated, which keeps the direction and changes only the magnitude.
+    Vec3 limitedQ() const
+    {
+        const Real scale = 5.0*p()*sigma();
+        const Real qm    = mag(q);
+        if (!(scale > 0) || !(qm > 0)) return Vec3{0, 0, 0};
+        const Real beta = (1.0 - gas.Pr)*qm/scale;
+        if (!(beta > qRealizeMax)) return q;
+        return q*(qRealizeMax/beta);
+    }
+
+    Vec3 gHeatFlux() const { return (1.0 - gas.Pr)*limitedQ(); }
 
     //- Conserved moments of G.  Psi is orthogonal to 1, xi and |xi|^2, so q
     //- drops out and these are exactly the cell moments.
@@ -88,11 +68,13 @@ struct RelaxTarget
     }
 };
 
-//- Build the target of one cell from its conserved state and the heat flux
-//- q = -kappa grad T.  A vacuum or non-positive-temperature state yields an
-//- invalid target and the sampler falls back to the cell-mean Maxwellian.
-//- The primitive form below is the one used by the solver on its per-step
-//- primitive cache; both produce identical rho, U and T.
+inline bool temperatureResolvable(const Cons& w)
+{
+    if (!(w.rho > 0) || !std::isfinite(w.rho)) return false;
+    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    return eInt > 0 && std::isfinite(eInt);
+}
+
 inline RelaxTarget makeRelaxTarget
 (
     const Real      rho,
