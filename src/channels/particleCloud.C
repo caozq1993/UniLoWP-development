@@ -146,7 +146,11 @@ PetscErrorCode ParticleCloud::evolve
     if (step <= 1)
     {
         PetscInt lh = 0, lx = 0;
-        for (const PetscInt h : patchHits) { lh += h; lx = std::max(lx, h); }
+        for (const PetscInt hitCount : patchHits)
+        {
+            lh += hitCount;
+            lx = std::max(lx, hitCount);
+        }
         PetscInt red[5] = {lh, nDiffuseHits, nSymHits, nVacuumEscape, 0};
         PetscCallMPI
         (

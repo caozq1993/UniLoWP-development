@@ -109,8 +109,8 @@ public:
         const std::vector<Real>& eta,
         const std::vector<Real>& nu,
         const std::vector<Real>& alpha,
-        const std::vector<Real>& dHdt,          // Eq.(66) d_t T_i per cell
-        const std::vector<Vec3>& horizonGrad,   // Eq.(66) grad T_i per cell
+        const std::vector<Real>& horizonTimeRate,          // Eq.(66) d_t T_i per cell
+        const std::vector<Vec3>& horizonTimeGrad,   // Eq.(66) grad T_i per cell
         const std::vector<Cons>& tot,
         const std::vector<RelaxTarget>& target,
         const std::vector<CellGrad>&    grad,
@@ -119,12 +119,18 @@ public:
         const bool   initial
     );
 
-    //- Downward-only mass enclosure: P_mass <= e^{-eta} rho V.  The excess
-    //- stays in W = U - P; velocities and specific internal energy are never
-    //- modified.
-    PetscErrorCode encloseParticleMass
+    //- Two-sided decomposition identity P_mass = e^{-eta} rho V.  Above the
+    //- target the parcel masses are scaled down (the excess stays in
+    //- W = U - P); below it the deficit is instantiated by sampling the
+    //- local Maxwellian, so the particle channel carries its share from
+    //- this step on.  U is never modified, so the update stays conservative.
+    PetscErrorCode reconcileParticleMass
     (
         const std::vector<Real>& massTarget,
+        const std::vector<Real>& countTarget,
+        const std::vector<Real>& mParcel,
+        const std::vector<Cons>& tot,
+        const std::vector<RelaxTarget>& target,
         const PetscInt           step
     );
 

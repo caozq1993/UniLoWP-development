@@ -22,6 +22,11 @@ public:
     void addWave(const PatchKind kind, const Real mass);
     void addParticle(const PatchKind kind, const Real mass);
 
+    //- Rank-local net outflow (positive = out of the fluid domain), used by
+    //- the B4 conservation audit.
+    Real waveTotal() const;
+    Real particleTotal() const;
+
     //- Global per-kind budget of the final step, at debug level 2 only.
     PetscErrorCode report(const MPI_Comm comm) const;
 

@@ -1,5 +1,6 @@
 #include <petsc.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -238,17 +239,112 @@ int main(int argc, char** argv)
             static_cast<double>(book.mass),
             static_cast<double>(book.energy)
         );
-        //- Ledger of the representation switches: every particleOnly cell
-        //- replaces Eq.(51) by U := P, and the discarded balance is summed
-        //- here.  It is reported, never fed back.
+        //- B3 vacuum projection ledger (an event is one cell-step).
+        PetscInt nProj = solver.vacuumProjections();
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &nProj, 1, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
+        ));
+        Real vac[2] = {solver.vacuumMassLedger(), solver.vacuumEnergyLedger()};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, vac, 2, MPIU_REAL, MPI_SUM, PETSC_COMM_WORLD
+        ));
         LOG
         (
             0,
-            "[main] defect (U:=P): mass=%.12e momentum=%.12e energy=%.12e",
-            static_cast<double>(solver.defectMassTotal()),
-            static_cast<double>(solver.defectMomTotal()),
-            static_cast<double>(solver.defectEnergyTotal())
+            "[main] vacuum projection: events=%d ledger(m,E)=(%.12e,%.12e)",
+            static_cast<int>(nProj),
+            static_cast<double>(vac[0]), static_cast<double>(vac[1])
         );
+        //- B4 wave-limiter activity.
+        PetscInt lim[5] =
+        {
+            solver.thetaLimitedCells(),
+            solver.thetaLimitedFaces(),
+            solver.energyBacktracks(),
+            solver.posLimitedCells(),
+            solver.posLimitedFaces()
+        };
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, lim, 5, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
+        ));
+        LOG
+        (
+            0, "[main] wave limiter: thetaCells=%d thetaFaces=%d "
+            "backtrack=%d posCells=%d posFaces=%d",
+            static_cast<int>(lim[0]), static_cast<int>(lim[1]),
+            static_cast<int>(lim[2]), static_cast<int>(lim[3]),
+            static_cast<int>(lim[4])
+        );
+        PetscInt nPosFb = solver.positivityFallbacks();
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &nPosFb, 1, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
+        ));
+        LOG
+        (
+            0, "[main] positivity fallback: events=%d",
+            static_cast<int>(nPosFb)
+        );
+        //- B4 envelope-clamp activity (cell visits).
+        PetscInt cl[2] =
+        {
+            solver.clampedTemperature(), solver.clampedVelocity()
+        };
+        PetscCallMPI
+        (
+            MPI_Allreduce
+            (
+                MPI_IN_PLACE, cl, 2, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
+            )
+        );
+        LOG
+        (
+            0, "[main] envelope clamps: T=%d |U|=%d (cell visits)",
+            static_cast<int>(cl[0]), static_cast<int>(cl[1])
+        );
+        //- B4 conservation audit.  Mass is fully metered: the wave and
+        //- parcel boundary ledgers plus the vacuum-projection ledger.  The
+        //- residual is therefore a genuine defect of the discrete update.
+        //- (Energy at a boundary is not metered, so it is reported only.)
+        Real boundOut = solver.boundaryMassOut();
+        PetscCallMPI
+        (
+            MPI_Allreduce
+            (
+                MPI_IN_PLACE, &boundOut, 1, MPIU_REAL, MPI_SUM,
+                PETSC_COMM_WORLD
+            )
+        );
+        const Real defectM = (book.mass - mass0) + vac[0] + boundOut;
+        const Real defectE = (book.energy - energy0) + vac[1];
+        const Real scaleM = std::max(Real(1.0), std::fabs(mass0));
+        const Real scaleE = std::max(Real(1.0), std::fabs(energy0));
+        const bool massOk = std::fabs(defectM) <= props.defectTol*scaleM;
+        LOG
+        (
+            0, "[main] defect audit: mass=%.6e (rel %.3e) energy=%.6e "
+            "(rel %.3e) tol=%.1e -> %s",
+            static_cast<double>(defectM),
+            static_cast<double>(defectM/scaleM),
+            static_cast<double>(defectE),
+            static_cast<double>(defectE/scaleE),
+            static_cast<double>(props.defectTol),
+            massOk ? "PASS" : "FAIL"
+        );
+        if (!massOk)
+        {
+            WARN
+            (
+                "mass defect %.6e exceeds defectTol=%.1e x initial mass; "
+                "boundary out=%.6e vacuum ledger=%.6e",
+                static_cast<double>(defectM),
+                static_cast<double>(props.defectTol),
+                static_cast<double>(boundOut), static_cast<double>(vac[0])
+            );
+        }
     }
 
     PetscCall(stage("solver.finalize", solver.finalize()));

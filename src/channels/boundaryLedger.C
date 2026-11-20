@@ -38,6 +38,20 @@ void BoundaryLedger::addParticle(const PatchKind kind, const Real mass)
     if (k >= 0) partOut[k] += mass;
 }
 
+Real BoundaryLedger::waveTotal() const
+{
+    Real s = 0;
+    for (PetscInt k = 0; k < nKinds; ++k) s += waveOut[k];
+    return s;
+}
+
+Real BoundaryLedger::particleTotal() const
+{
+    Real s = 0;
+    for (PetscInt k = 0; k < nKinds; ++k) s += partOut[k];
+    return s;
+}
+
 PetscErrorCode BoundaryLedger::report(const MPI_Comm comm) const
 {
     //- The per-rank ledger only covers the patches a rank owns faces of, so

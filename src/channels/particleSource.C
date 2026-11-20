@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -57,8 +58,8 @@ PetscErrorCode ParticleCloud::sampleWPD
     const std::vector<Real>& eta,
     const std::vector<Real>& nu,
     const std::vector<Real>& alpha,
-    const std::vector<Real>& dHdt,
-    const std::vector<Vec3>& horizonGrad,
+    const std::vector<Real>& horizonTimeRate,
+    const std::vector<Vec3>& horizonTimeGrad,
     const std::vector<Cons>& tot,
     const std::vector<RelaxTarget>& target,
     const std::vector<CellGrad>&    grad,
@@ -84,8 +85,8 @@ PetscErrorCode ParticleCloud::sampleWPD
         eta.size() >= static_cast<std::size_t>(nc)
         && nu.size() >= static_cast<std::size_t>(nc)
         && alpha.size() >= static_cast<std::size_t>(nc)
-        && dHdt.size() >= static_cast<std::size_t>(nc)
-        && horizonGrad.size() >= static_cast<std::size_t>(nc)
+        && horizonTimeRate.size() >= static_cast<std::size_t>(nc)
+        && horizonTimeGrad.size() >= static_cast<std::size_t>(nc)
         && tot.size() >= static_cast<std::size_t>(nc)
         && target.size() >= static_cast<std::size_t>(nc)
         && grad.size() >= static_cast<std::size_t>(nc)
@@ -117,6 +118,23 @@ PetscErrorCode ParticleCloud::sampleWPD
     Real targetQAbs = 0;
     Real maxRelMass = 0, maxRelMom = 0, maxRelEnergy = 0, maxRelRot = 0;
     Real maxRelQ = 0;
+
+    //- TEMP AUDIT (WPD_SOURCE_AUDIT=<print every>): time-averaged source
+    //- moment reconciliation over the window ending at the print step.
+    //- Only accumulates printed diagnostics; sampling, weights and the
+    //- conservative update are untouched.
+    const char* srcAuditEnv = std::getenv("WPD_SOURCE_AUDIT");
+    const PetscInt srcAuditEvery = srcAuditEnv
+        ? std::max<PetscInt>(1, static_cast<PetscInt>
+            (std::atoi(srcAuditEnv)))
+        : PetscInt(0);
+    const bool srcAudit = srcAuditEvery > 0 && step > 0;
+    const bool srcPrint = srcAudit && (step % srcAuditEvery == 0);
+    static Real auditDm = 0, auditQpart = 0, auditQmod = 0;
+    static Real auditQshare = 0, auditQfull = 0;
+    static Real auditQpN = 0, auditQpTarN = 0, auditQtqN = 0, auditQnsN = 0;
+    static Real auditEtaW = 0, auditA1W = 0, auditHrateW = 0, auditHgW = 0;
+    static PetscInt auditCells = 0;
 
     std::vector<Vec3> vNew, posNew;
     std::vector<Real> massNew, eiNew;
@@ -204,7 +222,7 @@ PetscErrorCode ParticleCloud::sampleWPD
 
         const Real RTsrc = Rgas*Tcell;
         SourceMoments S = (!initial && !empty && resolvable)
-            ? sourceMoments(alphaC, Ucell, horizonGrad[c], RTsrc)
+            ? sourceMoments(alphaC, Ucell, horizonTimeGrad[c], RTsrc)
             : SourceMoments{alphaC, alphaC*Ucell,
                             0.5*alphaC*(magSqr(Ucell) + 3.0*RTsrc)};
         //- Every node clipped away: no source shape is left, keep the
@@ -333,6 +351,13 @@ PetscErrorCode ParticleCloud::sampleWPD
             //- the Shakhov weight is only meaningful for a batch.
             const bool usePsi = (Ns > 1) && (oneMinusPr != 0)
                 && (pT > VSMALL_) && (magSqr(qPhys) > 0);
+            //- Eq.(8): the upwind state is reconstructed at the horizon
+            //- x_c - xi*T_h, T_h = eta/nu.
+            const Real Th = (nuC > VSMALL_) ? etaC/nuC : Real(0);
+            const Real hCell = std::pow
+            (
+                Vcell, 1.0/static_cast<Real>(mesh->dim)
+            );
 
             Real wSum = 0;
             PetscInt nPositive = 0;
@@ -340,15 +365,30 @@ PetscErrorCode ParticleCloud::sampleWPD
             for (PetscInt i = 0; i < Ns; ++i)
             {
                 PetscCall(mesh->sampleCellPoint(c, rng, posNew[i]));
-                const Vec3 dx = posNew[i] - mesh->cellCenter[c];
 
-                Real rhoLoc = w.rho + (gcell.rho & dx);
+                //- A trial velocity fixes the backward molecular path; the
+                //- reconstructed state is then taken at the horizon, not at
+                //- the particle position.
+                const Vec3 xi0 = Ucell + Vec3
+                (
+                    std::sqrt(RT)*rng.gaussNormal(),
+                    std::sqrt(RT)*rng.gaussNormal(),
+                    std::sqrt(RT)*rng.gaussNormal()
+                );
+                Vec3 dxH = -Th*xi0;
+                const Real lenH = mag(dxH);
+                if (lenH > 0.5*hCell)
+                {
+                    dxH *= 0.5*hCell/lenH;
+                }
+
+                Real rhoLoc = w.rho + (gcell.rho & dxH);
                 if (!(rhoLoc > 0.1*w.rho) || !std::isfinite(rhoLoc))
                 {
                     rhoLoc = 0.1*w.rho;
                     ++nRhoClamp;
                 }
-                Real Tloc = Tcell + (gcell.T & dx);
+                Real Tloc = Tcell + (gcell.T & dxH);
                 if (!(Tloc > 0.1*Tcell) || !std::isfinite(Tloc))
                 {
                     Tloc = 0.1*Tcell;
@@ -356,7 +396,7 @@ PetscErrorCode ParticleCloud::sampleWPD
                 }
                 const Vec3 Uloc = Ucell + Vec3
                 (
-                    gcell.u0 & dx, gcell.u1 & dx, gcell.u2 & dx
+                    gcell.u0 & dxH, gcell.u1 & dxH, gcell.u2 & dxH
                 );
                 const Real sigLoc = std::sqrt(Rgas*Tloc);
 
@@ -384,7 +424,7 @@ PetscErrorCode ParticleCloud::sampleWPD
                 Real alphaNode = 1.0;
                 if (!initial && !empty)
                 {
-                    alphaNode = 1.0 - dHdt[c] - (horizonGrad[c] & vNew[i]);
+                    alphaNode = 1.0 - horizonTimeRate[c] - (horizonTimeGrad[c] & vNew[i]);
                     if (!(alphaNode > 0) || !std::isfinite(alphaNode))
                     {
                         alphaNode = 0;
@@ -522,6 +562,37 @@ PetscErrorCode ParticleCloud::sampleWPD
                 if (energyTargetOk) PetscCall(exactEnergy());
             }
 
+            //- Eq.(57)+(65): F_W carries A1 of the Navier-Stokes heat flux and
+            //- the particle flux the remainder (1+eta)e^{-eta}.  Enforce that
+            //- batch moment by a linear perturbation along
+            //- (|c|^2/(2RT) - 3/2), which leaves mass, momentum and (to
+            //- first order) energy unchanged.
+            if (Ns > 1 && energyTargetOk && nuC > VSMALL_ && etaC < 50)
+            {
+                const Real muNS = (w.rho*Rgas*Tcell)/nuC;
+                const Real kappa = tg.gas.cp()*muNS
+                    /std::max(tg.gas.Pr, Real(0.1));
+                const Vec3 qNS = -kappa*gcell.T;
+                const Vec3 qTgt = (1.0 + etaC)*std::exp(-etaC)*qNS;
+                Vec3 qCur(0, 0, 0);
+                for (PetscInt i = 0; i < Ns; ++i)
+                {
+                    const Vec3 cc = vNew[i] - Usrc;
+                    qCur += massNew[i]*0.5*magSqr(cc)*cc;
+                }
+                const Vec3 dq = qTgt - qCur/dM;
+                const Real RTc = Rgas*Tcell;
+                const Vec3 aq = dq/(5.0*RTc*RTc);
+                if (mag(aq) > 0 && std::isfinite(mag(aq)))
+                {
+                    for (PetscInt i = 0; i < Ns; ++i)
+                    {
+                        const Vec3 cc = vNew[i] - Usrc;
+                        vNew[i] += aq*(0.5*magSqr(cc)/RTc - 1.5);
+                    }
+                }
+            }
+
             Vec3 batchMom(0, 0, 0), batchQ(0, 0, 0);
             Real batchEnergy = 0, massActual = 0, eRotBatch = 0;
             for (PetscInt i = 0; i < Ns; ++i)
@@ -571,6 +642,44 @@ PetscErrorCode ParticleCloud::sampleWPD
             targetQ += QtargetAudit;
             actualQ += batchQ;
             targetQAbs += QmagAudit;
+
+            //- TEMP AUDIT: heat-flux magnitude per unit SOURCE mass of this
+            //- batch against the e^{-eta} and (1+eta)e^{-eta} shares of
+            //- q_NS/rho.  Magnitudes avoid cancellation between cells whose
+            //- q direction differs.
+            if (srcAudit)
+            {
+                const Vec3 qNS = haveT ? tg.q : Vec3(0, 0, 0);
+                const Real qMag = mag(qNS);
+                if (qMag > VSMALL_ && dM > VSMALL_)
+                {
+                    const Vec3 qHat = qNS/qMag;
+                    const Real qPart = (batchQ & qHat)/dM;
+                    const Real qPartMod = mag(batchQ)/dM;
+                    const Real qShare = qMag/w.rho;          // e^{-eta} q/rho
+                    const Real qFull = (1.0 + etaC)*qShare;  // (1+eta)e^{-eta}
+                    auditDm     += dM;
+                    auditQpart  += dM*qPart;
+                    auditQmod   += dM*qPartMod;
+                    auditQshare += dM*qShare;
+                    auditQfull  += dM*qFull;
+                    auditEtaW   += dM*etaC;
+                    auditA1W    += dM*(1.0 - (1.0 + etaC)*std::exp(-etaC));
+                    auditHrateW += dM*horizonTimeRate[c];
+                    auditHgW    += dM*mag(horizonTimeGrad[c])*sigT;
+                    //- qP implied by the relaxation target, tg.q = A1 qNS + qP.
+                    const Real PrC = std::max(gas.Pr, SMALL_);
+                    const Real muC = w.rho*RTsrc/std::max(nuC, VSMALL_);
+                    const Vec3 qNS = -(gas.cp()*muC/PrC)*grad[c].T;
+                    const Real A1c = 1.0 - (1.0 + etaC)*std::exp(-etaC);
+                    const Vec3 qPest = tg.q - A1c*qNS;
+                    auditQpN    += dM*mag(qPest);
+                    auditQpTarN += dM*(1.0 - A1c)*mag(qNS);
+                    auditQtqN   += dM*mag(tg.q);
+                    auditQnsN   += dM*mag(qNS);
+                    ++auditCells;
+                }
+            }
 
             if (debugLevel() >= 2 && nAudit < 8)
             {
@@ -651,6 +760,67 @@ PetscErrorCode ParticleCloud::sampleWPD
     (
         MPI_IN_PLACE, counts, 9, MPIU_INT, MPI_SUM, mesh->comm
     ));
+
+    //- TEMP AUDIT: global source-moment reconciliation.  r_share should be
+    //- ~1 if the source already carries the e^{-eta} share of q_NS,
+    //- r_full ~1 if it carries the (1+eta)e^{-eta} (1-A1) share; the ratio
+    //- r_full/r_share identifies the missing band.
+    if (srcPrint)
+    {
+        Real audit[13] =
+        {
+            auditDm, auditQpart, auditQmod, auditQshare, auditQfull,
+            auditEtaW, auditA1W, auditHrateW, auditHgW,
+            auditQpN, auditQpTarN, auditQtqN, auditQnsN
+        };
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, audit, 13, MPIU_REAL, MPIU_SUM, mesh->comm
+        ));
+        PetscInt auditN = auditCells;
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &auditN, 1, MPIU_INT, MPI_SUM, mesh->comm
+        ));
+        const Real dm = std::max(audit[0], VSMALL_);
+        const Real rShare = (audit[3] > VSMALL_)
+            ? audit[1]/audit[3] : Real(0);
+        const Real rFull = (audit[4] > VSMALL_)
+            ? audit[1]/audit[4] : Real(0);
+        const Real rMod = (audit[3] > VSMALL_)
+            ? audit[2]/audit[3] : Real(0);
+        const Real rQp = (audit[10] > VSMALL_)
+            ? audit[9]/audit[10] : Real(0);
+        const Real rTq = (audit[12] > VSMALL_)
+            ? audit[11]/audit[12] : Real(0);
+        LOG
+        (
+            0, "[src-audit] step=%d mode=%s cells=%d dm=%.6e "
+            "eta_w=%.6e A1_w=%.6e hrate_w=%.6e hgrad*cs_w=%.6e "
+            "q_part=%.6e q_share=%.6e r_share=%.6e "
+            "q_full=%.6e r_full=%.6e r_mod=%.6e "
+            "r_qp=%.6e r_tq=%.6e",
+            static_cast<int>(step), mode, static_cast<int>(auditN),
+            static_cast<double>(audit[0]),
+            static_cast<double>(audit[5]/dm),
+            static_cast<double>(audit[6]/dm),
+            static_cast<double>(audit[7]/dm),
+            static_cast<double>(audit[8]/dm),
+            static_cast<double>(audit[1]),
+            static_cast<double>(audit[3]),
+            static_cast<double>(rShare),
+            static_cast<double>(audit[4]),
+            static_cast<double>(rFull),
+            static_cast<double>(rMod),
+            static_cast<double>(rQp),
+            static_cast<double>(rTq)
+        );
+        auditDm = auditQpart = auditQmod = 0;
+        auditQshare = auditQfull = 0;
+        auditQpN = auditQpTarN = auditQtqN = auditQnsN = 0;
+        auditEtaW = auditA1W = auditHrateW = auditHgW = 0;
+        auditCells = 0;
+    }
 
     //- P1-2 (M2): report the alpha guard only when it actually fired, so a
     //- clean run does not print one line per call.
@@ -1203,20 +1373,32 @@ PetscErrorCode ParticleCloud::reweight
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode ParticleCloud::encloseParticleMass
+PetscErrorCode ParticleCloud::reconcileParticleMass
 (
     const std::vector<Real>& massTarget,
+    const std::vector<Real>& countTarget,
+    const std::vector<Real>& mParcel,
+    const std::vector<Cons>& tot,
+    const std::vector<RelaxTarget>& target,
     const PetscInt           step
 )
 {
     PetscFunctionBeginUser;
+    const Real Rgas = gas.R;
+    const Real nDOF = static_cast<Real>(gas.nDOF);
+    const Real nRot = static_cast<Real>(
+                          std::max<PetscInt>(gas.nDOF - 3, 0));
     const PetscInt n = mesh->nCells;
     const PetscInt N = static_cast<PetscInt>(alive.size());
     PetscCheck
     (
-        massTarget.size() >= static_cast<std::size_t>(n), mesh->comm,
+        massTarget.size() >= static_cast<std::size_t>(n)
+        && countTarget.size() >= static_cast<std::size_t>(n)
+        && mParcel.size() >= static_cast<std::size_t>(n)
+        && tot.size() >= static_cast<std::size_t>(n)
+        && target.size() >= static_cast<std::size_t>(n), mesh->comm,
         PETSC_ERR_ARG_OUTOFRANGE,
-        "encloseParticleMass: massTarget has %d entries for %d cells",
+        "reconcileParticleMass: massTarget has %d entries for %d cells",
         static_cast<int>(massTarget.size()), static_cast<int>(n)
     );
 
@@ -1230,7 +1412,7 @@ PetscErrorCode ParticleCloud::encloseParticleMass
         PetscCheck
         (
             c >= 0 && c < n, mesh->comm, PETSC_ERR_PLIB,
-            "encloseParticleMass: particle %d sits in invalid cell %d",
+            "reconcileParticleMass: particle %d sits in invalid cell %d",
             static_cast<int>(ip), static_cast<int>(c)
         );
         next[static_cast<std::size_t>(ip)] = head[c];
@@ -1238,51 +1420,165 @@ PetscErrorCode ParticleCloud::encloseParticleMass
         M[c] += mass[ip];
     }
 
-    PetscInt nScaled = 0, nShort = 0, nOwned = 0;
-    Real maxRel = 0, minScale = 1;
+    PetscInt nScaled = 0, nFilled = 0, nFillParcels = 0, nShort = 0;
+    PetscInt nOwned = 0;
+    Real maxRel = 0, minScale = 1, fillMass = 0, shortMass = 0;
     for (PetscInt c = 0; c < n; ++c)
     {
         if (!mesh->owned(c)) continue;
         ++nOwned;
-        const Real target = massTarget[c];
-        if (!(target > 0)) continue;
-        if (!(M[c] > 0)) { ++nShort; continue; }
+        const Real share = massTarget[c];
+        if (!(share > 0)) continue;
 
-        maxRel = std::max(maxRel, std::abs(M[c] - target)/target);
-        if (!(M[c] > target)) { ++nShort; continue; }
+        maxRel = std::max(maxRel, std::abs(M[c] - share)/share);
 
-        //- P may not carry more than its e^{-eta} share of U.  Only the
-        //- masses are scaled; the velocities and the specific internal
-        //- energy are untouched, so the projection cannot create energy.
-        const Real s = target/M[c];
-        minScale = std::min(minScale, s);
-        for (PetscInt ip = head[c]; ip >= 0; ip = next[ip])
+        if (M[c] > share)
         {
-            if (alive[ip]) mass[ip] *= s;
+            //- P carries more than its e^{-eta} share of U.  Only the
+            //- masses are scaled; the velocities and the specific internal
+            //- energy are untouched, so the projection cannot create energy,
+            //- and the excess stays in W = U - P.
+            const Real s = share/M[c];
+            minScale = std::min(minScale, s);
+            for (PetscInt ip = head[c]; ip >= 0; ip = next[ip])
+            {
+                if (alive[ip]) mass[ip] *= s;
+            }
+            ++nScaled;
+            continue;
         }
-        ++nScaled;
+
+        //- P carries less than its share: instantiate the deficit from the
+        //- local Maxwellian so that the particle channel owns its part of U
+        //- from this step on.  U is never modified, so the split stays
+        //- conservative.
+        const Real deficit = share - M[c];
+        const Real floor = std::max
+        (
+            samplingMassFloor, Real(1.0e-3)*share
+        );
+        if (!(deficit > floor)) continue;
+        if (!(countTarget[c] >= 0.5))
+        {
+            //- Below half a parcel there is no live population to maintain;
+            //- the share is left in W for this step.
+            ++nShort;
+            shortMass += deficit;
+            continue;
+        }
+
+        const Real m_r = mParcel[c];
+        PetscCheck
+        (
+            m_r > VSMALL_ && std::isfinite(m_r), mesh->comm, PETSC_ERR_FP,
+            "reconcileParticleMass: invalid parcel mass m_p=%g at cell %d",
+            static_cast<double>(m_r), static_cast<int>(c)
+        );
+
+        //- Number of parcels: E[N] = deficit/m_r, with a floor of one and a
+        //- cap at the cell's own live-count target (rounding may not ask for
+        //- more parcels than the identity allows).
+        PetscInt Nfill = static_cast<PetscInt>
+        (
+            std::floor(deficit/m_r + 0.5)
+        );
+        const PetscInt cap = std::max<PetscInt>
+        (
+            1, static_cast<PetscInt>(std::ceil(countTarget[c]))
+        );
+        Nfill = std::min(std::max<PetscInt>(1, Nfill), cap);
+        const Real mFill = deficit/static_cast<Real>(Nfill);
+
+        Vec3 Ucell(0, 0, 0);
+        Real Tcell = 0;
+        const Cons& w = tot[c];
+        const RelaxTarget& tg = target[c];
+        const bool empty = !temperatureResolvable(w);
+        if (!empty && tg.valid())
+        {
+            Ucell = tg.U;
+            Tcell = tg.T;
+        }
+        else if (empty)
+        {
+            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+            const Real Tref = std::max(props->Tref, Real(1));
+            Tcell = (eInt > 0 && std::isfinite(eInt))
+                ? 2.0*eInt/(nDOF*w.rho*Rgas) : Tref;
+            Tcell = std::min(std::max(Tcell, 1.0e-2*Tref), 1.0e2*Tref);
+        }
+        else
+        {
+            Tcell = std::max(props->Tref, Real(1));
+        }
+        PetscCheck
+        (
+            Tcell > 0 && std::isfinite(Tcell), mesh->comm, PETSC_ERR_FP,
+            "reconcileParticleMass: invalid Maxwellian temperature T=%.6e "
+            "at cell %d", static_cast<double>(Tcell), static_cast<int>(c)
+        );
+        const Real sig = std::sqrt(Rgas*Tcell);
+        const Real eiFill = 0.5*nRot*Rgas*Tcell;
+
+        const PetscInt gcid = cellIdentity(mesh->cellCenter[c]);
+        Rng rng
+        (
+            cellStreamSeed(stepStreamSeed(props->seed, step, 5), gcid)
+        );
+        for (PetscInt i = 0; i < Nfill; ++i)
+        {
+            Vec3 pos(0, 0, 0);
+            PetscCall(mesh->sampleCellPoint(c, rng, pos));
+            const Vec3 v = Ucell + Vec3
+            (
+                sig*rng.gaussNormal(),
+                sig*rng.gaussNormal(),
+                sig*rng.gaussNormal()
+            );
+            PetscCall
+            (
+                addParticle
+                (
+                    c, pos, v, eiFill, mFill,
+                    parcelKey(gcid, step, 1000000 + i)
+                )
+            );
+        }
+        //- The whole share is now represented by parcels, so any source mass
+        //- deferred to the next step would be counted twice.
+        sourceCarry[c] = 0;
+        ++nFilled;
+        nFillParcels += Nfill;
+        fillMass += deficit;
     }
 
-    PetscInt counts[2] = {nScaled, nShort};
+    PetscInt counts[4] = {nScaled, nFilled, nFillParcels, nShort};
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, counts, 2, MPIU_INT, MPI_SUM, mesh->comm
+        MPI_IN_PLACE, counts, 4, MPIU_INT, MPI_SUM, mesh->comm
+    ));
+    Real vals[4] = {maxRel, minScale, fillMass, shortMass};
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, vals, 1, MPIU_REAL, MPI_MAX, mesh->comm
     ));
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &maxRel, 1, MPIU_REAL, MPI_MAX, mesh->comm
+        MPI_IN_PLACE, vals + 1, 1, MPIU_REAL, MPI_MIN, mesh->comm
     ));
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &minScale, 1, MPIU_REAL, MPIU_MIN, mesh->comm
+        MPI_IN_PLACE, vals + 2, 2, MPIU_REAL, MPI_SUM, mesh->comm
     ));
     LOG
     (
-        2, "[book] step=%d scaled=%d short=%d cells=%d maxRel=%.3e "
-        "minScale=%.3e",
+        2, "[book] step=%d scaled=%d filled=%d fillParcels=%d short=%d "
+        "cells=%d maxRel=%.3e minScale=%.3e fillMass=%.3e shortMass=%.3e",
         static_cast<int>(step), static_cast<int>(counts[0]),
-        static_cast<int>(counts[1]), static_cast<int>(nOwned),
-        static_cast<double>(maxRel), static_cast<double>(minScale)
+        static_cast<int>(counts[1]), static_cast<int>(counts[2]),
+        static_cast<int>(counts[3]), static_cast<int>(nOwned),
+        static_cast<double>(vals[0]), static_cast<double>(vals[1]),
+        static_cast<double>(vals[2]), static_cast<double>(vals[3])
     );
     PetscFunctionReturn(PETSC_SUCCESS);
 }

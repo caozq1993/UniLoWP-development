@@ -80,10 +80,10 @@ struct Rng
     }
 };
 
-inline std::uint64_t hashMix(std::uint64_t h, const std::uint64_t v)
+inline std::uint64_t hashMix(std::uint64_t state, const std::uint64_t v)
 {
-    h ^= v;
-    return h*1099511628211ull;
+    state ^= v;
+    return state*1099511628211ull;
 }
 
 inline Real& identityQuantum()
@@ -97,7 +97,7 @@ inline Real& identityQuantum()
 inline PetscInt cellIdentity(const Vec3& centroid)
 {
     const Real qm = identityQuantum();
-    std::uint64_t h = 1469598103934665603ull;
+    std::uint64_t hashValue = 1469598103934665603ull;
     for (int d = 0; d < 3; ++d)
     {
         const Real c = (d == 0) ? centroid.x
@@ -106,21 +106,21 @@ inline PetscInt cellIdentity(const Vec3& centroid)
         (
             std::llround(static_cast<double>(c)/static_cast<double>(qm))
         );
-        h = hashMix(h, static_cast<std::uint64_t>(
+        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
             static_cast<std::uint32_t>(static_cast<std::uint64_t>(q))));
-        h = hashMix(h, static_cast<std::uint64_t>(
+        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
             static_cast<std::uint32_t>(
                 static_cast<std::uint64_t>(q) >> 32)));
     }
     return static_cast<PetscInt>(
         static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(h ^ (h >> 32))));
+            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
 }
 
 inline PetscInt faceIdentity(const Vec3& centroid)
 {
     const Real qm = identityQuantum();
-    std::uint64_t h = 1469598103934665603ull;
+    std::uint64_t hashValue = 1469598103934665603ull;
     for (int d = 0; d < 3; ++d)
     {
         const Real c = (d == 0) ? centroid.x
@@ -129,15 +129,15 @@ inline PetscInt faceIdentity(const Vec3& centroid)
         (
             std::llround(static_cast<double>(c)/static_cast<double>(qm))
         );
-        h = hashMix(h, static_cast<std::uint64_t>(
+        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
             static_cast<std::uint32_t>(static_cast<std::uint64_t>(q))));
-        h = hashMix(h, static_cast<std::uint64_t>(
+        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
             static_cast<std::uint32_t>(
                 static_cast<std::uint64_t>(q) >> 32)));
     }
     return static_cast<PetscInt>(
         static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(h ^ (h >> 32))));
+            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
 }
 
 inline std::uint64_t stepStreamSeed
@@ -163,38 +163,38 @@ inline PetscInt cellStreamSeed
     const PetscInt      identity
 )
 {
-    std::uint64_t h = hashMix
+    std::uint64_t hashValue = hashMix
     (
         0x9e3779b97f4a7c15ull,
         static_cast<std::uint64_t>(static_cast<std::uint32_t>(identity))
     );
     //- Both halves of the base seed take part, otherwise two streams whose
     //- bases differ by a multiple of 2^32 are the same stream.
-    h = hashMix(h, static_cast<std::uint64_t>(
+    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(baseSeed)));
-    h = hashMix(h, static_cast<std::uint64_t>(
+    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(baseSeed >> 32)));
-    h ^= h >> 33;
+    hashValue ^= hashValue >> 33;
     return static_cast<PetscInt>(
         static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(h ^ (h >> 32))));
+            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
 }
 
 inline PetscInt parcelKey(const PetscInt cellId, const PetscInt step, const PetscInt j)
 {
-    std::uint64_t h = hashMix
+    std::uint64_t hashValue = hashMix
     (
         0x9e3779b97f4a7c15ull,
         static_cast<std::uint64_t>(static_cast<std::uint32_t>(cellId))
     );
-    h = hashMix(h, static_cast<std::uint64_t>(
+    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(step)));
-    h = hashMix(h, static_cast<std::uint64_t>(
+    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(j)));
-    h ^= h >> 33;
+    hashValue ^= hashValue >> 33;
     return static_cast<PetscInt>(
         static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(h ^ (h >> 32))));
+            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
 }
 
 }

@@ -31,11 +31,8 @@ Props::Props()
     //- file (initFieldsFile) and has no built-in or default state.
     initFieldsFile(""),
     refParcelsPerCell(100), moleculeMass(0.0), seed(12345),
-    //- etaNum = 1e-3: below this A0 the wave channel carries less than a
-    //- tenth of a percent of the cell content, i.e. far below the Monte-Carlo
-    //- noise of U_P (~2%), so such a cell is represented by its parcels alone.
-    CFL_l(1.0), etaNum(1.0e-3), cflParticle(0.5),
-    defectTol(1.0e-8), regimeHysteresis(2),
+    CFL_l(1.0), cflParticle(0.5),
+    defectTol(1.0e-8),
     //- P1-1 (M1): paper II solves with the Shakhov collision model, so it is
     //- the global default.  'bgk' remains available by name.
     collisionModel("shakhov"), prandtl(2.0/3.0),
@@ -91,8 +88,8 @@ PetscErrorCode loadDict
     while (std::getline(in, line))
     {
         ++lineNo;
-        const std::size_t hash = line.find('#');
-        if (hash != std::string::npos) line.erase(hash);
+        const std::size_t commentPos = line.find('#');
+        if (commentPos != std::string::npos) line.erase(commentPos);
         const std::size_t sl = line.find("//");
         if (sl != std::string::npos) line.erase(sl);
 
@@ -453,13 +450,6 @@ PetscErrorCode readProperties
         static_cast<double>(props.CFL_l)
     );
 
-    props.etaNum = getReal(d, "etaNum", props.etaNum);
-    PetscCheck
-    (
-        props.etaNum > 0 && props.etaNum < 0.5, comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "etaNum (A0 resolution threshold) must be in (0, 0.5) (got %g)",
-        static_cast<double>(props.etaNum)
-    );
     props.cflParticle = getReal(d, "cflParticle", props.cflParticle);
     PetscCheck
     (
@@ -473,16 +463,6 @@ PetscErrorCode readProperties
         props.defectTol > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
         "defectTol must be positive (got %g)",
         static_cast<double>(props.defectTol)
-    );
-    props.regimeHysteresis = getInt
-    (
-        d, "regimeHysteresis", props.regimeHysteresis, comm
-    );
-    PetscCheck
-    (
-        props.regimeHysteresis >= 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "regimeHysteresis must be >= 0 (got %d)",
-        static_cast<int>(props.regimeHysteresis)
     );
 
     PetscCall(requireKeys(comm, d, filename, {"collisionModel"}));

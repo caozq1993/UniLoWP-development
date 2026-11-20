@@ -43,18 +43,18 @@ PetscErrorCode WallSolve::solve
     const MeshPatch& mp = mesh.patches[pk];
     const BoundaryCondition& bc = bcs[pk];
 
-    const Real hFace = mag(mesh.faceCenter[face] - mesh.cellCenter[o]);
-    PetscCheck(hFace > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
+    const Real lenFaceCenter = mag(mesh.faceCenter[face] - mesh.cellCenter[o]);
+    PetscCheck(lenFaceCenter > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
                "degenerate boundary face distance at face %d",
                static_cast<int>(face));
-    const Real hNorm = std::fabs(
+    const Real lenFaceNormal = std::fabs(
         (mesh.cellCenter[o] - mesh.faceCenter[face]) & mesh.faceNormal[face]);
     //- A centroid whose normal projection misses the face is degenerate;
     //- fall back to the Euclidean distance instead of dividing by zero.
-    const Real dNorm = (hNorm > VSMALL_) ? hNorm : hFace;
+    const Real distNormal = (lenFaceNormal > VSMALL_) ? lenFaceNormal : lenFaceCenter;
 
     const PetscInt nd = mesh.dim;
-    out.dn     = dNorm;
+    out.dn     = distNormal;
     out.isWall = static_cast<PetscBool>
     (
         mp.kind == PatchKind::isothermalWall
@@ -114,7 +114,7 @@ PetscErrorCode WallSolve::solve
         if (wallParticleFaceCorrection
             (
                 nd, gas, pP.rho, pP.U, pP.T, dUdn, dTdn,
-                dNorm, e, mp.U, Tw, dm, de
+                distNormal, e, mp.U, Tw, dm, de
             ))
         {
             out.corrMom    = dm;

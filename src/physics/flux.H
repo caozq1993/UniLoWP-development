@@ -55,7 +55,7 @@ inline void integralDtMoment
 
     const Real p   = rho*gas.R*T;
     const Real cpR = gas.cp()/gas.R;
-    const Real H   = 0.5*magSqr(U) + cpR*gas.R*T;
+    const Real enthalpyTotal = 0.5*magSqr(U) + cpR*gas.R*T;
 
     Real dt_rho = 0;
     Real dt_mom[3] = {0, 0, 0};
@@ -88,7 +88,8 @@ inline void integralDtMoment
 
         Real su = 0;
         for (int a = 0; a < nd; ++a) su += U[a]*g.du[a][e];
-        const Real dFe_en = H*dFe_rho + rho*U[e]*(su + cpR*gas.R*g.dT[e]);
+        const Real dFe_en = enthalpyTotal*dFe_rho
+                          + rho*U[e]*(su + cpR*gas.R*g.dT[e]);
 
         dt_rho -= dFe_rho;
         for (int b = 0; b < nd; ++b) dt_mom[b] -= dFe_mom[b];
@@ -121,7 +122,7 @@ inline void integralDtMoment
     {
         fluxEquil[1 + a] = rho*U[a]*U[dir] + ((a == dir) ? p : Real(0));
     }
-    fluxEquil[1 + nd] = rho*U[dir]*H;
+    fluxEquil[1 + nd] = rho*U[dir]*enthalpyTotal;
 
     for (int n = 0; n < nd + 2; ++n)
     {

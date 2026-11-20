@@ -20,7 +20,7 @@ WaveChannel::WaveChannel
     const Props&          propsIn,
     const GasModel&       gasIn,
     const BcSet&          bcsIn,
-    const Reconstruction& reconIn,
+    Reconstruction&       reconIn,
     const StepDerived&    derivedIn,
     ConservedState&       stateIn,
     ParticleCloud&        cloudIn,
@@ -53,8 +53,16 @@ void WaveChannel::reserve(const PetscInt nFaces)
     buf.fm.assign(nFaces, Real(0));
     buf.fe.assign(nFaces, Real(0));
     buf.fpv.assign(nFaces, Vec3(0, 0, 0));
-    cellDrainWave.assign(mesh.nCells, Real(0));
-    cellDrainPart.assign(mesh.nCells, Real(0));
+    buf.faceTheta.assign(nFaces, Real(1));
+    buf.facePos.assign(nFaces, Real(1));
+    buf.outWaveMass.assign(mesh.nCells, Real(0));
+    buf.outWaveEnergy.assign(mesh.nCells, Real(0));
+    buf.outWaveMom.assign(mesh.nCells, Vec3(0, 0, 0));
+    buf.outPartMass.assign(mesh.nCells, Real(0));
+    buf.outPartEnergy.assign(mesh.nCells, Real(0));
+    buf.outPartMom.assign(mesh.nCells, Vec3(0, 0, 0));
+    buf.cellTheta.assign(mesh.nCells, Real(1));
+    buf.cellPos.assign(mesh.nCells, Real(1));
 }
 
 void WaveChannel::initializeWallDiagnostics()
@@ -81,41 +89,6 @@ void WaveChannel::initializeWallDiagnostics()
             "no time averaging, final-step values are written"
         );
     }
-}
-
-void WaveChannel::dumpCellFlux(const PetscInt c) const
-{
-    const Real V = mesh.cellVolume[c];
-    for (PetscInt k = 0; k < mesh.faceCount(c); ++k)
-    {
-        const PetscInt f = mesh.faceAt(c, k);
-        if (mesh.faceKind[f] == FaceKind::unused) continue;
-        const PetscInt o  = mesh.faceOwner[f];
-        const PetscInt nb = mesh.faceNeighbor[f];
-        const Real sgn = (o == c) ? Real(1) : ((nb == c) ? Real(-1) : Real(0));
-        if (sgn == 0) continue;
-        const Real wm = buf.fm[f] - cloud.crossedMass[f];
-        const Real we = buf.fe[f] - cloud.crossedEnergy[f];
-        const Real pm = cloud.crossedMass[f];
-        const Real pe = cloud.crossedEnergy[f];
-        std::fprintf
-        (
-            stderr,
-            "   [cell-face] rank=%d cell=%d f=%d o=%d nb=%d kind=%d "
-            "A=%.6e | "
-            "wm=%.9e we=%.9e pm=%.9e pe=%.9e | "
-            "dRho=%.9e dRhoE=%.9e\n",
-            static_cast<int>(PetscGlobalRank), static_cast<int>(c),
-            static_cast<int>(f), static_cast<int>(o), static_cast<int>(nb),
-            static_cast<int>(mesh.faceKind[f]),
-            static_cast<double>(mesh.faceArea[f]),
-            static_cast<double>(wm), static_cast<double>(we),
-            static_cast<double>(pm), static_cast<double>(pe),
-            static_cast<double>(-sgn*wm/V),
-            static_cast<double>(-sgn*(we + pe)/V)
-        );
-    }
-    std::fflush(stderr);
 }
 
 PetscErrorCode WaveChannel::computeFlux
@@ -184,11 +157,11 @@ PetscErrorCode WaveChannel::computeFlux
         FaceGrad fgrad;
         if (liveO && liveNb)
         {
-            const Real hN = mag(mesh.cellCenter[nb] - mesh.cellCenter[o]);
-            PetscCheck(hN > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
+            const Real lenCellCenters = mag(mesh.cellCenter[nb] - mesh.cellCenter[o]);
+            PetscCheck(lenCellCenters > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
                        "degenerate cell-centre distance at face %d",
                        static_cast<int>(f));
-            const Real invH = 1.0/hN;
+            const Real invLenCellCenters = 1.0/lenCellCenters;
 
             Cons cellO = state.total[o];
             cellO.rhoU = localise(state.total[o].rhoU, e, nd);
@@ -196,12 +169,12 @@ PetscErrorCode WaveChannel::computeFlux
             cellN.rhoU = localise(state.total[nb].rhoU, e, nd);
 
             FaceGradCons gc;
-            gc.drho  = ((totL.rho  - cellO.rho)  + (cellN.rho  - totR.rho ))*invH;
-            gc.drhoE = ((totL.rhoE - cellO.rhoE) + (cellN.rhoE - totR.rhoE))*invH;
+            gc.drho  = ((totL.rho  - cellO.rho)  + (cellN.rho  - totR.rho ))*invLenCellCenters;
+            gc.drhoE = ((totL.rhoE - cellO.rhoE) + (cellN.rhoE - totR.rhoE))*invLenCellCenters;
             for (PetscInt a = 0; a < nd; ++a)
             {
                 gc.drhoU[a] = ((totL.rhoU[a] - cellO.rhoU[a])
-                             + (cellN.rhoU[a] - totR.rhoU[a]))*invH;
+                             + (cellN.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
             }
 
             const GksState ifs = interfaceState(0, nd, gas, totL, totR);
@@ -269,11 +242,11 @@ PetscErrorCode WaveChannel::computeFlux
         FaceGrad fgrad;
         if (liveO && liveG)
         {
-            const Real hN = mag(mesh.cellCenter[ghost] - mesh.cellCenter[o]);
-            PetscCheck(hN > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
+            const Real lenCellCenters = mag(mesh.cellCenter[ghost] - mesh.cellCenter[o]);
+            PetscCheck(lenCellCenters > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
                        "degenerate processor-face distance at face %d",
                        static_cast<int>(f));
-            const Real invH = 1.0/hN;
+            const Real invLenCellCenters = 1.0/lenCellCenters;
 
             //- The neighbour rank ships its cell-centre state in the face pack
             //- in the global momentum frame.
@@ -288,12 +261,12 @@ PetscErrorCode WaveChannel::computeFlux
             const Cons cellR = flip ? cellO : cellGhost;
 
             FaceGradCons gc;
-            gc.drho  = ((totL.rho  - cellL.rho)  + (cellR.rho  - totR.rho ))*invH;
-            gc.drhoE = ((totL.rhoE - cellL.rhoE) + (cellR.rhoE - totR.rhoE))*invH;
+            gc.drho  = ((totL.rho  - cellL.rho)  + (cellR.rho  - totR.rho ))*invLenCellCenters;
+            gc.drhoE = ((totL.rhoE - cellL.rhoE) + (cellR.rhoE - totR.rhoE))*invLenCellCenters;
             for (PetscInt a = 0; a < nd; ++a)
             {
                 gc.drhoU[a] = ((totL.rhoU[a] - cellL.rhoU[a])
-                             + (cellR.rhoU[a] - totR.rhoU[a]))*invH;
+                             + (cellR.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
             }
 
             const GksState ifs = interfaceState(0, nd, gas, totL, totR);
@@ -303,16 +276,14 @@ PetscErrorCode WaveChannel::computeFlux
         }
 
         //- The face collision frequency (used for mu_ij and b_t only) is the
-        //- harmonic mean in nu; the horizon weights below are per cell.
-        const Real nuG = derived.nuOfState(state.total[ghost]);
+        //- harmonic mean in nu; the horizon weights below are per cell.  The
+        //- owner's nu and eta arrive in the face pack: a ghost cell cannot
+        //- recompute them, because its local face set is truncated.
+        const Real nuG = pk.nu;
         const Real nuFace = (derived.nu[o] + nuG > VSMALL_)
             ? 2.0*derived.nu[o]*nuG/(derived.nu[o] + nuG) : Real(0);
-        //- The ghost cell cannot be classified locally, but its horizon and
-        //- its collision frequency are already rank-identical (both are
-        //- functions of the exchanged ghost state), so etaCellGhost is well
-        //- defined and equal on the two ranks that share this face.
         const Real etaCellOwner = derived.eta[o];
-        const Real etaCellGhost = derived.horizon[ghost]*nuG;
+        const Real etaCellGhost = pk.eta;
         //- Cell eta of the face's L/R side (not a face average); waveFlux
         //- applies each one to its own half space.
         const Real etaCellL = flip ? etaCellGhost : etaCellOwner;
@@ -402,6 +373,296 @@ PetscErrorCode WaveChannel::computeFlux
         }
     }
 
+    //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
+    //- exceed the mass it actually holds after the parcels of this step have
+    //- left; otherwise a strong expansion or a near-vacuum interface can drive
+    //- rho negative.  The parcel crossing is exact and is booked against the
+    //- same budget, so only the wave part is scaled.  theta is derived per
+    //- cell from local data, exchanged for the ghost cells, and applied per
+    //- face with the DONOR cell's factor (the receiving cell is never
+    //- throttled, which keeps a vacuum interface open).
+    nThetaLimited = 0;
+    nEnergyBacktrack = 0;
+    nThetaFaces = 0;
+    {
+        const PetscInt nc = mesh.nCells;
+        std::vector<Real>& outWM = buf.outWaveMass;
+        std::vector<Real>& outWE = buf.outWaveEnergy;
+        std::vector<Vec3>& outWV = buf.outWaveMom;
+        std::vector<Real>& outPM = buf.outPartMass;
+        std::vector<Real>& outPE = buf.outPartEnergy;
+        std::vector<Vec3>& outPV = buf.outPartMom;
+        std::vector<Real>& ctheta = buf.cellTheta;
+
+        std::fill(outWM.begin(), outWM.end(), Real(0));
+        std::fill(outWE.begin(), outWE.end(), Real(0));
+        std::fill(outWV.begin(), outWV.end(), Vec3(0, 0, 0));
+        std::fill(outPM.begin(), outPM.end(), Real(0));
+        std::fill(outPE.begin(), outPE.end(), Real(0));
+        std::fill(outPV.begin(), outPV.end(), Vec3(0, 0, 0));
+        std::fill(ctheta.begin(), ctheta.end(), Real(1));
+
+        for (PetscInt f = 0; f < nf; ++f)
+        {
+            if (mesh.faceKind[f] == FaceKind::unused) continue;
+            const PetscInt o = mesh.faceOwner[f];
+            const PetscInt nb = mesh.faceNeighbor[f];
+            const bool twoSided = (mesh.faceKind[f] == FaceKind::internal
+                                || mesh.faceKind[f] == FaceKind::processor);
+            const Real s = dt*mesh.faceArea[f];
+
+            const Real wm = s*faceMass[f];
+            const Real we = s*faceEnergy[f];
+            const Vec3 wv = s*faceMom[f];
+            const Real pm = cloud.crossedMass[f];
+            const Real pe = cloud.crossedEnergy[f];
+            const Vec3 pv = cloud.crossedMomentum[f];
+
+            if (wm > 0)
+            {
+                outWM[o] += wm; outWE[o] += we; outWV[o] += wv;
+            }
+            else if (wm < 0 && twoSided)
+            {
+                outWM[nb] -= wm; outWE[nb] -= we; outWV[nb] -= wv;
+            }
+            if (pm > 0)
+            {
+                outPM[o] += pm; outPE[o] += pe; outPV[o] += pv;
+            }
+            else if (pm < 0 && twoSided)
+            {
+                outPM[nb] -= pm; outPE[nb] -= pe; outPV[nb] -= pv;
+            }
+        }
+
+        for (PetscInt c = 0; c < nc; ++c)
+        {
+            if (!mesh.owned(c)) continue;
+            const Cons& w = state.total[c];
+            const Real V = mesh.cellVolume[c];
+            const Real rhoV = w.rho*V;
+            const Real budget = std::max(Real(0), rhoV - outPM[c]);
+
+            Real th = 1.0;
+            if (outWM[c] > budget)
+            {
+                th = (outWM[c] > VSMALL_) ? budget/outWM[c] : Real(0);
+            }
+
+            //- Energy backtracking.  Inflows are ignored, which is the
+            //- worst case: a realizable influx can only raise eInt.
+            Real thTry = th;
+            bool ok = !(outWM[c] > 0);
+            for (int it = 0; it < 6; ++it)
+            {
+                const Real rhoN = (rhoV - thTry*outWM[c] - outPM[c])/V;
+                if (rhoN > 0)
+                {
+                    const Vec3 momN =
+                        (w.rhoU*V - thTry*outWV[c] - outPV[c])/V;
+                    const Real EN =
+                        (w.rhoE*V - thTry*outWE[c] - outPE[c])/V;
+                    const Real eInt = EN - 0.5*magSqr(momN)/rhoN;
+                    if (eInt > 0) { ok = true; break; }
+                }
+                thTry *= 0.5;
+            }
+            if (!ok) thTry = Real(0);
+            if (thTry < th) ++nEnergyBacktrack;
+            if (thTry < 1.0) ++nThetaLimited;
+            ctheta[c] = thTry;
+        }
+
+        PetscCall(recon.exchangeTheta(ctheta));
+    }
+
+    //- B4: symmetric positivity factor.  The wave part of a face flux is a
+    //- per-cell A0-weighted combination of two half-space fluxes, so it is
+    //- not the flux of one realizable state; a cell whose neighbour has a
+    //- much larger A0 can therefore receive a momentum-heavy increment that
+    //- leaves eInt < 0.  The admissible set
+    //-     G = { (rho, m, E) : rho > 0, E - |m|^2/(2 rho) > 0 }
+    //- is convex (Zhang & Shu, JCP 229 (2010), Lemma 2.1).  Along the affine
+    //- path U(beta) = U(0) + beta*dU_wave the admissible beta therefore form
+    //- an interval [0, beta*].  If the unlimited update leaves G, Q(beta) =
+    //- E(beta) rho(beta) - |m(beta)|^2/2 has a positive root by the
+    //- intermediate value theorem, and the root is found exactly.  One
+    //- factor per face (the minimum of the two sides) keeps mass, momentum
+    //- and energy conservative, unlike a cell-local rescaling.
+    nPosLimited = 0;
+    nPosFaces = 0;
+    {
+        const PetscInt nc = mesh.nCells;
+        std::vector<Real>& outWM = buf.outWaveMass;
+        std::vector<Real>& outWE = buf.outWaveEnergy;
+        std::vector<Vec3>& outWV = buf.outWaveMom;
+        const std::vector<Real>& outPM = buf.outPartMass;
+        const std::vector<Real>& outPE = buf.outPartEnergy;
+        const std::vector<Vec3>& outPV = buf.outPartMom;
+        std::vector<Real>& cpos = buf.cellPos;
+        std::vector<Real>& fpos = buf.facePos;
+
+        std::fill(cpos.begin(), cpos.end(), Real(1));
+        std::fill(fpos.begin(), fpos.end(), Real(1));
+
+        //- Smallest factor of the two cells sharing the face; for a
+        //- processor face the remote cell comes from the pack exchange.
+        auto faceFactor = [&](const PetscInt f,
+                              const std::vector<Real>& cfac) -> Real
+        {
+            const PetscInt o = mesh.faceOwner[f];
+            Real ph = cfac[o];
+            if (mesh.faceKind[f] == FaceKind::internal)
+            {
+                ph = std::min(ph, cfac[mesh.faceNeighbor[f]]);
+            }
+            else if (mesh.faceKind[f] == FaceKind::processor)
+            {
+                ph = std::min(ph, recon.nbrPacks[f].pos);
+            }
+            return ph;
+        };
+
+        //- Wave outflow of every cell for the given cell factors.
+        auto accumulate = [&](const std::vector<Real>& cfac)
+        {
+            std::fill(outWM.begin(), outWM.end(), Real(0));
+            std::fill(outWE.begin(), outWE.end(), Real(0));
+            std::fill(outWV.begin(), outWV.end(), Vec3(0, 0, 0));
+            for (PetscInt f = 0; f < nf; ++f)
+            {
+                if (mesh.faceKind[f] == FaceKind::unused) continue;
+                const PetscInt o = mesh.faceOwner[f];
+                const PetscInt nb = mesh.faceNeighbor[f];
+                const bool twoSided =
+                    (mesh.faceKind[f] == FaceKind::internal
+                  || mesh.faceKind[f] == FaceKind::processor);
+                const Real ph = faceFactor(f, cfac);
+                const Real s = dt*mesh.faceArea[f];
+                const Real wm = ph*s*faceMass[f];
+                const Real we = ph*s*faceEnergy[f];
+                const Vec3 wv = ph*s*faceMom[f];
+                if (wm > 0)
+                {
+                    outWM[o] += wm; outWE[o] += we; outWV[o] += wv;
+                }
+                else if (wm < 0 && twoSided)
+                {
+                    outWM[nb] -= wm; outWE[nb] -= we; outWV[nb] -= wv;
+                }
+            }
+        };
+
+        //- Largest beta in [0,1] that keeps
+        //-     Q(beta) = (AE + beta*BE)(Ar + beta*Br) - |Am + beta*Bm|^2/2
+        //- positive, with the state after the parcel update as beta = 0.
+        auto cellFactor = [&](const PetscInt c) -> Real
+        {
+            const Cons& w = state.total[c];
+            const Real V = mesh.cellVolume[c];
+            const Real Ar = w.rho*V - outPM[c];
+            const Real AE = w.rhoE*V - outPE[c];
+            const Vec3 Am = w.rhoU*V - outPV[c];
+            if (!(Ar > 0)) return Real(0);
+            const Real c0 = AE*Ar - 0.5*magSqr(Am);
+            if (!(c0 > 0)) return Real(0);
+
+            const Real Br = -outWM[c];
+            const Real BE = -outWE[c];
+            const Vec3 Bm = -outWV[c];
+            const Real bq = AE*Br + Ar*BE - (Am & Bm);
+            const Real aq = BE*Br - 0.5*magSqr(Bm);
+
+            Real beta = 1.0;
+            if (Br < 0) beta = std::min(beta, Real(0.9)*Ar/(-Br));
+
+            if (std::fabs(aq)
+                <= 1.0e-12*(std::fabs(bq) + std::fabs(c0) + VSMALL_))
+            {
+                if (bq < 0) beta = std::min(beta, Real(0.9)*(-c0/bq));
+            }
+            else
+            {
+                const Real disc = bq*bq - 4.0*aq*c0;
+                if (disc >= 0)
+                {
+                    //- Numerically stable quadratic roots.
+                    const Real sq = std::sqrt(disc);
+                    const Real qr = -0.5*(bq + (bq >= 0 ? sq : -sq));
+                    Real r = GREAT_;
+                    const Real r1 = qr/aq;
+                    if (r1 > 0) r = std::min(r, r1);
+                    if (std::fabs(qr) > VSMALL_)
+                    {
+                        const Real r2 = c0/qr;
+                        if (r2 > 0) r = std::min(r, r2);
+                    }
+                    if (r < GREAT_) beta = std::min(beta, Real(0.9)*r);
+                }
+                //- disc < 0: no real root and Q(0) > 0, so Q > 0 throughout.
+            }
+
+            return std::max(Real(0), std::min(Real(1), beta));
+        };
+
+        for (PetscInt c = 0; c < nc; ++c)
+        {
+            if (mesh.owned(c)) cpos[c] = cellFactor(c);
+        }
+
+        Real loLocal = 1.0;
+        for (PetscInt c = 0; c < nc; ++c)
+        {
+            if (mesh.owned(c)) loLocal = std::min(loLocal, cpos[c]);
+        }
+        Real loGlobal = 1.0;
+        PetscCallMPI(MPI_Allreduce
+        (
+            &loLocal, &loGlobal, 1, MPIU_REAL, MPI_MIN, mesh.comm
+        ));
+
+        if (loGlobal < 1.0)
+        {
+            //- Monotone decrease only: factors never grow within a step, so
+            //- the iteration terminates; the cap is a hard backstop.
+            PetscCall(recon.exchangePos(cpos));
+            for (int it = 0; it < 3; ++it)
+            {
+                accumulate(cpos);
+                Real dropLocal = 0;
+                for (PetscInt c = 0; c < nc; ++c)
+                {
+                    if (!mesh.owned(c)) continue;
+                    const Real b = cellFactor(c);
+                    if (b < cpos[c])
+                    {
+                        dropLocal = std::max(dropLocal, cpos[c] - b);
+                        cpos[c] = b;
+                    }
+                }
+                PetscCall(recon.exchangePos(cpos));
+                Real dropGlobal = 0;
+                PetscCallMPI(MPI_Allreduce
+                (
+                    &dropLocal, &dropGlobal, 1, MPIU_REAL, MPI_MAX, mesh.comm
+                ));
+                if (!(dropGlobal > 1.0e-14)) break;
+            }
+        }
+
+        for (PetscInt f = 0; f < nf; ++f)
+        {
+            if (mesh.faceKind[f] == FaceKind::unused) continue;
+            fpos[f] = faceFactor(f, cpos);
+            if (fpos[f] < 1.0) ++nPosFaces;
+        }
+        for (PetscInt c = 0; c < nc; ++c)
+        {
+            if (mesh.owned(c) && cpos[c] < 1.0) ++nPosLimited;
+        }
+    }
+
     std::vector<Real>& fm  = buf.fm;
     std::vector<Real>& fe  = buf.fe;
     std::vector<Vec3>& fpv = buf.fpv;
@@ -412,18 +673,47 @@ PetscErrorCode WaveChannel::computeFlux
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] == FaceKind::unused) continue;
+        const PetscInt o  = mesh.faceOwner[f];
+        const PetscInt nb = mesh.faceNeighbor[f];
         const Real s = dt*mesh.faceArea[f];
-        fm[f]  = s*faceMass[f]   + cloud.crossedMass[f];
-        fpv[f] = s*faceMom[f]    + cloud.crossedMomentum[f]
-               + s*wallCorrMom[f];
-        fe[f]  = s*faceEnergy[f] + cloud.crossedEnergy[f]
-               + s*wallCorrEnergy[f];
+
+        //- Donor-based face factor: only the cell losing wave mass is
+        //- throttled; the receiving side keeps its full inflow.
+        Real th = 1.0;
+        if (faceMass[f] > 0)
+        {
+            th = buf.cellTheta[o];
+        }
+        else if (faceMass[f] < 0)
+        {
+            if (mesh.faceKind[f] == FaceKind::internal)
+            {
+                th = buf.cellTheta[nb];
+            }
+            else if (mesh.faceKind[f] == FaceKind::processor)
+            {
+                th = recon.nbrPacks[f].theta;
+            }
+        }
+        buf.faceTheta[f] = th;
+        if (th < 1.0) ++nThetaFaces;
+        //- B4: the positivity factor is symmetric, so the same value scales
+        //- the flux on both sides of the face and the update stays
+        //- conservative.
+        th = std::min(th, buf.facePos[f]);
+        buf.faceTheta[f] = th;
+
+        fm[f]  = th*s*faceMass[f]   + cloud.crossedMass[f];
+        fpv[f] = th*(s*faceMom[f] + s*wallCorrMom[f])
+               + cloud.crossedMomentum[f];
+        fe[f]  = th*(s*faceEnergy[f] + s*wallCorrEnergy[f])
+               + cloud.crossedEnergy[f];
     }
 
     //- Eq.(51): every face applies its wave flux F_W (the parcel part is
     //- already inside crossedMass/Energy/Momentum).  The face flux is never
-    //- scaled: a cell that cannot carry the wave term is classified as
-    //- particleOnly upstream, where U := P replaces this update.
+    //- scaled by a representation switch: the wave channel is inactive only
+    //- through the vacuum face mask.
     for (Cons& w : state.increment) w = Cons();
     for (PetscInt f = 0; f < nf; ++f)
     {
@@ -445,29 +735,6 @@ PetscErrorCode WaveChannel::computeFlux
         }
     }
     WPD_TRACE(step, "wave:rebuildDw");
-
-    if (props.debug >= 2 && step <= 60)
-    {
-        std::fill(cellDrainWave.begin(), cellDrainWave.end(), Real(0));
-        std::fill(cellDrainPart.begin(), cellDrainPart.end(), Real(0));
-        for (PetscInt f = 0; f < nf; ++f)
-        {
-            if (mesh.faceKind[f] == FaceKind::unused) continue;
-            const PetscInt o  = mesh.faceOwner[f];
-            const PetscInt nb = mesh.faceNeighbor[f];
-            const Real dw = dt*mesh.faceArea[f]*faceMass[f];
-            const Real dp = cloud.crossedMass[f];
-            const Real Vo = mesh.cellVolume[o];
-            cellDrainWave[o] -= dw/Vo;
-            cellDrainPart[o] -= dp/Vo;
-            if (mesh.faceKind[f] == FaceKind::internal)
-            {
-                const Real Vn = mesh.cellVolume[nb];
-                cellDrainWave[nb] += dw/Vn;
-                cellDrainPart[nb] += dp/Vn;
-            }
-        }
-    }
 
     wallDiag.clear();
     for (PetscInt f = 0; f < nf; ++f)
@@ -541,16 +808,26 @@ PetscErrorCode WaveChannel::computeFlux
         if (pk < 0) continue;
         const PatchKind kind = mesh.patches[pk].kind;
         const Real s = dt*mesh.faceArea[f];
-        ledger.addWave(kind, s*faceMass[f]);
+        ledger.addWave(kind, buf.faceTheta[f]*s*faceMass[f]);
         //- The parcel crossing is a real ledger entry.
         ledger.addParticle(kind, cloud.crossedMass[f]);
     }
 
     LOG
     (
-        2, "[wpd] wave flux Eq.(57): dt=%.6e faces=%d",
-        static_cast<double>(dt), static_cast<int>(nf)
+        2, "[wpd] wave flux Eq.(57): dt=%.6e faces=%d "
+        "thetaCells=%d thetaFaces=%d backtrack=%d "
+        "posCells=%d posFaces=%d",
+        static_cast<double>(dt), static_cast<int>(nf),
+        static_cast<int>(nThetaLimited), static_cast<int>(nThetaFaces),
+        static_cast<int>(nEnergyBacktrack),
+        static_cast<int>(nPosLimited), static_cast<int>(nPosFaces)
     );
+    totThetaCells  += nThetaLimited;
+    totThetaFaces  += nThetaFaces;
+    totBacktrack   += nEnergyBacktrack;
+    totPosCells    += nPosLimited;
+    totPosFaces    += nPosFaces;
     return PETSC_SUCCESS;
 }
 

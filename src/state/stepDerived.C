@@ -36,9 +36,9 @@ void StepDerived::resize(const PetscInt nCells)
     cellRate.assign(n, Real(0));
 
     alphaSrc.assign(n, Real(1));
-    Tprev.assign(n, Real(0));
-    horizonGrad.assign(n, Vec3(0, 0, 0));
-    dHdtCell.assign(n, Real(0));
+    horizonTimePrev.assign(n, Real(0));
+    horizonTimeGrad.assign(n, Vec3(0, 0, 0));
+    horizonTimeRate.assign(n, Real(0));
     prevDt = 0;
 
     target.assign(n, RelaxTarget());
@@ -171,11 +171,24 @@ PetscErrorCode StepDerived::computeKineticContext
             p.rho = w.rho;
             p.U   = w.rhoU/w.rho;
             p.T   = (eInt > 0) ? 2.0*eInt/(ndof*w.rho*Rgas) : Real(0);
+            //- The primitives below feed CFL, nu, horizon, the relaxation
+            //- target and the source sampling.  A near-vacuum cell can carry
+            //- a noisy T ~ 1/rho; bounding it here prevents a single cell
+            //- from collapsing dt or injecting a high-energy source.  The
+            //- conserved state is not modified.
+            if (p.T > temperatureMaxEnv) ++nClampT;
+            p.T = std::min(p.T, temperatureMaxEnv);
+            const Real um = mag(p.U);
+            if (um > uMaxEnv && um > VSMALL_)
+            {
+                p.U = p.U*(uMaxEnv/um);
+                ++nClampU;
+            }
             p.a   = std::sqrt(gammaC*Rgas*std::max(p.T, Real(0)));
         }
         prim[c] = p;
 
-        const bool live = w.rho > rhoFloorFlux;
+        const bool live = w.rho > vacRho;
         const Vec3 Uc   = live ? p.U : Vec3(0, 0, 0);
         const Real ac   = live ? p.a : aRef;
 
@@ -305,9 +318,10 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
     );
 
     Real etaMin = etaLo, etaMax = (etaHi > 0) ? etaHi : etaLo;
-    Real tMin = horLo, tMax = (horHi > 0) ? horHi : horLo;
+    Real horizonTimeMin = horLo;
+    Real horizonTimeMax = (horHi > 0) ? horHi : horLo;
     if (!(etaLo < GREAT_)) { etaMin = etaMax = 0; }
-    if (!(horLo < GREAT_)) { tMin = tMax = 0; }
+    if (!(horLo < GREAT_)) { horizonTimeMin = horizonTimeMax = 0; }
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, &etaMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
@@ -318,18 +332,19 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
     ));
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &tMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        MPI_IN_PLACE, &horizonTimeMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
     ));
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &tMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        MPI_IN_PLACE, &horizonTimeMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
     ));
 
     LOG
     (
         2, "[wpd] horizon Eq.(50),(60): T=[%.6e, %.6e] s "
         "eta=[%.6e, %.6e] active=%d CFL_l=%.3f",
-        static_cast<double>(tMin), static_cast<double>(tMax),
+        static_cast<double>(horizonTimeMin),
+        static_cast<double>(horizonTimeMax),
         static_cast<double>(etaMin), static_cast<double>(etaMax),
         static_cast<int>(nActive), static_cast<double>(props.CFL_l)
     );

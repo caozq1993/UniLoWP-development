@@ -30,7 +30,7 @@ public:
         const Props&          propsIn,
         const GasModel&       gasIn,
         const BcSet&          bcsIn,
-        const Reconstruction& reconIn,
+        Reconstruction&       reconIn,
         const StepDerived&    derivedIn,
         ConservedState&       stateIn,
         ParticleCloud&        cloudIn,
@@ -49,16 +49,18 @@ public:
     //- Size the wall-face diagnostics and fix the averaging window.
     void initializeWallDiagnostics();
 
-    std::vector<Real> cellDrainWave;
-    std::vector<Real> cellDrainPart;
-
     //- Per-wall-face instantaneous snapshot and its time accumulator.
     std::vector<WallProps::Data> wallDiag;
     std::vector<WallProps::Data> wallAccum;
     std::vector<Real>            wallAccumW;
     Real                         wallAvgFrom = 0;
 
-    void dumpCellFlux(const PetscInt c) const;
+    //- Cumulative mass-limiter activity, reduced by the driver (B4).
+    PetscInt thetaCellSteps() const { return totThetaCells; }
+    PetscInt thetaFaceSteps() const { return totThetaFaces; }
+    PetscInt backtrackSteps() const { return totBacktrack; }
+    PetscInt posCellSteps() const { return totPosCells; }
+    PetscInt posFaceSteps() const { return totPosFaces; }
 
 private:
 
@@ -66,7 +68,7 @@ private:
     const Props&          props;
     const GasModel&       gas;
     const BcSet&          bcs;
-    const Reconstruction& recon;
+    Reconstruction&       recon;
     const StepDerived&    derived;
     ConservedState&       state;
     ParticleCloud&        cloud;
@@ -92,8 +94,36 @@ private:
         std::vector<Real> fm;
         std::vector<Real> fe;
         std::vector<Vec3> fpv;
+        //- B3 mass limiter: outflow budget of every cell and the factor it
+        //- implies (per cell, then per face after the ghost exchange).
+        std::vector<Real> outWaveMass;
+        std::vector<Real> outWaveEnergy;
+        std::vector<Vec3> outWaveMom;
+        std::vector<Real> outPartMass;
+        std::vector<Real> outPartEnergy;
+        std::vector<Vec3> outPartMom;
+        std::vector<Real> cellTheta;
+        std::vector<Real> faceTheta;
+        //- B4 symmetric positivity limiter: per-cell factor and the per-face
+        //- minimum of the two sides (conservative, one factor per face).
+        std::vector<Real> cellPos;
+        std::vector<Real> facePos;
     };
     Buffers buf;
+
+    //- Diagnostics of the last mass-limiter pass (B4).
+    PetscInt nThetaLimited = 0;   // cells whose theta < 1 (mass or energy)
+    PetscInt nEnergyBacktrack = 0;// cells whose theta was halved for eInt
+    PetscInt nThetaFaces = 0;     // faces whose flux was scaled
+    PetscInt nPosLimited = 0;     // cells whose positivity factor < 1
+    PetscInt nPosFaces = 0;       // faces scaled by the positivity factor
+
+    //- Cumulative equivalents, reduced by the driver.
+    PetscInt totThetaCells = 0;
+    PetscInt totThetaFaces = 0;
+    PetscInt totBacktrack = 0;
+    PetscInt totPosCells = 0;
+    PetscInt totPosFaces = 0;
 
     void reserve(const PetscInt nFaces);
 };

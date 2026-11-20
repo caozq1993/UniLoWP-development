@@ -33,7 +33,7 @@ PetscErrorCode ParticleChannel::sampleSource
     PetscCall(cloud.sampleWPD
     (
         dt, step, derived.eta, derived.nu, derived.alphaSrc,
-        derived.dHdtCell, derived.horizonGrad, state.total,
+        derived.horizonTimeRate, derived.horizonTimeGrad, state.total,
         derived.target, derived.cgrad, derived.parcelMassCell,
         state.wave, initial
     ));
@@ -57,8 +57,12 @@ PetscErrorCode ParticleChannel::advance
         initialPending = PETSC_FALSE;
     }
 
-    PetscCall(cloud.encloseParticleMass(derived.parcelMassTarget, step));
-    WPD_TRACE(step, "particles:encloseParticleMass");
+    PetscCall(cloud.reconcileParticleMass
+    (
+        derived.parcelMassTarget, derived.parcelCountTarget,
+        derived.parcelMassCell, state.total, derived.target, step
+    ));
+    WPD_TRACE(step, "particles:reconcileParticleMass");
 
     cloud.resetLedger();
     PetscCall(cloud.injectInflow

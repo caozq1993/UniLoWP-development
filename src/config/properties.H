@@ -59,15 +59,10 @@ struct Props
 
     Real CFL_l;
 
-    //- Wave-channel resolution: a cell with A0 < etaNum is near vacuum and
-    //- keeps only its particle representation (U := U_P).
-    Real etaNum;
     //- Free-flight CFL of the parcel channel (transport resolution).
     Real cflParticle;
-    //- Relative budget of the non-conservative actions (U := U_P switches).
+    //- Relative tolerance of the conservation audit (Eq.(51) ledger).
     Real defectTol;
-    //- Consecutive steps needed to leave the near-vacuum state.
-    PetscInt regimeHysteresis;
 
     std::string collisionModel;// bgk | shakhov
     Real prandtl;              // Prandtl number

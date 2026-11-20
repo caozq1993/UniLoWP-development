@@ -30,6 +30,15 @@ struct FacePack
     Cons        tot;
     Cons        cell;
     FaceTanGrad tan;
+    //- Owner-side horizon weight and collision frequency (B4): a ghost cell
+    //- cannot recompute them from its truncated local face set, so the
+    //- processor-face flux must use the owner's values on both ranks.
+    Real        eta = 0.0;
+    Real        nu  = 0.0;
+    //- Mass-limiter factor of the remote owner cell (B3).
+    Real        theta = 1.0;
+    //- Symmetric positivity factor of the remote owner cell (B4).
+    Real        pos = 1.0;
 };
 
 class Reconstruction
@@ -46,7 +55,22 @@ public:
     //- Slope limiter of every reconstructed increment ('limiter' key).
     LimiterKind limiter = LimiterKind::vanLeer;
 
-    PetscErrorCode update(const std::vector<Cons>& tot);
+    PetscErrorCode update
+    (
+        const std::vector<Cons>&   tot,
+        const std::vector<Real>*   eta = nullptr,
+        const std::vector<Real>*   nu  = nullptr
+    );
+
+    //- Exchange the per-cell mass-limiter factor of the processor-face
+    //- neighbour cells (B3).  Fills nbrPacks[f].theta for every matched
+    //- processor face; the factor of a face is the min of both sides.
+    PetscErrorCode exchangeTheta(const std::vector<Real>& theta);
+
+    //- Exchange the per-cell symmetric positivity factor of the
+    //- processor-face neighbour cells (B4).  Same matching as the theta
+    //- exchange; fills nbrPacks[f].pos for every matched processor face.
+    PetscErrorCode exchangePos(const std::vector<Real>& pos);
 
     //- Reconstructed interface state of side `owner` (owner or neighbour)
     //- of `face`, with the momentum expressed in the FACE frame e[].
@@ -96,7 +120,20 @@ private:
     PetscErrorCode computePrimitiveValues(const std::vector<Cons>& tot);
     PetscErrorCode computeFaceIncrements(const std::vector<Cons>& tot);
     PetscErrorCode computeTangentialGradients();
-    PetscErrorCode exchangeFacePacks(const std::vector<Cons>& tot);
+    PetscErrorCode exchangeFacePacks
+    (
+        const std::vector<Cons>&  tot,
+        const std::vector<Real>*  eta,
+        const std::vector<Real>*  nu
+    );
+
+    //- Shared implementation of the processor-face factor exchanges.
+    PetscErrorCode exchangeFactor
+    (
+        const std::vector<Real>& values,
+        Real FacePack::*         member,
+        const char*              what
+    );
 
     FaceTanGrad sideTangentialGrad
     (

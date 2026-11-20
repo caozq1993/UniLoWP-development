@@ -112,13 +112,15 @@ Reconstruction::Reconstruction
 
 PetscErrorCode Reconstruction::update
 (
-    const std::vector<Cons>& tot
+    const std::vector<Cons>& tot,
+    const std::vector<Real>* eta,
+    const std::vector<Real>* nu
 )
 {
     PetscCall(computePrimitiveValues(tot));
     PetscCall(computeFaceIncrements(tot));
     PetscCall(computeTangentialGradients());
-    PetscCall(exchangeFacePacks(tot));
+    PetscCall(exchangeFacePacks(tot, eta, nu));
 
     LOG
     (
@@ -460,7 +462,9 @@ Cons Reconstruction::faceState
 
 PetscErrorCode Reconstruction::exchangeFacePacks
 (
-    const std::vector<Cons>& tot
+    const std::vector<Cons>& tot,
+    const std::vector<Real>* eta,
+    const std::vector<Real>* nu
 )
 {
     const PetscInt nf = mesh.nFaces;
@@ -479,8 +483,8 @@ PetscErrorCode Reconstruction::exchangeFacePacks
     }
 
     //- face state (5) + cell-centre state (5) + tangential gradient (5
-    //- vectors) = 25 reals per face.
-    constexpr PetscInt payloadEl = 25;
+    //- vectors) + owner eta/nu (2) = 27 reals per face.
+    constexpr PetscInt payloadEl = 27;
     using PackRec = std::array<Real, payloadEl>;
     std::vector<Vec3>    sendCent;
     std::vector<PackRec> sendRec;
@@ -522,6 +526,11 @@ PetscErrorCode Reconstruction::exchangeFacePacks
             rec[10 + 3*gi + 1] = gg[gi]->y;
             rec[10 + 3*gi + 2] = gg[gi]->z;
         }
+        //- Horizon weight and collision frequency of the owner cell.  The
+        //- ghost copy cannot recompute them (its local face set is
+        //- truncated), so the receiver must use these values in the flux.
+        rec[25] = (eta != nullptr) ? (*eta)[o] : Real(0);
+        rec[26] = (nu  != nullptr) ? (*nu)[o]  : Real(0);
 
         sendCent.push_back(mesh.faceCenter[f]);
         sendRec.push_back(rec);
@@ -648,6 +657,8 @@ PetscErrorCode Reconstruction::exchangeFacePacks
             pk.tan.u0  = Vec3(q[16], q[17], q[18]);
             pk.tan.u1  = Vec3(q[19], q[20], q[21]);
             pk.tan.u2  = Vec3(q[22], q[23], q[24]);
+            pk.eta = q[25];
+            pk.nu  = q[26];
             nbrPacks[f] = pk;
             hasNbr[f] = 1;
             procRank[f] = r;
@@ -690,6 +701,164 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         static_cast<int>(nNoPack), static_cast<int>(nNoPackG)
     );
     return PETSC_SUCCESS;
+}
+
+PetscErrorCode Reconstruction::exchangeFactor
+(
+    const std::vector<Real>& values,
+    Real FacePack::*         member,
+    const char*              what
+)
+{
+    const PetscInt nf = mesh.nFaces;
+    PetscCheck
+    (
+        static_cast<PetscInt>(values.size()) >= mesh.nCells, mesh.comm,
+        PETSC_ERR_ARG_OUTOFRANGE,
+        "exchangeFactor(%s): %d factors for %d cells", what,
+        static_cast<int>(values.size()), static_cast<int>(mesh.nCells)
+    );
+
+    //- Default: no limiting.  update() has already matched the packs.
+    for (FacePack& pk : nbrPacks) (pk.*member) = 1.0;
+
+    PetscInt nranks = 1;
+    PetscCallMPI(MPI_Comm_size(mesh.comm, &nranks));
+    if (nranks == 1) return PETSC_SUCCESS;
+
+    std::vector<PetscInt> procFaces;
+    for (PetscInt f = 0; f < nf; ++f)
+    {
+        if (mesh.faceKind[f] == FaceKind::processor) procFaces.push_back(f);
+    }
+
+    std::vector<Vec3> sendCent;
+    std::vector<Real> sendVal;
+    sendCent.reserve(static_cast<std::size_t>(nf));
+    sendVal.reserve(static_cast<std::size_t>(nf));
+    for (PetscInt f = 0; f < nf; ++f)
+    {
+        if (mesh.faceKind[f] != FaceKind::processor) continue;
+        const PetscInt o = mesh.faceOwner[f];
+        if (!mesh.owned(o)) continue;
+        if (mesh.faceNeighbor[f] < 0) continue;
+        sendCent.push_back(mesh.faceCenter[f]);
+        sendVal.push_back(values[o]);
+    }
+
+    const PetscInt nSendFaces = static_cast<PetscInt>(sendCent.size());
+    std::vector<PetscInt> sendCount(static_cast<std::size_t>(nranks), 0);
+    std::vector<PetscInt> recvCount(static_cast<std::size_t>(nranks), 0);
+    for (PetscInt r = 0; r < nranks; ++r)
+    {
+        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
+        sendCount[r] = nSendFaces;
+    }
+
+    std::vector<Real> cent;
+    std::vector<Real> val;
+    cent.reserve(static_cast<std::size_t>(3*nSendFaces*(nranks - 1)));
+    val.reserve(static_cast<std::size_t>(nSendFaces*(nranks - 1)));
+    for (PetscInt r = 0; r < nranks; ++r)
+    {
+        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
+        for (PetscInt i = 0; i < nSendFaces; ++i)
+        {
+            cent.push_back(sendCent[i].x);
+            cent.push_back(sendCent[i].y);
+            cent.push_back(sendCent[i].z);
+            val.push_back(sendVal[i]);
+        }
+    }
+
+    PetscCallMPI(MPI_Alltoall
+    (
+        sendCount.data(), 1, MPIU_INT, recvCount.data(), 1, MPIU_INT,
+        mesh.comm
+    ));
+
+    auto displs = [](const std::vector<PetscInt>& c, const PetscInt n,
+                     const PetscInt el) -> std::vector<PetscInt>
+    {
+        std::vector<PetscInt> d(static_cast<std::size_t>(n), 0);
+        for (PetscInt r = 1; r < n; ++r) d[r] = d[r - 1] + c[r - 1]*el;
+        return d;
+    };
+
+    PetscInt nRecv = 0;
+    for (PetscInt r = 0; r < nranks; ++r) nRecv += recvCount[r];
+
+    const std::vector<PetscInt> sDispC = displs(sendCount, nranks, 3);
+    const std::vector<PetscInt> rDispC = displs(recvCount, nranks, 3);
+    std::vector<PetscInt> sendCountC(static_cast<std::size_t>(nranks), 0);
+    std::vector<PetscInt> recvCountC(static_cast<std::size_t>(nranks), 0);
+    for (PetscInt r = 0; r < nranks; ++r)
+    {
+        sendCountC[r] = 3*sendCount[r];
+        recvCountC[r] = 3*recvCount[r];
+    }
+    std::vector<Real> rcent(static_cast<std::size_t>(nRecv*3), 0.0);
+    PetscCallMPI(MPI_Alltoallv
+    (
+        cent.data(), sendCountC.data(), sDispC.data(), MPIU_REAL,
+        rcent.data(), recvCountC.data(), rDispC.data(), MPIU_REAL,
+        mesh.comm
+    ));
+
+    const std::vector<PetscInt> sDispV = displs(sendCount, nranks, 1);
+    const std::vector<PetscInt> rDispV = displs(recvCount, nranks, 1);
+    std::vector<Real> rval(static_cast<std::size_t>(nRecv), 1.0);
+    PetscCallMPI(MPI_Alltoallv
+    (
+        val.data(), sendCount.data(), sDispV.data(), MPIU_REAL,
+        rval.data(), recvCount.data(), rDispV.data(), MPIU_REAL,
+        mesh.comm
+    ));
+
+    PetscInt nMatched = 0;
+    PetscInt k = 0;
+    for (PetscInt r = 0; r < nranks; ++r)
+    {
+        for (PetscInt j = 0; j < recvCount[r]; ++j, ++k)
+        {
+            const Vec3 fc(rcent[static_cast<std::size_t>(3*k)],
+                          rcent[static_cast<std::size_t>(3*k + 1)],
+                          rcent[static_cast<std::size_t>(3*k + 2)]);
+
+            PetscInt best = -1;
+            Real bestD = GREAT_;
+            for (const PetscInt g : procFaces)
+            {
+                if (!hasNbr[g]) continue;
+                const Real d = magSqr(mesh.faceCenter[g] - fc);
+                if (d < bestD) { bestD = d; best = g; }
+            }
+            const Real tol = 1.0e-6*std::max(Real(1), mag(fc));
+            if (best < 0 || std::sqrt(bestD) > tol) continue;
+
+            (nbrPacks[best].*member) = rval[static_cast<std::size_t>(k)];
+            ++nMatched;
+        }
+    }
+
+    LOG
+    (
+        2, "[recon] %s exchange: sent=%d received=%d matched=%d",
+        what,
+        static_cast<int>(nSendFaces*(nranks - 1)),
+        static_cast<int>(nRecv), static_cast<int>(nMatched)
+    );
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode Reconstruction::exchangeTheta(const std::vector<Real>& theta)
+{
+    return exchangeFactor(theta, &FacePack::theta, "theta");
+}
+
+PetscErrorCode Reconstruction::exchangePos(const std::vector<Real>& pos)
+{
+    return exchangeFactor(pos, &FacePack::pos, "pos");
 }
 
 }

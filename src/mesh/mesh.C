@@ -393,7 +393,7 @@ PetscErrorCode Mesh::buildGeometry()
 {
     LOG(2, "[mesh] buildGeometry: cell centres and face frames");
 
-    Real hFaceMin = GREAT_;
+    Real lenFaceMin = GREAT_;
 
     cellCenter.assign(nCells, Vec3(0, 0, 0));
     cellVolume.assign(nCells, 0);
@@ -428,7 +428,7 @@ PetscErrorCode Mesh::buildGeometry()
             {
                 diam = std::max(diam, mag(vertices[v - vertexStart] - p0));
             }
-            hFaceMin = std::min(hFaceMin, diam);
+            lenFaceMin = std::min(lenFaceMin, diam);
         }
 
         //- faceVertexPoints() already returns the 3-D polygon in boundary
@@ -534,18 +534,20 @@ PetscErrorCode Mesh::buildGeometry()
     //- Identity quantum for the rank-independent cell/face identities:
     //- min(1 um, h_min/20), finer only for micrometre-scale cells.
     {
-        Real gh = hFaceMin;
+        Real lenFaceMinGlobal = lenFaceMin;
         PetscCallMPI(MPI_Allreduce
         (
-            MPI_IN_PLACE, &gh, 1, MPIU_REAL, MPIU_MIN, comm
+            MPI_IN_PLACE, &lenFaceMinGlobal, 1, MPIU_REAL, MPIU_MIN, comm
         ));
-        const Real q = (gh > VSMALL_ && gh < GREAT_)
-            ? std::max(0.05*gh, 1.0e-300) : Real(1.0e-6);
+        const Real q = (lenFaceMinGlobal > VSMALL_
+                        && lenFaceMinGlobal < GREAT_)
+            ? std::max(0.05*lenFaceMinGlobal, 1.0e-300) : Real(1.0e-6);
         identityQuantum() = std::min<Real>(1.0e-6, q);
         LOG
         (
             1, "[mesh] identity quantum %.6e m (min face diameter %.6e m)",
-            static_cast<double>(identityQuantum()), static_cast<double>(gh)
+            static_cast<double>(identityQuantum()),
+            static_cast<double>(lenFaceMinGlobal)
         );
     }
 
@@ -558,8 +560,9 @@ PetscErrorCode Mesh::buildGeometry()
         {
             const PetscInt f = faceAt(c, k);
             const Vec3 n = outwardNormal(c, f);
-            const Real h = std::fabs((faceCenter[f] - cellCenter[c]) & n);
-            vol += (dim == 3 ? 1.0/3.0 : 0.5)*faceArea[f]*h;
+            const Real pyramidHeight =
+                std::fabs((faceCenter[f] - cellCenter[c]) & n);
+            vol += (dim == 3 ? 1.0/3.0 : 0.5)*faceArea[f]*pyramidHeight;
         }
         cellVolume[c] = vol;
         PetscCheck

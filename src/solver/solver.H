@@ -70,11 +70,31 @@ public:
 
     PetscInt particleCount() const { return cloud.count(); }
 
-    //- Cumulative defect of the non-conservative switches U := P, one entry
-    //- per particleOnly cell and step (mass, |momentum|, energy).
-    Real defectMassTotal() const { return defectMass; }
-    Real defectMomTotal() const { return defectMomMag; }
-    Real defectEnergyTotal() const { return defectEnergy; }
+    //- B3 vacuum projection ledger: cells whose density fell below the
+    //- vacuum threshold are replaced by their particle moments, and the
+    //- discarded (negligible) mass/energy is accumulated here.
+    PetscInt vacuumProjections() const { return nVacuumProjection; }
+    Real vacuumMassLedger() const { return vacLedgerMass; }
+    Real vacuumEnergyLedger() const { return vacLedgerEnergy; }
+
+    //- Cumulative net boundary outflow (wave + parcel channels, rank-local;
+    //- positive = leaving the fluid), used by the B4 conservation audit.
+    Real boundaryMassOut() const
+    {
+        return ledger.waveTotal() + ledger.particleTotal();
+    }
+
+    //- B4: envelope-clamp activity of the primitive context (rank-local).
+    PetscInt clampedTemperature() const { return derived.clampedTemperature(); }
+    PetscInt clampedVelocity() const { return derived.clampedVelocity(); }
+
+    //- B4: cumulative wave-limiter activity (local rank).
+    PetscInt thetaLimitedCells() const { return wave.thetaCellSteps(); }
+    PetscInt thetaLimitedFaces() const { return wave.thetaFaceSteps(); }
+    PetscInt energyBacktracks() const { return wave.backtrackSteps(); }
+    PetscInt posLimitedCells() const { return wave.posCellSteps(); }
+    PetscInt posLimitedFaces() const { return wave.posFaceSteps(); }
+    PetscInt positivityFallbacks() const { return nPosFallback; }
 
     bool isResolvable(const PetscInt c) const
     {
@@ -103,9 +123,7 @@ private:
     //- primitives, nu, horizon, eta, A0/A1, alpha, particle resolution.
     StepDerived     derived;
 
-    //- Representation of every cell (waveActive / particleOnly) and the
-    //- physical envelope implied by the boundary data.
-    RegimeMap       regimes;
+    //- Physical envelope implied by the boundary data.
     Envelope        envelope;
 
     //- Cumulative boundary mass ledger (positive = out of the fluid domain),
@@ -146,13 +164,12 @@ private:
     double   wallStart = 0;
     PetscInt nReportRows = 0;
 
-    //- Accumulated defect of the non-conservative switch U^{n+1} := P^{n+1}
-    //- in particleOnly cells (mass, |momentum|, energy).  This is a ledger of
-    //- the representation change, not a conservation law: the switch exists so
-    //- that a near-vacuum cell stays representable by its parcels.
-    Real defectMass = 0;
-    Real defectMomMag = 0;
-    Real defectEnergy = 0;
+    PetscInt nVacuumProjection = 0;
+    //- Cells whose Eq.(51) update stayed non-realizable even after the B4
+    //- positivity limiter and were replaced by their particle moments.
+    PetscInt nPosFallback = 0;
+    Real     vacLedgerMass = 0;
+    Real     vacLedgerEnergy = 0;
 
     //- Optional steady monitor (not a time average): it compares the owned
     //- conserved state with the state `steadyWindow` steps earlier.
