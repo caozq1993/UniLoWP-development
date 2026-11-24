@@ -53,32 +53,32 @@ void StepDerived::resize(const PetscInt nCells)
 
 void StepDerived::computeHomogeneousAxes()
 {
-    const PetscInt nc = mesh.nCells;
-    Real lo[3] = {GREAT_, GREAT_, GREAT_};
-    Real hi[3] = {-GREAT_, -GREAT_, -GREAT_};
-    for (PetscInt c = 0; c < nc; ++c)
+    //- A direction is homogeneous when no interior face (cell-cell or
+    //- processor) separates two cell layers along it.  The count must be
+    //- global: in a one-cell-thick slab a rank may own a single layer, so a
+    //- local bounding-box test flags every direction homogeneous and
+    //- silently empties the wave channel (eta=0).
+    PetscInt local[3] = {0, 0, 0};
+    for (PetscInt f = 0; f < mesh.nFaces; ++f)
     {
-        if (!mesh.owned(c)) continue;
+        if (mesh.faceKind[f] == FaceKind::boundary
+            || mesh.faceKind[f] == FaceKind::unused)
+        {
+            continue;
+        }
         for (int d = 0; d < 3; ++d)
         {
-            lo[d] = std::min(lo[d], mesh.cellCenter[c][d]);
-            hi[d] = std::max(hi[d], mesh.cellCenter[c][d]);
+            if (std::fabs(mesh.faceNormal[f][d]) > 0.5) ++local[d];
         }
     }
-
+    PetscInt global[3] = {0, 0, 0};
+    MPI_Allreduce
+    (
+        local, global, 3, MPIU_INT, MPI_SUM, mesh.comm
+    );
     for (int d = 0; d < 3; ++d)
     {
-        const Real span = std::max(hi[d] - lo[d], Real(0));
-        const Real tol = std::max(1.0e-12, 1.0e-9*span);
-        std::set<long long> layers;
-        for (PetscInt c = 0; c < nc; ++c)
-        {
-            if (!mesh.owned(c)) continue;
-            const Real v = mesh.cellCenter[c][d] - lo[d];
-            layers.insert(std::llround(static_cast<double>(v)
-                                       /static_cast<double>(tol)));
-        }
-        homogeneous[d] = static_cast<PetscBool>(layers.size() <= 1);
+        homogeneous[d] = static_cast<PetscBool>(global[d] == 0);
     }
 
     LOG
@@ -317,37 +317,40 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
         static_cast<int>(mesh.nCells)
     );
 
-    Real etaMin = etaLo, etaMax = (etaHi > 0) ? etaHi : etaLo;
-    Real horizonTimeMin = horLo;
-    Real horizonTimeMax = (horHi > 0) ? horHi : horLo;
-    if (!(etaLo < GREAT_)) { etaMin = etaMax = 0; }
-    if (!(horLo < GREAT_)) { horizonTimeMin = horizonTimeMax = 0; }
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &etaMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &etaMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &horizonTimeMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &horizonTimeMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
-    ));
+    if (debugLevel() >= 2)
+    {
+        Real etaMin = etaLo, etaMax = (etaHi > 0) ? etaHi : etaLo;
+        Real horizonTimeMin = horLo;
+        Real horizonTimeMax = (horHi > 0) ? horHi : horLo;
+        if (!(etaLo < GREAT_)) { etaMin = etaMax = 0; }
+        if (!(horLo < GREAT_)) { horizonTimeMin = horizonTimeMax = 0; }
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &etaMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &etaMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &horizonTimeMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &horizonTimeMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
 
-    LOG
-    (
-        2, "[wpd] horizon Eq.(50),(60): T=[%.6e, %.6e] s "
-        "eta=[%.6e, %.6e] active=%d CFL_l=%.3f",
-        static_cast<double>(horizonTimeMin),
-        static_cast<double>(horizonTimeMax),
-        static_cast<double>(etaMin), static_cast<double>(etaMax),
-        static_cast<int>(nActive), static_cast<double>(props.CFL_l)
-    );
+        LOG
+        (
+            2, "[wpd] horizon Eq.(50),(60): T=[%.6e, %.6e] s "
+            "eta=[%.6e, %.6e] active=%d CFL_l=%.3f",
+            static_cast<double>(horizonTimeMin),
+            static_cast<double>(horizonTimeMax),
+            static_cast<double>(etaMin), static_cast<double>(etaMax),
+            static_cast<int>(nActive), static_cast<double>(props.CFL_l)
+        );
+    }
     return PETSC_SUCCESS;
 }
 
@@ -375,11 +378,16 @@ PetscErrorCode StepDerived::computeParcelResolution
         parcelMassCell[c] = state.total[c].rho
                           *mesh.cellVolume[c]/static_cast<Real>(nRef);
 
+        //- Parcel-count cap of the reweighting pass: a memory bound only, the
+        //- mass itself is carried by the parcels (P is not re-anchored).
         const Real em = (eta[c] >= 0 && eta[c] < 40.0)
             ? std::exp(-eta[c]) : Real(0);
         parcelCountTarget[c] = em*static_cast<Real>(nRef);
 
-        parcelMassTarget[c] = em*state.total[c].rho*mesh.cellVolume[c];
+        //- Hard bound P <= U for the particle-mass projection.  P is defined
+        //- by the particle equation, not by an e^{-eta} share of U, so no
+        //- e^{-eta} anchor is imposed here.
+        parcelMassTarget[c] = state.total[c].rho*mesh.cellVolume[c];
 
         if (!mesh.owned(c) || !(state.total[c].rho > 0)) continue;
         mMin = std::min(mMin, parcelMassCell[c]);
@@ -399,31 +407,34 @@ PetscErrorCode StepDerived::computeParcelResolution
         static_cast<double>(mMin), static_cast<double>(mMax)
     );
 
-    Real g[4] = {mMin, mMax, nMin, nMax};
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, g, 2, MPIU_REAL, MPI_MIN, mesh.comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, g + 2, 2, MPIU_REAL, MPI_MAX, mesh.comm
-    ));
-    Real sum[2] = {nSum, static_cast<Real>(nOwned)};
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, sum, 2, MPIU_REAL, MPI_SUM, mesh.comm
-    ));
+    if (debugLevel() >= 2)
+    {
+        Real g[4] = {mMin, mMax, nMin, nMax};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, g, 2, MPIU_REAL, MPI_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, g + 2, 2, MPIU_REAL, MPI_MAX, mesh.comm
+        ));
+        Real sum[2] = {nSum, static_cast<Real>(nOwned)};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, sum, 2, MPIU_REAL, MPI_SUM, mesh.comm
+        ));
 
-    LOG
-    (
-        2, "[particles] resolution N_r=%d/cell: "
-        "live target min=%.2f mean=%.2f max=%.2f, m_p in [%.3e, %.3e] kg",
-        static_cast<int>(nRef),
-        static_cast<double>(g[2]),
-        static_cast<double>(sum[0]/std::max(sum[1], Real(1))),
-        static_cast<double>(g[3]),
-        static_cast<double>(g[0]), static_cast<double>(g[1])
-    );
+        LOG
+        (
+            2, "[particles] resolution N_r=%d/cell: "
+            "live target min=%.2f mean=%.2f max=%.2f, m_p in [%.3e, %.3e] kg",
+            static_cast<int>(nRef),
+            static_cast<double>(g[2]),
+            static_cast<double>(sum[0]/std::max(sum[1], Real(1))),
+            static_cast<double>(g[3]),
+            static_cast<double>(g[0]), static_cast<double>(g[1])
+        );
+    }
     return PETSC_SUCCESS;
 }
 

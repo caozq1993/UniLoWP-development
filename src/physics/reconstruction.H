@@ -149,6 +149,10 @@ private:
         Real     lN = 0;
         Real     dRef = 0;
         bool     valid = false;
+        //- Only one side has a neighbour aligned with the direction: the
+        //- slope is the one-sided difference on that side, not zero.
+        bool     oneSided = false;
+        bool     positiveSide = true;
     };
 
     DirStencil dirStencil(const PetscInt cell, const Vec3& t) const;

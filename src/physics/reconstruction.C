@@ -178,37 +178,57 @@ PetscErrorCode Reconstruction::computeFaceIncrements
 
     //- Cell/neighbour extrema, used only to clamp the one-sided boundary
     //- extrapolation (an internal face is already limited by VL itself).
-    std::vector<ConsInc> lo(static_cast<std::size_t>(mesh.nCells));
-    std::vector<ConsInc> hi(static_cast<std::size_t>(mesh.nCells));
-    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    std::vector<char> bndCell(static_cast<std::size_t>(mesh.nCells), 0);
+    bool anyBoundary = false;
+    for (PetscInt f = 0; f < mesh.nFaces; ++f)
     {
-        for (PetscInt k = 0; k < ncg; ++k)
+        const PetscInt o = mesh.faceOwner[f];
+        if (!mesh.owned(o)) continue;
+        if (mesh.faceNeighbor[f] < 0)
         {
-            lo[c][k] = hi[c][k] = comp(tot[c], k);
+            bndCell[o] = 1;
+            anyBoundary = true;
         }
-        const PetscInt nf = mesh.faceCount(c);
-        for (PetscInt j = 0; j < nf; ++j)
+    }
+    std::vector<ConsInc> lo, hi;
+    if (anyBoundary)
+    {
+        lo.assign(static_cast<std::size_t>(mesh.nCells), ConsInc{});
+        hi.assign(static_cast<std::size_t>(mesh.nCells), ConsInc{});
+        for (PetscInt c = 0; c < mesh.nCells; ++c)
         {
-            const PetscInt nb = mesh.otherCell(c, mesh.faceAt(c, j));
-            if (nb < 0) continue;
+            if (!bndCell[c]) continue;
             for (PetscInt k = 0; k < ncg; ++k)
             {
-                const Real v = comp(tot[nb], k);
-                lo[c][k] = std::min(lo[c][k], v);
-                hi[c][k] = std::max(hi[c][k], v);
+                lo[c][k] = hi[c][k] = comp(tot[c], k);
+            }
+            const PetscInt nf = mesh.faceCount(c);
+            for (PetscInt j = 0; j < nf; ++j)
+            {
+                const PetscInt nb = mesh.otherCell(c, mesh.faceAt(c, j));
+                if (nb < 0) continue;
+                for (PetscInt k = 0; k < ncg; ++k)
+                {
+                    const Real v = comp(tot[nb], k);
+                    lo[c][k] = std::min(lo[c][k], v);
+                    hi[c][k] = std::max(hi[c][k], v);
+                }
             }
         }
     }
 
-    auto upwindDifference = [&](const PetscInt c, const PetscInt targetFace,
-                                const Vec3& dvec, const int k) -> Real
+    auto oppositeNeighbour = [&](const PetscInt c, const PetscInt targetFace,
+                                 const Vec3& dvec, PetscInt& bestNb,
+                                 Real& bestLen) -> void
     {
+        bestNb  = -1;
+        bestLen = 0;
         const Real dlen = mag(dvec);
-        if (!(dlen > VSMALL_)) return 0;
+        if (!(dlen > VSMALL_)) return;
 
         Real bestDot = GREAT_;
-        PetscInt bestNb = -1;
-        Real bestLen = 0;
+        PetscInt nbBest = -1;
+        Real lenBest = 0;
         const PetscInt nf = mesh.faceCount(c);
         for (PetscInt j = 0; j < nf; ++j)
         {
@@ -220,14 +240,21 @@ PetscErrorCode Reconstruction::computeFaceIncrements
             const Real L = mag(dir);
             if (!(L > VSMALL_)) continue;
             const Real dot = (dir & dvec)/(L*dlen);
-            if (dot < bestDot) { bestDot = dot; bestNb = on; bestLen = L; }
+            if (dot < bestDot) { bestDot = dot; nbBest = on; lenBest = L; }
         }
 
         //- No genuinely opposite neighbour (corner cell, highly skewed mesh):
         //- leave the slope at zero, i.e. first order on that side.
-        if (bestNb < 0 || bestDot > -0.2) return 0;
+        if (nbBest < 0 || bestDot > -0.2) return;
+        bestNb  = nbBest;
+        bestLen = lenBest;
+    };
 
-        return (comp(tot[c], k) - comp(tot[bestNb], k))*(dlen/bestLen);
+    auto slopeFrom = [&](const PetscInt c, const PetscInt nb, const Real dl,
+                         const Real len, const int k) -> Real
+    {
+        if (nb < 0) return 0;
+        return (comp(tot[c], k) - comp(tot[nb], k))*(dl/len);
     };
 
     PetscInt nInternal = 0, nBoundary = 0;
@@ -243,15 +270,25 @@ PetscErrorCode Reconstruction::computeFaceIncrements
             const Vec3 xn = mesh.cellCenter[nb];
             const Vec3 dO = xn - xo;
             const Vec3 dN = xo - xn;
+            const bool internalOwned =
+                mesh.owned(nb) && mesh.faceKind[f] == FaceKind::internal;
+
+            PetscInt nbO = -1, nbN = -1;
+            Real lenO = 0, lenN = 0;
+            oppositeNeighbour(o, f, dO, nbO, lenO);
+            if (internalOwned) oppositeNeighbour(nb, f, dN, nbN, lenN);
+            const Real dlO = mag(dO);
+            const Real dlN = mag(dN);
+
             for (PetscInt k = 0; k < ncg; ++k)
             {
                 const Real bJump = comp(tot[nb], k) - comp(tot[o], k);
-                const Real aO = upwindDifference(o, f, dO, k);
+                const Real aO = slopeFrom(o, nbO, dlO, lenO, k);
                 incOwner[f][k] = 0.5*limitedSlope(limiter, aO, bJump);
 
-                if (mesh.owned(nb) && mesh.faceKind[f] == FaceKind::internal)
+                if (internalOwned)
                 {
-                    const Real aN = upwindDifference(nb, f, dN, k);
+                    const Real aN = slopeFrom(nb, nbN, dlN, lenN, k);
                     incNbr[f][k] = 0.5*limitedSlope(limiter, aN, -bJump);
                 }
             }
@@ -260,10 +297,14 @@ PetscErrorCode Reconstruction::computeFaceIncrements
         else
         {
             const Vec3 dFace = mesh.faceCenter[f] - mesh.cellCenter[o];
+            PetscInt nbO = -1;
+            Real lenO = 0;
+            oppositeNeighbour(o, f, dFace, nbO, lenO);
+            const Real dlO = mag(dFace);
             for (PetscInt k = 0; k < ncg; ++k)
             {
                 const Real phiC = comp(tot[o], k);
-                const Real slope = upwindDifference(o, f, dFace, k);
+                const Real slope = slopeFrom(o, nbO, dlO, lenO, k);
                 Real val = phiC + limitedSlope(limiter, slope, slope);
                 val = std::min(std::max(val, lo[o][k]), hi[o][k]);
                 incOwner[f][k] = val - phiC;
@@ -305,14 +346,45 @@ Reconstruction::DirStencil Reconstruction::dirStencil
         if (proj < bestN) { bestN = proj; s.jN = nb; s.lN = L; }
     }
 
-    //- No pair straddling the direction (corner cell, homogeneous direction,
-    //- very skewed mesh): the reconstructed tangential slope is zero.
+    //- No neighbour at all (isolated cell): no slope information.
     if (s.jP < 0 || s.jN < 0) return s;
-    if (bestP < 0.2 || bestN > -0.2) return s;
-    if (!(s.lP > VSMALL_) || !(s.lN > VSMALL_)) return s;
 
-    s.dRef  = 0.5*(s.lP + s.lN);
-    s.valid = true;
+    const bool hasP = (bestP >= 0.2) && (s.lP > VSMALL_);
+    const bool hasN = (bestN <= -0.2) && (s.lN > VSMALL_);
+
+    if (hasP && hasN)
+    {
+        s.dRef  = 0.5*(s.lP + s.lN);
+        s.valid = true;
+        return s;
+    }
+
+    //- Exactly one side has a neighbour aligned with the direction: use the
+    //- one-sided difference instead of an identically zero slope.  This is
+    //- the wall-adjacent cell, whose outward normal direction has no
+    //- neighbour; without it the reconstructed normal derivative at a wall
+    //- is zero by construction.  There is no pair to limit, so the one-sided
+    //- difference is used unmodified and the symmetric case above is
+    //- unchanged.
+    if (hasP)
+    {
+        s.dRef       = s.lP;
+        s.oneSided   = true;
+        s.positiveSide = true;
+        s.valid      = true;
+        return s;
+    }
+    if (hasN)
+    {
+        s.dRef       = s.lN;
+        s.oneSided   = true;
+        s.positiveSide = false;
+        s.valid      = true;
+        return s;
+    }
+
+    //- Neighbours exist but none is aligned with the direction (corner cell,
+    //- homogeneous direction, very skewed mesh): the slope stays zero.
     return s;
 }
 
@@ -324,6 +396,13 @@ Real Reconstruction::slopeFromStencil
 ) const
 {
     if (!s.valid) return 0;
+    if (s.oneSided)
+    {
+        //- One-sided difference along the unit direction t.
+        return s.positiveSide
+            ? (phi[s.jP] - phi[cell])/s.lP
+            : (phi[cell] - phi[s.jN])/s.lN;
+    }
     const Real a = (phi[cell] - phi[s.jN])*(s.dRef/s.lN);
     const Real b = (phi[s.jP] - phi[cell])*(s.dRef/s.lP);
     return limitedSlope(limiter, a, b)/s.dRef;
@@ -482,18 +561,15 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         if (mesh.faceKind[f] == FaceKind::processor) procFaces.push_back(f);
     }
 
-    //- face state (5) + cell-centre state (5) + tangential gradient (5
-    //- vectors) + owner eta/nu (2) = 27 reals per face.
-    constexpr PetscInt payloadEl = 27;
-    using PackRec = std::array<Real, payloadEl>;
-    std::vector<Vec3>    sendCent;
-    std::vector<PackRec> sendRec;
-    sendCent.reserve(static_cast<std::size_t>(nf));
-    sendRec.reserve(static_cast<std::size_t>(nf));
+    constexpr PetscInt recEl     = 27;
+    constexpr PetscInt payloadEl = recEl + 3;
+    using PackRec = std::array<Real, recEl>;
 
-    for (PetscInt f = 0; f < nf; ++f)
+    std::vector<PackRec> recOfFace(static_cast<std::size_t>(nf));
+    std::vector<char>    hasRec(static_cast<std::size_t>(nf), 0);
+
+    for (const PetscInt f : procFaces)
     {
-        if (mesh.faceKind[f] != FaceKind::processor) continue;
         const PetscInt o = mesh.faceOwner[f];
         if (!mesh.owned(o)) continue;
         const PetscInt ghost = mesh.faceNeighbor[f];
@@ -532,39 +608,62 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         rec[25] = (eta != nullptr) ? (*eta)[o] : Real(0);
         rec[26] = (nu  != nullptr) ? (*nu)[o]  : Real(0);
 
-        sendCent.push_back(mesh.faceCenter[f]);
-        sendRec.push_back(rec);
+        recOfFace[f] = rec;
+        hasRec[f] = 1;
     }
 
-    const PetscInt nSendFaces = static_cast<PetscInt>(sendCent.size());
-    const PetscInt nSend =
-        nSendFaces*static_cast<PetscInt>(nranks - 1);
-    std::vector<PetscInt> sendCount(static_cast<std::size_t>(nranks), 0);
-    std::vector<PetscInt> recvCount(static_cast<std::size_t>(nranks), 0);
-    for (PetscInt r = 0; r < nranks; ++r)
+    std::vector<PetscInt> rmtRank(static_cast<std::size_t>(nf), -1);
+    std::vector<std::vector<PetscInt>> sendList(static_cast<std::size_t>(nranks));
+    std::vector<PetscInt> unknownSend;
+    for (const PetscInt f : procFaces)
     {
-        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
-        sendCount[r] = nSendFaces;
-    }
-    std::vector<Real> payload(static_cast<std::size_t>(nSend*payloadEl), 0.0);
-    std::vector<Real> cent(static_cast<std::size_t>(nSend*3), 0.0);
-    PetscInt sPos = 0;
-    for (PetscInt r = 0; r < nranks; ++r)
-    {
-        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
-        for (PetscInt i = 0; i < nSendFaces; ++i)
+        if (!hasRec[f]) continue;
+        const PetscInt r = mesh.cellRemoteRank[mesh.faceNeighbor[f]];
+        if (r >= 0 && r < nranks && r != static_cast<PetscInt>(PetscGlobalRank))
         {
-            cent[static_cast<std::size_t>(3*sPos + 0)] = sendCent[i].x;
-            cent[static_cast<std::size_t>(3*sPos + 1)] = sendCent[i].y;
-            cent[static_cast<std::size_t>(3*sPos + 2)] = sendCent[i].z;
-            for (PetscInt e2 = 0; e2 < payloadEl; ++e2)
-            {
-                payload[static_cast<std::size_t>(sPos*payloadEl + e2)] =
-                    sendRec[i][e2];
-            }
-            ++sPos;
+            rmtRank[f] = r;
+            sendList[static_cast<std::size_t>(r)].push_back(f);
+        }
+        else
+        {
+            unknownSend.push_back(f);
         }
     }
+
+    std::vector<PetscInt> sendCount(static_cast<std::size_t>(nranks), 0);
+    PetscInt nSend = 0;
+    for (PetscInt r = 0; r < nranks; ++r)
+    {
+        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
+        sendCount[static_cast<std::size_t>(r)] =
+            static_cast<PetscInt>(sendList[static_cast<std::size_t>(r)].size()
+                                  + unknownSend.size());
+        nSend += sendCount[static_cast<std::size_t>(r)];
+    }
+    std::vector<Real> sendBuf(static_cast<std::size_t>(nSend*payloadEl), 0.0);
+    {
+        PetscInt sPos = 0;
+        auto append = [&](const PetscInt f)
+        {
+            Real* q = &sendBuf[static_cast<std::size_t>(sPos*payloadEl)];
+            q[0] = mesh.faceCenter[f].x;
+            q[1] = mesh.faceCenter[f].y;
+            q[2] = mesh.faceCenter[f].z;
+            for (PetscInt e2 = 0; e2 < recEl; ++e2) q[3 + e2] = recOfFace[f][e2];
+            ++sPos;
+        };
+        for (PetscInt r = 0; r < nranks; ++r)
+        {
+            if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
+            for (const PetscInt f : sendList[static_cast<std::size_t>(r)])
+            {
+                append(f);
+            }
+            for (const PetscInt f : unknownSend) append(f);
+        }
+    }
+
+    std::vector<PetscInt> recvCount(static_cast<std::size_t>(nranks), 0);
     PetscCallMPI(MPI_Alltoall
     (
         sendCount.data(), 1, MPIU_INT, recvCount.data(), 1, MPIU_INT,
@@ -581,27 +680,8 @@ PetscErrorCode Reconstruction::exchangeFacePacks
     PetscInt nRecv = 0;
     for (PetscInt r = 0; r < nranks; ++r) nRecv += recvCount[r];
 
-    //- Centroid exchange (3 Reals per face).
-    const std::vector<PetscInt> sDispC = displs(sendCount, nranks, 3);
-    const std::vector<PetscInt> rDispC = displs(recvCount, nranks, 3);
-    std::vector<PetscInt> sendCountC(static_cast<std::size_t>(nranks), 0);
-    std::vector<PetscInt> recvCountC(static_cast<std::size_t>(nranks), 0);
-    for (PetscInt r = 0; r < nranks; ++r)
-    {
-        sendCountC[r] = 3*sendCount[r];
-        recvCountC[r] = 3*recvCount[r];
-    }
-    std::vector<Real> rcent(static_cast<std::size_t>(nRecv*3), 0.0);
-    PetscCallMPI(MPI_Alltoallv
-    (
-        cent.data(), sendCountC.data(), sDispC.data(), MPIU_REAL,
-        rcent.data(), recvCountC.data(), rDispC.data(), MPIU_REAL,
-        mesh.comm
-    ));
-
-    //- MPI counts are in ELEMENTS: one face carries payloadEl Reals.
-    const std::vector<PetscInt> sDispP = displs(sendCount, nranks, payloadEl);
-    const std::vector<PetscInt> rDispP = displs(recvCount, nranks, payloadEl);
+    const std::vector<PetscInt> sDisp = displs(sendCount, nranks, payloadEl);
+    const std::vector<PetscInt> rDisp = displs(recvCount, nranks, payloadEl);
     std::vector<PetscInt> sendCountP(static_cast<std::size_t>(nranks), 0);
     std::vector<PetscInt> recvCountP(static_cast<std::size_t>(nranks), 0);
     for (PetscInt r = 0; r < nranks; ++r)
@@ -609,13 +689,28 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         sendCountP[r] = sendCount[r]*payloadEl;
         recvCountP[r] = recvCount[r]*payloadEl;
     }
-    std::vector<Real> rpay(static_cast<std::size_t>(nRecv*payloadEl), 0.0);
+    std::vector<Real> rbuf(static_cast<std::size_t>(nRecv*payloadEl), 0.0);
     PetscCallMPI(MPI_Alltoallv
     (
-        payload.data(), sendCountP.data(), sDispP.data(), MPIU_REAL,
-        rpay.data(), recvCountP.data(), rDispP.data(), MPIU_REAL,
+        sendBuf.data(), sendCountP.data(), sDisp.data(), MPIU_REAL,
+        rbuf.data(), recvCountP.data(), rDisp.data(), MPIU_REAL,
         mesh.comm
     ));
+
+    std::vector<std::vector<PetscInt>> candByRank(static_cast<std::size_t>(nranks));
+    std::vector<PetscInt> unknownCand;
+    for (const PetscInt f : procFaces)
+    {
+        if (!hasRec[f]) continue;
+        if (rmtRank[f] >= 0)
+        {
+            candByRank[static_cast<std::size_t>(rmtRank[f])].push_back(f);
+        }
+        else
+        {
+            unknownCand.push_back(f);
+        }
+    }
 
     PetscInt nMatched = 0, nIgnored = 0;
     PetscInt k = 0;
@@ -623,42 +718,45 @@ PetscErrorCode Reconstruction::exchangeFacePacks
     {
         for (PetscInt j = 0; j < recvCount[r]; ++j, ++k)
         {
-            const Vec3 fc(rcent[static_cast<std::size_t>(3*k)],
-                          rcent[static_cast<std::size_t>(3*k + 1)],
-                          rcent[static_cast<std::size_t>(3*k + 2)]);
+            const Real* q = &rbuf[static_cast<std::size_t>(k*payloadEl)];
+            const Vec3 fc(q[0], q[1], q[2]);
 
             PetscInt best = -1;
             Real bestD = GREAT_;
-            for (const PetscInt g : procFaces)
+            auto scan = [&](const std::vector<PetscInt>& cand)
             {
-                const Real d = magSqr(mesh.faceCenter[g] - fc);
-                if (d < bestD) { bestD = d; best = g; }
-            }
+                for (const PetscInt g : cand)
+                {
+                    const Real d = magSqr(mesh.faceCenter[g] - fc);
+                    if (d < bestD) { bestD = d; best = g; }
+                }
+            };
+            scan(candByRank[static_cast<std::size_t>(r)]);
+            if (!unknownCand.empty()) scan(unknownCand);
+
             const Real tol = 1.0e-6*std::max(Real(1), mag(fc));
             if (best < 0 || std::sqrt(bestD) > tol || hasNbr[best])
             {
-                //- Broadcast pack that does not belong to this rank's part of
-                //- the interface (or a duplicate): ignore it.
                 ++nIgnored;
                 continue;
             }
 
             const PetscInt f = best;
-            const Real* q = &rpay[static_cast<std::size_t>(k*payloadEl)];
+            const Real* p = q + 3;
             FacePack pk;
-            pk.tot.rho  = q[0];
-            pk.tot.rhoU = Vec3(q[1], q[2], q[3]);
-            pk.tot.rhoE = q[4];
-            pk.cell.rho  = q[5];
-            pk.cell.rhoU = Vec3(q[6], q[7], q[8]);
-            pk.cell.rhoE = q[9];
-            pk.tan.rho = Vec3(q[10], q[11], q[12]);
-            pk.tan.T   = Vec3(q[13], q[14], q[15]);
-            pk.tan.u0  = Vec3(q[16], q[17], q[18]);
-            pk.tan.u1  = Vec3(q[19], q[20], q[21]);
-            pk.tan.u2  = Vec3(q[22], q[23], q[24]);
-            pk.eta = q[25];
-            pk.nu  = q[26];
+            pk.tot.rho  = p[0];
+            pk.tot.rhoU = Vec3(p[1], p[2], p[3]);
+            pk.tot.rhoE = p[4];
+            pk.cell.rho  = p[5];
+            pk.cell.rhoU = Vec3(p[6], p[7], p[8]);
+            pk.cell.rhoE = p[9];
+            pk.tan.rho = Vec3(p[10], p[11], p[12]);
+            pk.tan.T   = Vec3(p[13], p[14], p[15]);
+            pk.tan.u0  = Vec3(p[16], p[17], p[18]);
+            pk.tan.u1  = Vec3(p[19], p[20], p[21]);
+            pk.tan.u2  = Vec3(p[22], p[23], p[24]);
+            pk.eta = p[25];
+            pk.nu  = p[26];
             nbrPacks[f] = pk;
             hasNbr[f] = 1;
             procRank[f] = r;
@@ -732,45 +830,58 @@ PetscErrorCode Reconstruction::exchangeFactor
         if (mesh.faceKind[f] == FaceKind::processor) procFaces.push_back(f);
     }
 
-    std::vector<Vec3> sendCent;
-    std::vector<Real> sendVal;
-    sendCent.reserve(static_cast<std::size_t>(nf));
-    sendVal.reserve(static_cast<std::size_t>(nf));
-    for (PetscInt f = 0; f < nf; ++f)
+    std::vector<Real> valOfFace(static_cast<std::size_t>(nf), 0.0);
+    std::vector<std::vector<PetscInt>> sendList(static_cast<std::size_t>(nranks));
+    std::vector<PetscInt> unknownSend;
+    for (const PetscInt f : procFaces)
     {
-        if (mesh.faceKind[f] != FaceKind::processor) continue;
         const PetscInt o = mesh.faceOwner[f];
-        if (!mesh.owned(o)) continue;
-        if (mesh.faceNeighbor[f] < 0) continue;
-        sendCent.push_back(mesh.faceCenter[f]);
-        sendVal.push_back(values[o]);
-    }
-
-    const PetscInt nSendFaces = static_cast<PetscInt>(sendCent.size());
-    std::vector<PetscInt> sendCount(static_cast<std::size_t>(nranks), 0);
-    std::vector<PetscInt> recvCount(static_cast<std::size_t>(nranks), 0);
-    for (PetscInt r = 0; r < nranks; ++r)
-    {
-        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
-        sendCount[r] = nSendFaces;
-    }
-
-    std::vector<Real> cent;
-    std::vector<Real> val;
-    cent.reserve(static_cast<std::size_t>(3*nSendFaces*(nranks - 1)));
-    val.reserve(static_cast<std::size_t>(nSendFaces*(nranks - 1)));
-    for (PetscInt r = 0; r < nranks; ++r)
-    {
-        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
-        for (PetscInt i = 0; i < nSendFaces; ++i)
+        if (!mesh.owned(o) || mesh.faceNeighbor[f] < 0 || !hasNbr[f]) continue;
+        valOfFace[f] = values[o];
+        PetscInt r = procRank[f];
+        if (r < 0) r = mesh.cellRemoteRank[mesh.faceNeighbor[f]];
+        if (r >= 0 && r < nranks && r != static_cast<PetscInt>(PetscGlobalRank))
         {
-            cent.push_back(sendCent[i].x);
-            cent.push_back(sendCent[i].y);
-            cent.push_back(sendCent[i].z);
-            val.push_back(sendVal[i]);
+            sendList[static_cast<std::size_t>(r)].push_back(f);
+        }
+        else
+        {
+            unknownSend.push_back(f);
         }
     }
 
+    constexpr PetscInt payloadEl = 4;
+    std::vector<PetscInt> sendCount(static_cast<std::size_t>(nranks), 0);
+    PetscInt nSend = 0;
+    for (PetscInt r = 0; r < nranks; ++r)
+    {
+        if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
+        sendCount[r] =
+            static_cast<PetscInt>(sendList[static_cast<std::size_t>(r)].size()
+                                  + unknownSend.size());
+        nSend += sendCount[r];
+    }
+    std::vector<Real> sendBuf(static_cast<std::size_t>(nSend*payloadEl), 0.0);
+    {
+        PetscInt sPos = 0;
+        auto append = [&](const PetscInt f)
+        {
+            Real* q = &sendBuf[static_cast<std::size_t>(sPos*payloadEl)];
+            q[0] = mesh.faceCenter[f].x;
+            q[1] = mesh.faceCenter[f].y;
+            q[2] = mesh.faceCenter[f].z;
+            q[3] = valOfFace[f];
+            ++sPos;
+        };
+        for (PetscInt r = 0; r < nranks; ++r)
+        {
+            if (r == static_cast<PetscInt>(PetscGlobalRank)) continue;
+            for (const PetscInt f : sendList[static_cast<std::size_t>(r)]) append(f);
+            for (const PetscInt f : unknownSend) append(f);
+        }
+    }
+
+    std::vector<PetscInt> recvCount(static_cast<std::size_t>(nranks), 0);
     PetscCallMPI(MPI_Alltoall
     (
         sendCount.data(), 1, MPIU_INT, recvCount.data(), 1, MPIU_INT,
@@ -788,32 +899,38 @@ PetscErrorCode Reconstruction::exchangeFactor
     PetscInt nRecv = 0;
     for (PetscInt r = 0; r < nranks; ++r) nRecv += recvCount[r];
 
-    const std::vector<PetscInt> sDispC = displs(sendCount, nranks, 3);
-    const std::vector<PetscInt> rDispC = displs(recvCount, nranks, 3);
-    std::vector<PetscInt> sendCountC(static_cast<std::size_t>(nranks), 0);
-    std::vector<PetscInt> recvCountC(static_cast<std::size_t>(nranks), 0);
+    const std::vector<PetscInt> sDisp = displs(sendCount, nranks, payloadEl);
+    const std::vector<PetscInt> rDisp = displs(recvCount, nranks, payloadEl);
+    std::vector<PetscInt> sendCountP(static_cast<std::size_t>(nranks), 0);
+    std::vector<PetscInt> recvCountP(static_cast<std::size_t>(nranks), 0);
     for (PetscInt r = 0; r < nranks; ++r)
     {
-        sendCountC[r] = 3*sendCount[r];
-        recvCountC[r] = 3*recvCount[r];
+        sendCountP[r] = sendCount[r]*payloadEl;
+        recvCountP[r] = recvCount[r]*payloadEl;
     }
-    std::vector<Real> rcent(static_cast<std::size_t>(nRecv*3), 0.0);
+    std::vector<Real> rbuf(static_cast<std::size_t>(nRecv*payloadEl), 0.0);
     PetscCallMPI(MPI_Alltoallv
     (
-        cent.data(), sendCountC.data(), sDispC.data(), MPIU_REAL,
-        rcent.data(), recvCountC.data(), rDispC.data(), MPIU_REAL,
+        sendBuf.data(), sendCountP.data(), sDisp.data(), MPIU_REAL,
+        rbuf.data(), recvCountP.data(), rDisp.data(), MPIU_REAL,
         mesh.comm
     ));
 
-    const std::vector<PetscInt> sDispV = displs(sendCount, nranks, 1);
-    const std::vector<PetscInt> rDispV = displs(recvCount, nranks, 1);
-    std::vector<Real> rval(static_cast<std::size_t>(nRecv), 1.0);
-    PetscCallMPI(MPI_Alltoallv
-    (
-        val.data(), sendCount.data(), sDispV.data(), MPIU_REAL,
-        rval.data(), recvCount.data(), rDispV.data(), MPIU_REAL,
-        mesh.comm
-    ));
+    std::vector<std::vector<PetscInt>> candByRank(static_cast<std::size_t>(nranks));
+    std::vector<PetscInt> unknownCand;
+    for (const PetscInt f : procFaces)
+    {
+        if (!hasNbr[f]) continue;
+        const PetscInt r = procRank[f];
+        if (r >= 0 && r < nranks)
+        {
+            candByRank[static_cast<std::size_t>(r)].push_back(f);
+        }
+        else
+        {
+            unknownCand.push_back(f);
+        }
+    }
 
     PetscInt nMatched = 0;
     PetscInt k = 0;
@@ -821,22 +938,26 @@ PetscErrorCode Reconstruction::exchangeFactor
     {
         for (PetscInt j = 0; j < recvCount[r]; ++j, ++k)
         {
-            const Vec3 fc(rcent[static_cast<std::size_t>(3*k)],
-                          rcent[static_cast<std::size_t>(3*k + 1)],
-                          rcent[static_cast<std::size_t>(3*k + 2)]);
+            const Real* q = &rbuf[static_cast<std::size_t>(k*payloadEl)];
+            const Vec3 fc(q[0], q[1], q[2]);
 
             PetscInt best = -1;
             Real bestD = GREAT_;
-            for (const PetscInt g : procFaces)
+            auto scan = [&](const std::vector<PetscInt>& cand)
             {
-                if (!hasNbr[g]) continue;
-                const Real d = magSqr(mesh.faceCenter[g] - fc);
-                if (d < bestD) { bestD = d; best = g; }
-            }
+                for (const PetscInt g : cand)
+                {
+                    const Real d = magSqr(mesh.faceCenter[g] - fc);
+                    if (d < bestD) { bestD = d; best = g; }
+                }
+            };
+            scan(candByRank[static_cast<std::size_t>(r)]);
+            if (!unknownCand.empty()) scan(unknownCand);
+
             const Real tol = 1.0e-6*std::max(Real(1), mag(fc));
             if (best < 0 || std::sqrt(bestD) > tol) continue;
 
-            (nbrPacks[best].*member) = rval[static_cast<std::size_t>(k)];
+            (nbrPacks[best].*member) = q[3];
             ++nMatched;
         }
     }
@@ -844,8 +965,7 @@ PetscErrorCode Reconstruction::exchangeFactor
     LOG
     (
         2, "[recon] %s exchange: sent=%d received=%d matched=%d",
-        what,
-        static_cast<int>(nSendFaces*(nranks - 1)),
+        what, static_cast<int>(nSend),
         static_cast<int>(nRecv), static_cast<int>(nMatched)
     );
     return PETSC_SUCCESS;

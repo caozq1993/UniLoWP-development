@@ -70,6 +70,8 @@ public:
     //- Cells.
     std::vector<Vec3> cellCenter;
     std::vector<Real> cellVolume;
+    //- sqrt(cellVolume), cached once for the per-parcel geometric tolerance.
+    std::vector<Real> cellLength;
     //- Unique cell vertices, cached once so the per-parcel position sampler
     //- does not rebuild the cell topology on every draw.
     std::vector<std::vector<PetscInt>> cellVertexCache;

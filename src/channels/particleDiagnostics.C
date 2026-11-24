@@ -12,9 +12,45 @@
 //- Read-only apart from compact(), which drops dead parcels.
 namespace wpd
 {
-PetscErrorCode ParticleCloud::moments(std::vector<Cons>& wp) const
+PetscErrorCode ParticleCloud::moments(std::vector<Cons>& wp)
 {
-    wp.assign(mesh->nCells, Cons());
+    //- reweight() already swept the population at the end of the step, so
+    //- its cache is the post-survival, post-source state that this routine
+    //- used to recompute.  The fallback covers initialize() and restart,
+    //- where no reweight has run yet.
+    if (!momentsValid)
+    {
+        momentsCache.assign(mesh->nCells, Cons());
+        cellMass.assign(static_cast<std::size_t>(mesh->nCells), Real(0));
+
+        const std::size_t n = alive.size();
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (!alive[i]) continue;
+            const PetscInt c = cell[i];
+            PetscCheck
+            (
+                c >= 0 && c < mesh->nCells, mesh->comm, PETSC_ERR_PLIB,
+                "moment: particle in invalid cell"
+            );
+
+            const Real rhoContribution = mass[i]/mesh->cellVolume[c];
+            const Vec3 v(vx[i], vy[i], vz[i]);              // parcel velocity
+            momentsCache[c].rho  += rhoContribution;        // rho^p
+            momentsCache[c].rhoU += rhoContribution*activeVector(v, mesh->dim);
+            momentsCache[c].rhoE += rhoContribution*(0.5*magSqr(v) + ei[i]);
+            cellMass[c] += mass[i];                         // same order as reconcile
+        }
+        momentsValid = true;
+    }
+
+    wp = momentsCache;
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode ParticleCloud::refreshLiveMass()
+{
+    cellMass.assign(static_cast<std::size_t>(mesh->nCells), Real(0));
 
     const std::size_t n = alive.size();
     for (std::size_t i = 0; i < n; ++i)
@@ -24,14 +60,9 @@ PetscErrorCode ParticleCloud::moments(std::vector<Cons>& wp) const
         PetscCheck
         (
             c >= 0 && c < mesh->nCells, mesh->comm, PETSC_ERR_PLIB,
-            "moment: particle in invalid cell"
+            "refreshLiveMass: particle in invalid cell"
         );
-
-        const Real rhoContribution = mass[i]/mesh->cellVolume[c];
-        const Vec3 v(vx[i], vy[i], vz[i]);              // parcel velocity
-        wp[c].rho  += rhoContribution;                  // rho^p
-        wp[c].rhoU += rhoContribution*activeVector(v, mesh->dim); // solved components only
-        wp[c].rhoE += rhoContribution*(0.5*magSqr(v) + ei[i]);    // includes 0.5 v_z^2
+        cellMass[c] += mass[i];
     }
 
     return PETSC_SUCCESS;

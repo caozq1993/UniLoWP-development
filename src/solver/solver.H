@@ -84,6 +84,14 @@ public:
         return ledger.waveTotal() + ledger.particleTotal();
     }
 
+    //- Same, for the total-energy channel.  With both channels metered the
+    //- discrete conservation identity sum(rhoE V) + boundary outflow = const
+    //- is an exact statement, so the B4 energy audit becomes a real test.
+    Real boundaryEnergyOut() const
+    {
+        return ledger.waveEnergyTotal() + ledger.particleEnergyTotal();
+    }
+
     //- B4: envelope-clamp activity of the primitive context (rank-local).
     PetscInt clampedTemperature() const { return derived.clampedTemperature(); }
     PetscInt clampedVelocity() const { return derived.clampedVelocity(); }
@@ -95,6 +103,13 @@ public:
     PetscInt posLimitedCells() const { return wave.posCellSteps(); }
     PetscInt posLimitedFaces() const { return wave.posFaceSteps(); }
     PetscInt positivityFallbacks() const { return nPosFallback; }
+
+    //- B4: diagnostic count of cell visits whose specific total energy
+    //- exceeds the shock-free vacuum-expansion envelope, and the largest
+    //- ratio seen.  Not an admissibility test: a moving shock does work and
+    //- is allowed to exceed it.
+    PetscInt envelopeExceeded() const { return nEnvelopeOver; }
+    Real envelopeMaxRatio() const { return envRatioMax; }
 
     bool isResolvable(const PetscInt c) const
     {
@@ -168,6 +183,8 @@ private:
     //- Cells whose Eq.(51) update stayed non-realizable even after the B4
     //- positivity limiter and were replaced by their particle moments.
     PetscInt nPosFallback = 0;
+    PetscInt nEnvelopeOver = 0;
+    Real     envRatioMax = 0;
     Real     vacLedgerMass = 0;
     Real     vacLedgerEnergy = 0;
 

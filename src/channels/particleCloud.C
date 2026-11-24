@@ -109,16 +109,12 @@ PetscErrorCode ParticleCloud::evolve
     nDiffuseHits = 0;
     nVacuumEscape = 0;
     pSymImpulse = 0;
-    if (patchHits.size() != mesh->patches.size())
-    {
-        patchHits.assign(mesh->patches.size(), 0);
-    }
-    std::fill(patchHits.begin(), patchHits.end(), 0);
     outbox.clear();
     nMigratedOut = 0;
     nMigratedIn = 0;
 
     const PetscInt n0 = static_cast<PetscInt>(alive.size());
+    const std::uint64_t streamBase = stepStreamSeed(props->seed, step, 1);
     for (PetscInt ip = 0; ip < n0; ++ip)
     {
         if (!alive[ip]) continue;
@@ -130,7 +126,11 @@ PetscErrorCode ParticleCloud::evolve
             static_cast<int>(ip), static_cast<int>(c)
         );
 
-        PetscCall(fly(ip, dt, step));
+        //- Deferred reconcile surplus: only parcels that existed before the
+        //- inflow injection (ip < nScale) are rescaled.
+        if (ip < nScale) mass[ip] *= massScale[c];
+
+        PetscCall(fly(ip, dt, streamBase));
     }
 
     LOG
@@ -143,33 +143,6 @@ PetscErrorCode ParticleCloud::evolve
         static_cast<int>(nVacuumEscape), static_cast<double>(pSymImpulse)
     );
 
-    if (step <= 1)
-    {
-        PetscInt lh = 0, lx = 0;
-        for (const PetscInt hitCount : patchHits)
-        {
-            lh += hitCount;
-            lx = std::max(lx, hitCount);
-        }
-        PetscInt red[5] = {lh, nDiffuseHits, nSymHits, nVacuumEscape, 0};
-        PetscCallMPI
-        (
-            MPI_Allreduce(MPI_IN_PLACE, red, 4, MPIU_INT, MPI_SUM, mesh->comm)
-        );
-        PetscCallMPI
-        (
-            MPI_Allreduce(&lx, &red[4], 1, MPIU_INT, MPI_MAX, mesh->comm)
-        );
-        LOG
-        (
-            0, "[g2] boundary crossings (global): total=%d "
-            "diffuse=%d specular=%d escape=%d maxLocal=%d nPatches=%d",
-            static_cast<int>(red[0]), static_cast<int>(red[1]),
-            static_cast<int>(red[2]), static_cast<int>(red[3]),
-            static_cast<int>(red[4]),
-            static_cast<int>(mesh->patches.size())
-        );
-    }
     return PETSC_SUCCESS;
 }
 
@@ -190,6 +163,16 @@ PetscErrorCode ParticleCloud::applySurvival
     nAbsorbed = 0;
     PetscInt candidates = 0, survived = 0;
     Real absorbedMass = 0, survivedMass = 0, rMin = 1, rMax = 0;
+
+    //- nu is frozen within the step, so the survival probability depends on
+    //- the terminal cell only: one exp per cell instead of one per parcel.
+    const std::uint64_t streamBase = stepStreamSeed(props->seed, step, 2);
+    std::vector<Real> survive(static_cast<std::size_t>(mesh->nCells), Real(1));
+    for (PetscInt c = 0; c < mesh->nCells; ++c)
+    {
+        if (mesh->owned(c)) survive[c] = std::exp(-dt*nu[c]);
+    }
+
     for (PetscInt ip = 0; ip < static_cast<PetscInt>(alive.size()); ++ip)
     {
         if (!alive[ip]) continue;
@@ -208,16 +191,20 @@ PetscErrorCode ParticleCloud::applySurvival
             "applySurvival: invalid collision rate %.6e in cell %d",
             static_cast<double>(rate), static_cast<int>(c)
         );
-        const Real r = std::exp(-dt*rate);
+        const Real r = survive[c];
         rMin = std::min(rMin, r);
         rMax = std::max(rMax, r);
         ++candidates;
 
-        Rng rng
-        (
-            cellStreamSeed(stepStreamSeed(props->seed, step, 2), RNGKey[ip])
-        );
-        if (r >= 1.0 || rng.uniform01() < r)
+        if (r >= 1.0)
+        {
+            ++survived;
+            survivedMass += mass[ip];
+            continue;
+        }
+
+        Rng rng(cellStreamSeed(streamBase, RNGKey[ip]));
+        if (rng.uniform01() < r)
         {
             ++survived;
             survivedMass += mass[ip];
@@ -231,34 +218,37 @@ PetscErrorCode ParticleCloud::applySurvival
         }
     }
 
-    PetscInt counts[3] = {candidates, survived, nAbsorbed};
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, counts, 3, MPIU_INT, MPI_SUM, mesh->comm
-    ));
-    Real masses[2] = {survivedMass, absorbedMass};
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, masses, 2, MPIU_REAL, MPI_SUM, mesh->comm
-    ));
-    Real rBounds[2] = {rMin, rMax};
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, rBounds, 1, MPIU_REAL, MPI_MIN, mesh->comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, rBounds + 1, 1, MPIU_REAL, MPI_MAX, mesh->comm
-    ));
-    LOG
-    (
-        2, "[particles] survival Eq.(74): step=%d candidates=%d survived=%d "
-        "absorbed=%d massSurvived=%.6e massAbsorbed=%.6e r=[%.4e,%.4e]",
-        static_cast<int>(step), static_cast<int>(counts[0]),
-        static_cast<int>(counts[1]), static_cast<int>(counts[2]),
-        static_cast<double>(masses[0]), static_cast<double>(masses[1]),
-        static_cast<double>(rBounds[0]), static_cast<double>(rBounds[1])
-    );
+    if (debugLevel() >= 2)
+    {
+        PetscInt counts[3] = {candidates, survived, nAbsorbed};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, counts, 3, MPIU_INT, MPI_SUM, mesh->comm
+        ));
+        Real masses[2] = {survivedMass, absorbedMass};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, masses, 2, MPIU_REAL, MPI_SUM, mesh->comm
+        ));
+        Real rBounds[2] = {rMin, rMax};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, rBounds, 1, MPIU_REAL, MPI_MIN, mesh->comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, rBounds + 1, 1, MPIU_REAL, MPI_MAX, mesh->comm
+        ));
+        LOG
+        (
+            2, "[particles] survival Eq.(74): step=%d candidates=%d survived=%d "
+            "absorbed=%d massSurvived=%.6e massAbsorbed=%.6e r=[%.4e,%.4e]",
+            static_cast<int>(step), static_cast<int>(counts[0]),
+            static_cast<int>(counts[1]), static_cast<int>(counts[2]),
+            static_cast<double>(masses[0]), static_cast<double>(masses[1]),
+            static_cast<double>(rBounds[0]), static_cast<double>(rBounds[1])
+        );
+    }
     return PETSC_SUCCESS;
 }
 

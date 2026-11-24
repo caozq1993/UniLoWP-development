@@ -140,6 +140,31 @@ inline PetscInt faceIdentity(const Vec3& centroid)
             static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
 }
 
+//- Full-width face identity.  The 32-bit faceIdentity() is fine for a
+//- per-face lookup in one rank, but a rank-boundary exchange compares ids
+//- across ranks, where a collision would route a parcel to a wrong face, so
+//- the exchange uses all 64 bits.
+inline std::uint64_t faceIdentity64(const Vec3& centroid)
+{
+    const Real qm = identityQuantum();
+    std::uint64_t hashValue = 1469598103934665603ull;
+    for (int d = 0; d < 3; ++d)
+    {
+        const Real c = (d == 0) ? centroid.x
+                     : ((d == 1) ? centroid.y : centroid.z);
+        const std::int64_t q = static_cast<std::int64_t>
+        (
+            std::llround(static_cast<double>(c)/static_cast<double>(qm))
+        );
+        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
+            static_cast<std::uint32_t>(static_cast<std::uint64_t>(q))));
+        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
+            static_cast<std::uint32_t>(
+                static_cast<std::uint64_t>(q) >> 32)));
+    }
+    return hashValue ^ (hashValue >> 32);
+}
+
 inline std::uint64_t stepStreamSeed
 (
     const PetscInt      seed,

@@ -90,6 +90,13 @@ private:
         std::vector<Real> wallCorrEnergy;
         std::vector<Real> wallRhoF;
         std::vector<Real> wallTF;
+        //- Tier 0 wall diagnostics: tangential-velocity and temperature
+        //- normal derivatives built from the imposed ghost and from the
+        //- one-sided gas-side face state.
+        std::vector<Real> wallDutDnGhost;
+        std::vector<Real> wallDutDnGas;
+        std::vector<Real> wallDTdnGhost;
+        std::vector<Real> wallDTdnGas;
         //- Flux bookkeeping of the wave pass.
         std::vector<Real> fm;
         std::vector<Real> fe;

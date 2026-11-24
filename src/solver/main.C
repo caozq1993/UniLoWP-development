@@ -305,11 +305,40 @@ int main(int argc, char** argv)
             0, "[main] envelope clamps: T=%d |U|=%d (cell visits)",
             static_cast<int>(cl[0]), static_cast<int>(cl[1])
         );
-        //- B4 conservation audit.  Mass is fully metered: the wave and
-        //- parcel boundary ledgers plus the vacuum-projection ledger.  The
-        //- residual is therefore a genuine defect of the discrete update.
-        //- (Energy at a boundary is not metered, so it is reported only.)
+        //- Diagnostic only: the vacuum-expansion envelope assumes a shock-free
+        //- isentropic expansion, so a moving shock (startup blast) legitimately
+        //- exceeds it.  Runaway energy creation is measured by the audit below.
+        PetscInt envN = solver.envelopeExceeded();
+        Real envMax = solver.envelopeMaxRatio();
+        PetscCallMPI
+        (
+            MPI_Allreduce
+            (
+                MPI_IN_PLACE, &envN, 1, MPIU_INT, MPI_SUM,
+                PETSC_COMM_WORLD
+            )
+        );
+        PetscCallMPI
+        (
+            MPI_Allreduce
+            (
+                MPI_IN_PLACE, &envMax, 1, MPIU_REAL, MPI_MAX,
+                PETSC_COMM_WORLD
+            )
+        );
+        LOG
+        (
+            0, "[main] energy envelope: %d cell visits above the shock-free "
+            "vacuum-expansion bound (max ratio %.3f); a moving shock exceeds "
+            "it and is not an error",
+            static_cast<int>(envN), static_cast<double>(envMax)
+        );
+        //- B4 conservation audit.  Both channels are metered at the
+        //- boundary (wave + parcel mass and energy) as is the vacuum
+        //- projection, so the residual is a genuine defect of the discrete
+        //- update in BOTH budgets.
         Real boundOut = solver.boundaryMassOut();
+        Real boundEnergyOut = solver.boundaryEnergyOut();
         PetscCallMPI
         (
             MPI_Allreduce
@@ -318,11 +347,20 @@ int main(int argc, char** argv)
                 PETSC_COMM_WORLD
             )
         );
+        PetscCallMPI
+        (
+            MPI_Allreduce
+            (
+                MPI_IN_PLACE, &boundEnergyOut, 1, MPIU_REAL, MPI_SUM,
+                PETSC_COMM_WORLD
+            )
+        );
         const Real defectM = (book.mass - mass0) + vac[0] + boundOut;
-        const Real defectE = (book.energy - energy0) + vac[1];
+        const Real defectE = (book.energy - energy0) + vac[1] + boundEnergyOut;
         const Real scaleM = std::max(Real(1.0), std::fabs(mass0));
         const Real scaleE = std::max(Real(1.0), std::fabs(energy0));
         const bool massOk = std::fabs(defectM) <= props.defectTol*scaleM;
+        const bool energyOk = std::fabs(defectE) <= props.defectTol*scaleE;
         LOG
         (
             0, "[main] defect audit: mass=%.6e (rel %.3e) energy=%.6e "
@@ -332,7 +370,7 @@ int main(int argc, char** argv)
             static_cast<double>(defectE),
             static_cast<double>(defectE/scaleE),
             static_cast<double>(props.defectTol),
-            massOk ? "PASS" : "FAIL"
+            (massOk && energyOk) ? "PASS" : "FAIL"
         );
         if (!massOk)
         {
@@ -343,6 +381,18 @@ int main(int argc, char** argv)
                 static_cast<double>(defectM),
                 static_cast<double>(props.defectTol),
                 static_cast<double>(boundOut), static_cast<double>(vac[0])
+            );
+        }
+        if (!energyOk)
+        {
+            WARN
+            (
+                "energy defect %.6e exceeds defectTol=%.1e x initial "
+                "energy; boundary out=%.6e vacuum ledger=%.6e",
+                static_cast<double>(defectE),
+                static_cast<double>(props.defectTol),
+                static_cast<double>(boundEnergyOut),
+                static_cast<double>(vac[1])
             );
         }
     }

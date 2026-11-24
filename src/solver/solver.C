@@ -2,7 +2,6 @@
 
 #include "config/initFields.H"
 #include "core/logging.H"
-#include "core/trace.H"
 
 #include <algorithm>
 #include <cmath>
@@ -197,19 +196,59 @@ PetscErrorCode Solver::setInitialState()
         PetscInt nOwned = 0;
         for (PetscInt c = 0; c < mesh.nCells; ++c)
         {
-            if (!regionContains(region, mesh.cellCenter[c], nd)) continue;
-            if (mesh.owned(c)) ++nOwned;
+            const Vec3 xc = mesh.cellCenter[c];
+
+            //- A blended region fades in over `blend` metres across its face
+            //- instead of overwriting the previous state in one cell; a hard
+            //- region keeps the inclusive containment test.
+            Real weight = 1.0;
+            if (region.blend > 0.0)
+            {
+                const Real d = regionBlendDistance(region, xc, nd);
+                const Real wTanh = 0.5*(1.0 + std::tanh(d/region.blend));
+                if (!covered[c])
+                {
+                    //- Nothing to blend into yet: this cell is the base state.
+                    if (wTanh <= 0.5) continue;
+                }
+                else
+                {
+                    weight = wTanh;
+                    if (weight <= 1.0e-6) continue;
+                }
+            }
+            else if (!regionContains(region, xc, nd))
+            {
+                continue;
+            }
 
             const Vec3 U = region.hasU ? region.U : Vec3(0, 0, 0);
 
-            Cons w;
-            w.rho  = region.rho;
-            w.rhoU = region.rho*U;
-            w.rhoE = 0.5*region.rho*(magSqr(U) + nDOF*Rgas*region.T);
+            Cons wNew;
+            wNew.rho  = region.rho;
+            wNew.rhoU = region.rho*U;
+            wNew.rhoE = 0.5*region.rho*(magSqr(U) + nDOF*Rgas*region.T);
 
-            state.total[c]     = w;
-            state.wave[c]    = w;
-            covered[c] = 1;
+            Cons& wc = state.total[c];
+            if (weight < 1.0)
+            {
+                const Real o = 1.0 - weight;
+                wc.rho    = weight*wNew.rho    + o*wc.rho;
+                wc.rhoU.x = weight*wNew.rhoU.x + o*wc.rhoU.x;
+                wc.rhoU.y = weight*wNew.rhoU.y + o*wc.rhoU.y;
+                wc.rhoU.z = weight*wNew.rhoU.z + o*wc.rhoU.z;
+                wc.rhoE   = weight*wNew.rhoE   + o*wc.rhoE;
+            }
+            else
+            {
+                wc = wNew;
+            }
+            state.wave[c] = wc;
+            if (weight > 0.5)
+            {
+                covered[c] = 1;
+                if (mesh.owned(c)) ++nOwned;
+            }
         }
 
         PetscInt nGlobal = 0;
@@ -266,7 +305,6 @@ PetscErrorCode Solver::updateParticleMoments()
 PetscErrorCode Solver::updateTotalState()
 {
     PetscInt nZero = 0;
-    WPD_TRACE(step, "updateTotalState:enter");
 
     //- Physical total-enthalpy bound of an admissible state of this case:
     //- 2 enthalpyTotalMax for a shock, and
@@ -278,7 +316,7 @@ PetscErrorCode Solver::updateTotalState()
     {
         Cons& w = state.total[c];
 
-        if (!finiteConserved(w) && wpd::traceEnabled())
+        if (!finiteConserved(w))
         {
             std::fprintf
             (
@@ -346,56 +384,39 @@ PetscErrorCode Solver::updateTotalState()
             );
         }
 
-        //- A finite-density cell must stay inside the total-enthalpy envelope
-        //- set by the boundary data,
-        //- enthalpyTotal = (rhoE + p)/rho.  A rarefaction into vacuum
-        //- converts internal energy into directed motion up to
-        //- u_vac = 2 c0/(gamma-1), so the physical bound is
-        //- max(2, 2/(gamma-1)) enthalpyTotalMax, not
-        //- 2 enthalpyTotalMax.  The smaller factor 2
-        //- absorbs the O(1/sqrt(N_parcel)) noise of U (~2.5 %) and the
-        //- first-order splitting error.
+        //- Shock-free vacuum-expansion envelope, energyTotal = rhoE/rho.
+        //- A rarefaction into vacuum converts internal energy into directed
+        //- motion up to u_vac = 2 c0/(gamma-1), so the specific total energy
+        //- of a gas that started at the boundary stagnation enthalpy is at
+        //- most 2/(gamma-1) h_t,max.
         //
-        //- The total-enthalpy envelope is a continuum invariant: it is
-        //- enforced only in continuum-resolved cells, flagged by the
-        //- *cell-level* wave share A0_c = 1 - e^{-eta_c}.  In a
-        //- free-molecular cell (A0_c -> 0) the Maxwellian tail is a beam and
-        //- its second moment is not bounded by the continuum enthalpyTotal.
-        //- The P/U mass ratio is deliberately not used: it is a residual
-        //- that the split drift itself can pollute.
+        //- This is NOT an admissibility condition.  The bound assumes the gas
+        //- is only ever expanded isentropically from the boundary data.  A
+        //- shock that MOVES into the ambient does work on it, so the total
+        //- enthalpy behind it is not bounded by the reservoir value: for this
+        //- case's initial jump (6700 Pa against 0.96 Pa) the exact Riemann
+        //- solution reaches 3.9 h_t,max, above the 3 h_t,max envelope.  The
+        //- startup of any case initialised with a pressure discontinuity is
+        //- therefore a moving blast, and a hard cap on it rejects admissible
+        //- states.  Real, runaway energy creation is caught exactly by the
+        //- B4 conservation audit (boundary-metered), so this is kept as a
+        //- diagnostic counter only.
         {
-            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
-            const Real p = (gas.gamma() - 1.0)*eInt;
-            const Real enthalpyTotal = (w.rhoE + p)/w.rho;
-            if (enthalpyTotal > enthalpyTotalStateBound
-                && derived.continuumResolved(c))
+            const Real energyTotal = w.rhoE/w.rho;
+            if (derived.continuumResolved(c))
             {
-                PetscCheck
-                (
-                    false, mesh.comm, PETSC_ERR_FP,
-                    "[solver] updateTotalState: step %d cell %d is resolvable "
-                    "but enthalpyTotal=%.6e exceeds the vacuum-expansion "
-                    "enthalpy bound "
-                    "%.6e (enthalpyTotalMax=%.6e, T=%.6e, |u|=%.6e)",
-                    static_cast<int>(step), static_cast<int>(c),
-                    static_cast<double>(enthalpyTotal),
-                    static_cast<double>(enthalpyTotalStateBound),
-                    static_cast<double>(envelope.enthalpyTotalMax),
-                    static_cast<double>(2.0*eInt
-                        /(static_cast<Real>(gas.nDOF)*w.rho*gas.R)),
-                    static_cast<double>(std::sqrt(magSqr(w.rhoU))/w.rho)
-                );
+                const Real ratio = energyTotal/enthalpyTotalStateBound;
+                if (ratio > 1.0) ++nEnvelopeOver;
+                envRatioMax = std::max(envRatioMax, ratio);
             }
         }
     }
 
     PetscInt red = nZero;
-    WPD_TRACE(step, "updateTotalState:loop");
     PetscCallMPI
     (
         MPI_Allreduce(MPI_IN_PLACE, &red, 1, MPIU_INT, MPI_SUM, mesh.comm)
     );
-    WPD_TRACE(step, "updateTotalState:reduceInt");
     if (red > 0)
     {
         LOG
@@ -464,23 +485,26 @@ PetscErrorCode Solver::updateSourceFactor(const Real dt)
     }
     derived.prevDt = dt;
 
-    if (!(aLo < GREAT_)) { aLo = aHi = 0; }
-    Real lo = aLo, hi = (aHi > -GREAT_) ? aHi : aLo;
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &lo, 1, MPIU_REAL, MPIU_MIN, mesh.comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &hi, 1, MPIU_REAL, MPIU_MAX, mesh.comm
-    ));
+    if (debugLevel() >= 2)
+    {
+        if (!(aLo < GREAT_)) { aLo = aHi = 0; }
+        Real lo = aLo, hi = (aHi > -GREAT_) ? aHi : aLo;
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &lo, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &hi, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
 
-    LOG
-    (
-        2, "[wpd] particle source alpha Eq.(66): range [%.6e, %.6e] "
-        "live cells=%d", static_cast<double>(lo), static_cast<double>(hi),
-        static_cast<int>(nLive)
-    );
+        LOG
+        (
+            2, "[wpd] particle source alpha Eq.(66): range [%.6e, %.6e] "
+            "live cells=%d", static_cast<double>(lo), static_cast<double>(hi),
+            static_cast<int>(nLive)
+        );
+    }
     return PETSC_SUCCESS;
 }
 
@@ -524,28 +548,31 @@ PetscErrorCode Solver::computeRelaxationTarget()
         derived.target[c] = t;
     }
 
-    if (!(qLo < GREAT_)) qLo = qHi = 0;
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &qLo, 1, MPIU_REAL, MPI_MIN, mesh.comm
-    ));
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &qHi, 1, MPIU_REAL, MPI_MAX, mesh.comm
-    ));
-    PetscInt nQGlobal = 0;
-    PetscCallMPI(MPI_Allreduce
-    (
-        &nWithQ, &nQGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
-    ));
+    if (debugLevel() >= 2)
+    {
+        if (!(qLo < GREAT_)) qLo = qHi = 0;
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &qLo, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &qHi, 1, MPIU_REAL, MPI_MAX, mesh.comm
+        ));
+        PetscInt nQGlobal = 0;
+        PetscCallMPI(MPI_Allreduce
+        (
+            &nWithQ, &nQGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
+        ));
 
-    LOG
-    (
-        2, "[wpd] relaxation target G Eq.(4): cells with q=%d, "
-        "|q| range [%.3e, %.3e], Pr=%.3f",
-        static_cast<int>(nQGlobal), static_cast<double>(qLo),
-        static_cast<double>(qHi), static_cast<double>(gas.Pr)
-    );
+        LOG
+        (
+            2, "[wpd] relaxation target G Eq.(4): cells with q=%d, "
+            "|q| range [%.3e, %.3e], Pr=%.3f",
+            static_cast<int>(nQGlobal), static_cast<double>(qLo),
+            static_cast<double>(qHi), static_cast<double>(gas.Pr)
+        );
+    }
     return PETSC_SUCCESS;
 }
 
@@ -567,15 +594,15 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
     const PetscInt nc = mesh.nCells;
 
     PetscCall(derived.updateStepContext(state, step, time));
-    WPD_TRACE(step, "computeDeltaT:updateStepContext");
-    PetscCall(updateTotalState());
-    WPD_TRACE(step, "computeDeltaT:updateTotalState");
-    PetscCall(writeFields());
-    WPD_TRACE(step, "computeDeltaT:writeFields");
-    //- Primitives and the Eq.(50) face-rate sum, built once here and reused
-    //- by evolution (updateNu + computeHorizon) on the same state.
+    //- The cell-level wave share A0 = 1 - exp(-eta) used by the envelope
+    //- check must belong to the state being checked.  Build primitives,
+    //- nu and eta/A0 on the current total state BEFORE the admissibility
+    //- test, so the test cannot run on the previous step's A0.
     PetscCall(derived.computeKineticContext(state));
-    WPD_TRACE(step, "computeDeltaT:computeKineticContext");
+    PetscCall(derived.updateNu(state));
+    PetscCall(derived.computeHorizon(state));
+    PetscCall(updateTotalState());
+    PetscCall(writeFields());
 
     PetscInt nActive = 0;
     Real rateInvMax = 0;
@@ -612,7 +639,6 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
     }
 
     Real gRateInv = rateInvMax;
-    WPD_TRACE(step, "computeDeltaT:cflLoop");
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, &gRateInv, 1, MPIU_REAL, MPIU_MAX, mesh.comm
@@ -671,7 +697,6 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
             parcelLimited = true;
         }
     }
-    WPD_TRACE(step, "computeDeltaT:done");
 
     PetscCheck
     (
@@ -710,7 +735,7 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
             {
                 LOG
                 (
-                    1, "[cfl] step=%d dt=%.6e limited by the parcel CFL "
+                    2, "[cfl] step=%d dt=%.6e limited by the parcel CFL "
                     "(lenCellMin=%.4e uEnv=%.4e)",
                     static_cast<int>(step), static_cast<double>(dt),
                     static_cast<double>(lenCellMin),
@@ -725,7 +750,7 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
             const Real enthalpyTotal = (w.rhoE + (gas.gamma() - 1.0)*eInt)/w.rho;
             LOG_ANY
             (
-                1, "[cfl] step=%d dt=%.6e limited by cell %d (rank %d) "
+                2, "[cfl] step=%d dt=%.6e limited by cell %d (rank %d) "
                 "centre=(%.4e,%.4e,%.4e) |u|+a=%.4e T=%.4e A0=%.4e "
                 "enthalpyTotal/enthalpyTotalMax=%.3f",
                 static_cast<int>(step), static_cast<double>(dt),
@@ -825,31 +850,24 @@ PetscErrorCode Solver::evolution(const Real dt)
     );
 
     PetscCall(prepareStep(dt));
-    WPD_TRACE(step, "evolution:prepareStep");
 
     PetscCall(particles.advance(dt, step, recon.procRank));
-    WPD_TRACE(step, "evolution:particles.advance");
 
     //- Stage 3: Eq.(57)-(59) wave flux; Eq.(51) conservative update with
     //- F_W + F_P.
     PetscCall(wave.computeFlux(dt, step, time));
-    WPD_TRACE(step, "evolution:wave.computeFlux");
     PetscCall(applyIncrement());
-    WPD_TRACE(step, "evolution:applyIncrement");
 
     PetscCall(recordStepMinimum());
-    WPD_TRACE(step, "evolution:recordStepMinimum");
 
     //- Stage 5: Eq.(72),(80): U_P from the particle moments, U_W = U - U_P.
     PetscCall(finishStep());
-    WPD_TRACE(step, "evolution:finishStep");
 
     time += dt;
     ++step;
 
     //- Stage 6: steady-window average of the new state.
     PetscCall(accumulateSteadyWindow(dt));
-    WPD_TRACE(step, "evolution:accumulateSteadyWindow");
 
     LOG
     (
@@ -866,41 +884,38 @@ PetscErrorCode Solver::prepareStep(const Real dt)
     //- Fig. 3, entry: the start-of-step total state supplies the relaxation
     //- target, the collision rate and the local horizon for BOTH channels.
     PetscCall(fields.refresh(state.total));
-    WPD_TRACE(step, "prepareStep:fields.refresh");
 
     if (!props.adjustTimeStep)
     {
         PetscCall(derived.updateStepContext(state, step, time));
-        WPD_TRACE(step, "prepareStep:updateStepContext");
     }
 
     PetscCall(updateTotalState());
-    WPD_TRACE(step, "prepareStep:updateTotalState");
-    //- Primitives and rate sums: computeDeltaT already built them for this
-    //- exact state, so reuse them; otherwise (fixed step) build them here.
-    if (!derived.valid()) PetscCall(derived.computeKineticContext(state));
-    PetscCall(derived.updateNu(state));//- collision frequency per cell
-    WPD_TRACE(step, "prepareStep:updateNu");
+    //- Primitives, collision rate and horizon: computeDeltaT built all three
+    //- for this exact total state (updateTotalState only checks it), so they
+    //- are reused; with a fixed step (no computeDeltaT call) build them here.
+    const PetscBool fresh = derived.valid();
+    if (!fresh) PetscCall(derived.computeKineticContext(state));
+    if (!fresh)
+    {
+        PetscCall(derived.updateNu(state));//- collision frequency per cell
 
-    //- Eq.(50),(60): local horizon T_c, eta_c, A0/A1 from the start state.
-    PetscCall(derived.computeHorizon(state));
-    WPD_TRACE(step, "prepareStep:computeHorizon");
+        //- Eq.(50),(60): local horizon T_c, eta_c, A0/A1 from the start
+        //- state.
+        PetscCall(derived.computeHorizon(state));
+    }
     //- Per-cell parcel mass and live-count target need eta, so they follow.
     PetscCall(derived.computeParcelResolution(state));
-    WPD_TRACE(step, "prepareStep:computeParcelResolution");
 
     //- Eq.(64): the van Leer face increments and the tangential slopes that
     //- feed the NS part of the wave flux.
     PetscCall(recon.update(state.total, &derived.eta, &derived.nu));
-    WPD_TRACE(step, "prepareStep:recon.update");
 
     //- Eq.(66): alpha_i = max(0, 1 - D_t T_i) for the source state.
     PetscCall(updateSourceFactor(dt));
-    WPD_TRACE(step, "prepareStep:updateSourceFactor");
 
     //- Eq.(4): the single relaxation target G (rho, U, T, q) of every cell.
     PetscCall(computeRelaxationTarget());
-    WPD_TRACE(step, "prepareStep:computeRelaxationTarget");
 
     return PETSC_SUCCESS;
 }
@@ -951,13 +966,11 @@ PetscErrorCode Solver::applyIncrement()
     //- particle moments and the discarded mass/energy is booked.
     PetscInt nEmptied = 0;
     PetscInt nVacStep = 0;
-    WPD_TRACE(step, "applyIncrement:enter");
 
     //- P^{n+1}: the parcel estimate after this step's transport, survival
     //- and source.  Refreshed here so that diagnostics and any vacuum floor
     //- see the same particle state that finishStep will store.
     PetscCall(updateParticleMoments());
-    WPD_TRACE(step, "applyIncrement:moments");
 
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
@@ -1037,7 +1050,6 @@ PetscErrorCode Solver::applyIncrement()
     nVacuumProjection += nVacStep;
 
     Real lo[4] = {maxDrho, maxDrhoU, maxDrhoE, GREAT_};
-    WPD_TRACE(step, "applyIncrement:cells");
     minRho = GREAT_;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
@@ -1065,7 +1077,6 @@ PetscErrorCode Solver::applyIncrement()
     (
         MPI_IN_PLACE, &nEmptiedAll, 1, MPIU_INT, MPI_SUM, mesh.comm
     ));
-    WPD_TRACE(step, "applyIncrement:reduce");
 
     lastDrho   = lo[0];
     lastDrhoU  = lo[1];
@@ -1099,7 +1110,6 @@ PetscErrorCode Solver::updateWaveState()
 PetscErrorCode Solver::writeFields()
 {
     PetscCall(fields.commit(state.total));
-    WPD_TRACE(step, "writeFields:commit");
     return PETSC_SUCCESS;
 }
 
@@ -1131,7 +1141,6 @@ PetscErrorCode Solver::report(const char* tag)
 {
     Totals book, waveT, part;
     Real rhoMin = 0, rhoMax = 0, Tmax = 0, umax = 0;
-    WPD_TRACE(step, "report:enter");
 
     //- The ledgers, the extrema and the bc budget only feed debug-level-2
     //- lines, so their reductions are skipped when those cannot print.
@@ -1178,7 +1187,6 @@ PetscErrorCode Solver::report(const char* tag)
     }
 
     PetscInt nPar = cloud.count();
-    WPD_TRACE(step, "report:counts");
     PetscInt nColl = cloud.nAbsorbed, nEsc = cloud.nSymHits;
     PetscCallMPI(MPI_Allreduce
     (
@@ -1279,9 +1287,7 @@ PetscErrorCode Solver::report(const char* tag)
 
 PetscErrorCode Solver::writeState(const std::string& filename)
 {
-    WPD_TRACE(step, "writeState:enter");
     PetscCall(writer.writeSnapshot(filename, state.total, wave.wallDiag));
-    WPD_TRACE(step, "writeState:snapshot");
 
     if (props.steadyAverage && meanW > 0
         && time >= props.steadyAverageEnd*(1.0 - 1.0e-12))
@@ -1323,6 +1329,9 @@ PetscErrorCode Solver::readRestart(const std::string& filename)
 
     //- WPD: rebuild the horizon weights from the restored state.  The stored
     //- wave book is superseded by the residual wave = tot - wp of Eq.(80).
+    //- The restart bypasses addParticle(), so the empty-cloud cache from
+    //- initialize() must be dropped before the moments are recomputed.
+    cloud.invalidateMoments();
     PetscCall(updateParticleMoments());
     PetscCall(derived.updateStepContext(state, step, time));
     PetscCall(derived.updateNu(state));

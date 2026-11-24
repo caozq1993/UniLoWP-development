@@ -48,6 +48,10 @@ void WallProps::accumulate(Data& a, const Data& d, Real w)
     a.tauPart += w*d.tauPart;
     a.q     += w*d.q;        a.qWave     += w*d.qWave;
     a.qPart += w*d.qPart;
+    a.qWaveThr += w*d.qWaveThr;   a.qCorr   += w*d.qCorr;
+    a.qCross   += w*d.qCross;     a.qThrottle += w*d.qThrottle;
+    a.dutDnGhost += w*d.dutDnGhost; a.dutDnGas += w*d.dutDnGas;
+    a.dTdnGhost += w*d.dTdnGhost; a.dTdnGas += w*d.dTdnGas;
     a.Tw    += w*d.Tw;
     a.Tghost += w*d.Tghost;  a.rhoGhost  += w*d.rhoGhost;
     a.eta    += w*d.eta;     a.a0        += w*d.a0;
@@ -62,6 +66,10 @@ void WallProps::mean(Data& out, const Data& a, Real wAcc)
     out.tauPart = a.tauPart*inv;
     out.q       = a.q*inv;        out.qWave     = a.qWave*inv;
     out.qPart   = a.qPart*inv;
+    out.qWaveThr = a.qWaveThr*inv;   out.qCorr = a.qCorr*inv;
+    out.qCross   = a.qCross*inv;     out.qThrottle = a.qThrottle*inv;
+    out.dutDnGhost = a.dutDnGhost*inv; out.dutDnGas = a.dutDnGas*inv;
+    out.dTdnGhost = a.dTdnGhost*inv; out.dTdnGas = a.dTdnGas*inv;
     out.Tw      = a.Tw*inv;
     out.Tghost  = a.Tghost*inv;   out.rhoGhost  = a.rhoGhost*inv;
     out.eta     = a.eta*inv;      out.a0       = a.a0*inv;
@@ -77,7 +85,7 @@ PetscErrorCode WallProps::write
 {
     namespace fs = std::filesystem;
 
-    constexpr PetscInt nCols = 25;
+    constexpr PetscInt nCols = 33;
     std::vector<double> local;
     local.reserve(static_cast<std::size_t>(diag.size()*nCols));
     for (const Data& d : diag)
@@ -107,6 +115,16 @@ PetscErrorCode WallProps::write
         local.push_back(d.rhoGhost);
         local.push_back(d.eta);
         local.push_back(d.a0);
+        //- Appended block: clean heat-flux split and the two A1 gradient
+        //- inputs.  Kept last so existing column indices never move.
+        local.push_back(d.qWaveThr);
+        local.push_back(d.qCorr);
+        local.push_back(d.qCross);
+        local.push_back(d.qThrottle);
+        local.push_back(d.dutDnGhost);
+        local.push_back(d.dutDnGas);
+        local.push_back(d.dTdnGhost);
+        local.push_back(d.dTdnGas);
     }
 
     const int nLocal = static_cast<int>(local.size());
@@ -133,7 +151,7 @@ PetscErrorCode WallProps::write
 
     if (total == 0)
     {
-        LOG(1, "[io] no wall faces, wall diagnostics skipped");
+        LOG(2, "[io] no wall faces, wall diagnostics skipped");
         return PETSC_SUCCESS;
     }
     if (rank != 0) return PETSC_SUCCESS;
@@ -167,7 +185,9 @@ PetscErrorCode WallProps::write
     out << "x,y,z,nx,ny,nz,theta_deg,area,"
            "p_w,p_w_wave,p_w_part,"
            "tau_x,tau_y,tau_z,tau,tau_wave,tau_part,"
-           "q_w,q_w_wave,q_w_part,Tw,Tghost,rhoGhost,eta,a0\n";
+           "q_w,q_w_wave,q_w_part,Tw,Tghost,rhoGhost,eta,a0,"
+           "q_w_wave_thr,q_w_corr,q_w_cross,q_w_throttle,"
+           "dut_dn_ghost,dut_dn_gas,dT_dn_ghost,dT_dn_gas\n";
     out << std::setprecision(17);
     for (const PetscInt i : order)
     {
@@ -177,7 +197,7 @@ PetscErrorCode WallProps::write
             out << ((k == nCols - 1) ? '\n' : ',');
         }
     }
-    LOG(0, "[io] wrote '%s' (%d wall faces)", filename.c_str(),
+    LOG(2, "[io] wrote '%s' (%d wall faces)", filename.c_str(),
         static_cast<int>(nRows));
     return PETSC_SUCCESS;
 }

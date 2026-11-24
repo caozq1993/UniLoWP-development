@@ -34,30 +34,64 @@ PetscErrorCode Mesh::create(MPI_Comm c, const Props& props)
         static_cast<int>(dim)
     );
 
+    //- Two input formats: the gmsh text file, or the plex HDF5 layout written
+    //- once by examples/mesh_io_test (distributed read, no whole-mesh copy on
+    //- every rank).
+    const std::string& mf = props.meshFile;
+    const bool isHdf5 =
+        (mf.size() > 3 && mf.compare(mf.size() - 3, 3, ".h5") == 0)
+        || (mf.size() > 5 && mf.compare(mf.size() - 5, 5, ".hdf5") == 0);
+
     LOG
     (
-        0, "[mesh] loading Gmsh mesh '%s'", props.meshFile.c_str()
+        0, "[mesh] loading %s mesh '%s'", isHdf5 ? "HDF5" : "Gmsh",
+        mf.c_str()
     );
-    PetscCall
-    (
-        DMPlexCreateGmshFromFile
+
+    if (isHdf5)
+    {
+        PetscCall(DMPlexCreate(comm, &dm));
+
+        PetscViewer viewer = nullptr;
+        PetscCall(PetscViewerCreate(comm, &viewer));
+        PetscCall(PetscViewerSetType(viewer, PETSCVIEWERHDF5));
+        PetscCall(PetscViewerFileSetMode(viewer, FILE_MODE_READ));
+        PetscCall(PetscViewerFileSetName(viewer, mf.c_str()));
+
+        PetscSF sf = nullptr;
+        PetscCall(DMPlexTopologyLoad(dm, viewer, &sf));
+        PetscCall(DMPlexCoordinatesLoad(dm, viewer, sf));
+        PetscCall(DMPlexLabelsLoad(dm, viewer, sf));
+        PetscCall(PetscSFDestroy(&sf));
+        PetscCall(PetscViewerDestroy(&viewer));
+    }
+    else
+    {
+        PetscCall
         (
-            comm, props.meshFile.c_str(), PETSC_TRUE, &dm
-        )
-    );
+            DMPlexCreateGmshFromFile
+            (
+                comm, mf.c_str(), PETSC_TRUE, &dm
+            )
+        );
+    }
 
     PetscCall(PetscObjectSetName(reinterpret_cast<PetscObject>(dm), "wpd"));
     PetscCall(DMSetFromOptions(dm));
 
     if (PetscGlobalSize > 1)
     {
+        //- Both readers already deliver a distributed mesh, so only the ghost
+        //- layer is missing.  Adding it with a second DMPlexDistribute would
+        //- repartition the whole mesh again (measured: 263 s at 160 ranks,
+        //- against 0.016 s for the overlap pass).
         DM dmDist = nullptr;
-        PetscCall(DMPlexDistribute(dm, 1, nullptr, &dmDist));
+        PetscCall(DMPlexDistributeOverlap(dm, 1, nullptr, &dmDist));
         if (dmDist)
         {
             PetscCall(DMDestroy(&dm));
             dm = dmDist;
-            LOG(0, "[mesh] DMPlexDistribute done (overlap 1)");
+            LOG(0, "[mesh] overlap layer 1 added");
         }
     }
 
@@ -260,32 +294,6 @@ PetscErrorCode Mesh::buildConnectivity()
         static_cast<int>(nBoundary), static_cast<int>(nUnused)
     );
 
-    {
-        PetscInt lc[4] = {nInternal, nProcessor, nBoundary, nUnused};
-        PetscInt gc[4] = {0, 0, 0, 0};
-        PetscCallMPI(MPI_Allreduce(lc, gc, 4, MPIU_INT, MPI_SUM, comm));
-
-        PetscInt selfNb = 0;
-        for (PetscInt f = 0; f < nFaces; ++f)
-        {
-            if (faceKind[f] == FaceKind::unused) continue;
-            if (faceNeighbor[f] == faceOwner[f]) ++selfNb;
-        }
-        PetscInt gSelf = 0;
-        PetscCallMPI
-        (
-            MPI_Allreduce(&selfNb, &gSelf, 1, MPIU_INT, MPI_SUM, comm)
-        );
-
-        LOG
-        (
-            0, "[g1] face audit (global): internal=%d processor=%d "
-            "boundary=%d unused=%d selfNeighbour=%d",
-            static_cast<int>(gc[0]), static_cast<int>(gc[1]),
-            static_cast<int>(gc[2]), static_cast<int>(gc[3]),
-            static_cast<int>(gSelf)
-        );
-    }
 
     return PETSC_SUCCESS;
 }
@@ -573,6 +581,12 @@ PetscErrorCode Mesh::buildGeometry()
         );
     }
 
+    cellLength.assign(static_cast<std::size_t>(nCells), 0);
+    for (PetscInt c = 0; c < nCells; ++c)
+    {
+        cellLength[c] = std::sqrt(std::max(cellVolume[c], VSMALL_));
+    }
+
     if (debugLevel() >= 1)
     {
         Real vmin = GREAT_, vmax = 0;
@@ -720,23 +734,6 @@ PetscErrorCode Mesh::classifyPatches(const Props& props)
         for (const PetscInt f : kv.second) facePatch[f] = p;
     }
 
-    {
-        PetscInt nPatched = 0;
-        for (PetscInt f = 0; f < nFaces; ++f)
-        {
-            if (facePatch[f] >= 0) ++nPatched;
-        }
-        PetscInt loc[2] = {nPatched, static_cast<PetscInt>(patches.size())};
-        PetscInt glb[2] = {0, 0};
-        PetscCallMPI(MPI_Allreduce(loc, glb, 1, MPIU_INT, MPI_SUM, comm));
-        PetscCallMPI(MPI_Allreduce(loc + 1, glb + 1, 1, MPIU_INT,
-                                   MPI_MAX, comm));
-        LOG
-        (
-            0, "[g1] patch audit (global): patchedFaces=%d maxLocalPatches=%d",
-            static_cast<int>(glb[0]), static_cast<int>(glb[1])
-        );
-    }
 
     //- Per-patch summary is printed once by BcSet::initialize.
 

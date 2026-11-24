@@ -295,42 +295,54 @@ PetscErrorCode loadGmshPhysicalNames
     std::map<PetscInt, std::string>& names
 )
 {
+    auto parseNames = [&](std::ifstream& in)
+    {
+        std::string line;
+        bool inSection = false;
+        PetscInt count = 0, read = 0;
+        while (std::getline(in, line))
+        {
+            if (line.find("$PhysicalNames") != std::string::npos)
+            {
+                inSection = true;
+                continue;
+            }
+            if (line.find("$EndPhysicalNames") != std::string::npos) break;
+
+            if (!inSection) continue;
+
+            std::istringstream ss(line);
+            if (count == 0)
+            {
+                if (!(ss >> count)) continue;
+                continue;
+            }
+
+            PetscInt gdim = 0, id = 0;
+            std::string name;
+            if (ss >> gdim >> id >> std::quoted(name))
+            {
+                names[id] = name;
+                ++read;
+            }
+            if (read >= count) break;
+        }
+    };
+
     std::ifstream in(filename);
     PetscCheck
     (
         in.good(), comm, PETSC_ERR_FILE_OPEN,
         "cannot open Gmsh file '%s'", filename
     );
+    parseNames(in);
 
-    std::string line;
-    bool inSection = false;
-    PetscInt count = 0, read = 0;
-    while (std::getline(in, line))
+    if (names.empty())
     {
-        if (line.find("$PhysicalNames") != std::string::npos)
-        {
-            inSection = true;
-            continue;
-        }
-        if (line.find("$EndPhysicalNames") != std::string::npos) break;
-
-        if (!inSection) continue;
-
-        std::istringstream ss(line);
-        if (count == 0)
-        {
-            if (!(ss >> count)) continue;
-            continue;
-        }
-
-        PetscInt gdim = 0, id = 0;
-        std::string name;
-        if (ss >> gdim >> id >> std::quoted(name))
-        {
-            names[id] = name;
-            ++read;
-        }
-        if (read >= count) break;
+        //- A plex HDF5 mesh is binary, so the physical groups travel next to
+        //- it as '<mesh>.names' (written by examples/mesh_io_test).
+        std::ifstream side(std::string(filename) + ".names");
+        if (side.good()) parseNames(side);
     }
 
     return PETSC_SUCCESS;
@@ -453,8 +465,9 @@ PetscErrorCode readProperties
     props.cflParticle = getReal(d, "cflParticle", props.cflParticle);
     PetscCheck
     (
-        props.cflParticle > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "cflParticle must be positive (got %g)",
+        props.cflParticle >= 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "cflParticle must be non-negative; 0 disables the parcel CFL "
+        "(got %g)",
         static_cast<double>(props.cflParticle)
     );
     props.defectTol = getReal(d, "defectTol", props.defectTol);
@@ -923,8 +936,8 @@ PetscErrorCode printProperties(const Props& props)
     );
     LOG
     (
-        0, "[properties] wall closure=pressure (A0 wall pressure only, "
-        "A1 shear/heat, particle O(h) correction on)"
+        0, "[properties] wall closure=half-space characteristic integral "
+        "(A0/A1 ray sum on the wall, mass-balanced, particle MC reflection)"
     );
     LOG
     (

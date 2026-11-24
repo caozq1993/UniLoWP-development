@@ -3,6 +3,8 @@
 
 #include <petsc.h>
 
+#include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "physics/boundary.H"
@@ -47,21 +49,42 @@ public:
 
     std::vector<Real> sourceCarry;
 
+    //- Per-cell live parcel mass, refreshed by moments() every step.  The
+    //- reconcile only reads it (O(nCells)); the surplus scaling is deferred
+    //- to the existing per-parcel loop in evolve() through massScale.
+    std::vector<Real> cellMass;
+    std::vector<Real> massScale;
+    PetscInt nScale = 0;
+
+    //- Per-cell moments cached by reweight() while it builds its linked
+    //- list, so applyIncrement() copies the result instead of sweeping the
+    //- population a second time.  Invalidated at the start of every advance.
+    std::vector<Cons> momentsCache;
+    bool momentsValid = false;
+
+    //- Persisted linked-list buffers for reweight() (no per-step alloc).
+    std::vector<PetscInt> reweightHead;
+    std::vector<PetscInt> reweightNext;
+
+    void invalidateMoments() { momentsValid = false; }
+
 
     PetscInt nAbsorbed;                           // relaxation sink count
     PetscInt nSymHits, nDiffuseHits, nVacuumEscape;   // boundary counts
-    std::vector<PetscInt> patchHits;
     Real pSymImpulse;                                      // symmetry-wall impulse
 
     struct Migrant                                // parcel crossing a rank boundary
     {
-        Vec3 fc;
         Real x, y, z, vx, vy, vz, ei, mass, rem;  // state + remaining flight time
         PetscInt RNGKey;                          // RNG key
+        std::uint64_t faceId;                     // crossed face identity
+        PetscInt destRank;                        // destination rank
     };
 
     std::vector<Migrant> outbox;                  // outgoing migrants
     std::vector<PetscInt> procRank;               // rank per cell
+    std::unordered_map<std::uint64_t, PetscInt> procFaceById;
+    bool procFaceMapReady = false;
     PetscInt nMigratedOut, nMigratedIn;           // counts
 
     void setProcRank(const std::vector<PetscInt>& r) { procRank = r; }
@@ -119,19 +142,14 @@ public:
         const bool   initial
     );
 
-    //- Two-sided decomposition identity P_mass = e^{-eta} rho V.  Above the
-    //- target the parcel masses are scaled down (the excess stays in
-    //- W = U - P); below it the deficit is instantiated by sampling the
-    //- local Maxwellian, so the particle channel carries its share from
-    //- this step on.  U is never modified, so the update stays conservative.
+    //- Enforce only the admissible bound P_mass <= rho V: above it the parcel
+    //- masses are scaled down (the excess stays in W = U - P).  A deficit is
+    //- not instantiated, because P is defined by the particle equation and a
+    //- per-step e^{-eta} re-anchor would erase the horizon-shifted source of
+    //- Eq.(67).  U is never modified, so the update stays conservative.
     PetscErrorCode reconcileParticleMass
     (
-        const std::vector<Real>& massTarget,
-        const std::vector<Real>& countTarget,
-        const std::vector<Real>& mParcel,
-        const std::vector<Cons>& tot,
-        const std::vector<RelaxTarget>& target,
-        const PetscInt           step
+        const std::vector<Real>& massCap
     );
 
 
@@ -152,7 +170,11 @@ public:
         const PetscInt step
     );
 
-    PetscErrorCode moments(std::vector<Cons>& wp) const;
+    PetscErrorCode moments(std::vector<Cons>& wp);
+
+    //- Recompute cellMass alone, for the step-1 refresh after the initial
+    //- particle seeding (moments() has only seen the empty cloud by then).
+    PetscErrorCode refreshLiveMass();
 
     PetscErrorCode heatFlux
     (
@@ -188,9 +210,9 @@ private:
 
     PetscErrorCode fly
     (
-        PetscInt&   ip,
-        const Real  travel,
-        const PetscInt step
+        PetscInt&          ip,
+        const Real         travel,
+        const std::uint64_t streamBase
     );
 
     PetscErrorCode collideWall(PetscInt ip, Rng& rng, const PetscInt face);

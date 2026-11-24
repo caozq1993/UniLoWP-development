@@ -499,36 +499,25 @@ inline void waveFlux
     const Cons&     consR,
     const FaceGrad& g,
     const bool      wallFace,
-    const Real      etaCellL,   //- cell eta of the L side (not a face average)
-    const Real      etaCellR,   //- cell eta of the R side (not a face average)
+    const Real      etaCellL,   //- cell eta of the L side
+    const Real      etaCellR,   //- cell eta of the R side
     const Real      nuFace,     //- face collision frequency (harmonic mean)
     const Real      dtStep,
     Real            F[NQMAX],
     const bool      mirrorFace = false
 )
 {
-    //- Eq.(60) is applied per cell, not per face: the wave half space that
-    //- enters through the L side carries the horizon weight A0(etaCellL) of
-    //- the cell on that side, and the particle channel of that same cell
-    //- carries exp(-etaCellL).  Only this pairing keeps the identity
-    //- A0(eta_c) + exp(-eta_c) = 1 at a face where eta jumps, and it makes
-    //- a free-molecular (eta -> 0) neighbour invisible to the wave flux of
-    //- the continuum side.
-    Real A0CellL, A1CellL, A0CellR, A1CellR;
-    horizonWeights(etaCellL, A0CellL, A1CellL);
-    horizonWeights(etaCellR, A0CellR, A1CellR);
-
-    //- A1 (NS group) and b_t stay face averaged: they are first- and
-    //- second-order corrections and carry no mass, so no split is involved.
-    const Real A1Face = 0.5*(A1CellL + A1CellR);
-
-    //- Face-average eta.  Its A0 is used only for the imposed wall state;
-    //- the mass-carrying A0 above stays per cell.  A1FaceMeanEta is retained
-    //- for the face-mean horizon weight (not used by the flux, which takes
-    //- the arithmetic mean A1Face of the two cell values).
+    //- Eq.(43) of WPD-I and Eq.(45)-(46) of WPD-II: the wave flux is the
+    //- Euler flux of the single face state U_Gamma weighted by A0(eta_Gamma),
+    //- plus the Navier-Stokes correction weighted by A1(eta_Gamma).  A0 and
+    //- A1 are face quantities.  Weighting the two half-space equilibria by
+    //- their own cell eta (A0_L F+ + A0_R F-) is not the flux of any
+    //- admissible state: it breaks the algebraic complementarity
+    //- U = U_W + U_P at a face where eta jumps, and it slowly injects
+    //- total energy at expansion fronts.  Keep one face weight here.
     const Real etaFace = 0.5*(etaCellL + etaCellR);
-    Real A0Face, A1FaceMeanEta;
-    horizonWeights(etaFace, A0Face, A1FaceMeanEta);
+    Real A0Face, A1Face;
+    horizonWeights(etaFace, A0Face, A1Face);
 
     const bool includeDt = (dtStep > VSMALL_);
 
@@ -545,16 +534,7 @@ inline void waveFlux
 
     for (int n = 0; n < nd + 2; ++n)
     {
-        if (wallFace)
-        {
-            //- Wall states are imposed, not split: keep the face weight.
-            F[n] = A0Face*p.fluxEquil[n];
-        }
-        else
-        {
-            F[n] = A0CellL*p.fluxEquilPos[n]
-                 + A0CellR*p.fluxEquilNeg[n];
-        }
+        F[n] = A0Face*p.fluxEquil[n];
         if (!mirrorFace)
         {
             F[n] += A1Face*p.fluxVisc[n] + bt*p.Mdt[n];

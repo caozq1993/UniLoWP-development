@@ -42,6 +42,13 @@ struct InitRegion
     Real rho = 0.0;
     Real T   = 0.0;
     Vec3 U   = Vec3(0, 0, 0);
+
+    //- Optional start-up smoothing: blend this region into the state left by
+    //- the regions listed before it, using a tanh transition of width `blend`
+    //- metres along `blendDir` (0 = x, 1 = y, 2 = z).  blend = 0 keeps the
+    //- original hard assignment.
+    Real blend = 0.0;
+    PetscInt blendDir = 0;
 };
 
 //- Parse the required region file.  All ranks read it independently.
@@ -54,6 +61,16 @@ PetscErrorCode readInitFields
 
 //- Point-in-region test using the first `dim` Cartesian components.
 bool regionContains
+(
+    const InitRegion& region,
+    const Vec3&       x,
+    const PetscInt    dim
+);
+
+//- Signed distance to the region boundary along the blending direction
+//- (positive inside).  Only valid when blend > 0; blend = 0 keeps the
+//- inclusive containment test of regionContains().
+Real regionBlendDistance
 (
     const InitRegion& region,
     const Vec3&       x,

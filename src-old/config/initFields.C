@@ -1,0 +1,575 @@
+#include "config/initFields.H"
+
+#include "core/logging.H"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace wpd
+{
+
+namespace
+{
+
+struct Token
+{
+    std::string text;
+    int line;
+};
+
+[[noreturn]] void parseError
+(
+    MPI_Comm           comm,
+    const std::string& file,
+    const int          line,
+    const std::string& msg
+)
+{
+    PetscErrorPrintf
+    (
+        "initFields error in '%s', line %d: %s\n",
+        file.c_str(), line, msg.c_str()
+    );
+    MPI_Abort(comm, PETSC_ERR_ARG_WRONG);
+    std::exit(PETSC_ERR_ARG_WRONG);   //- unreachable, silences [[noreturn]]
+}
+
+bool isReal(const std::string& txt, Real& value)
+{
+    errno = 0;
+    char* end = nullptr;
+    const double x = std::strtod(txt.c_str(), &end);
+    if (end == txt.c_str() || end == nullptr || *end != '\0') return false;
+    value = static_cast<Real>(x);
+    return true;
+}
+
+std::vector<Token> tokenise(MPI_Comm comm, const std::string& file)
+{
+    std::ifstream in(file);
+    if (!in.is_open())
+    {
+        parseError(comm, file, 0, "cannot open the initFields file");
+    }
+
+    std::vector<Token> tokens;
+    std::string line;
+    int lineNo = 0;
+    while (std::getline(in, line))
+    {
+        ++lineNo;
+        std::size_t i = 0;
+        while (i < line.size())
+        {
+            const char ch = line[i];
+            if (std::isspace(static_cast<unsigned char>(ch)) || ch == ';')
+            {
+                ++i;
+                continue;
+            }
+            if (ch == '#')
+            {
+                break;
+            }
+            if (ch == '{' || ch == '}')
+            {
+                tokens.push_back({std::string(1, ch), lineNo});
+                ++i;
+                continue;
+            }
+            std::size_t j = i;
+            while (j < line.size())
+            {
+                const char cj = line[j];
+                if (std::isspace(static_cast<unsigned char>(cj))
+                    || cj == '{' || cj == '}' || cj == '#' || cj == ';')
+                {
+                    break;
+                }
+                ++j;
+            }
+            tokens.push_back({line.substr(i, j - i), lineNo});
+            i = j;
+        }
+    }
+    return tokens;
+}
+
+class Parser
+{
+public:
+    Parser
+    (
+        MPI_Comm                 comm,
+        const std::string&       file,
+        std::vector<Token>       tokens
+    )
+    :
+        comm_(comm),
+        file_(file),
+        tokens_(std::move(tokens))
+    {
+    }
+
+    bool atEnd() const { return pos_ >= tokens_.size(); }
+
+    const Token& peek() const
+    {
+        if (atEnd())
+        {
+            parseError(comm_, file_, lastLine(), "unexpected end of file");
+        }
+        return tokens_[pos_];
+    }
+
+    Token take(const char* what)
+    {
+        if (atEnd())
+        {
+            parseError(comm_, file_, lastLine(), "unexpected end of file, expected " + std::string(what));
+        }
+        return tokens_[pos_++];
+    }
+
+    void expect(const std::string& word, const char* what)
+    {
+        const Token t = take(what);
+        if (t.text != word)
+        {
+            parseError(comm_, file_, t.line,
+                       "expected '" + word + "' for " + std::string(what)
+                       + ", got '" + t.text + "'");
+        }
+    }
+
+    Real takeReal(const char* key)
+    {
+        const Token t = take(key);
+        Real value = 0;
+        if (!isReal(t.text, value))
+        {
+            parseError(comm_, file_, t.line,
+                       "'" + std::string(key) + "' expects a number, got '"
+                       + t.text + "'");
+        }
+        return value;
+    }
+
+    //- Consume up to three consecutive numeric tokens; missing components keep
+    //- the supplied defaults (used for half-space boxes).
+    Vec3 takeVec(const char* key, const Vec3& defaults)
+    {
+        Vec3 value = defaults;
+        PetscInt n = 0;
+        while (!atEnd() && n < 3)
+        {
+            Real component = 0;
+            if (!isReal(tokens_[pos_].text, component)) break;
+            value[n] = component;
+            ++pos_;
+            ++n;
+        }
+        if (n == 0)
+        {
+            const int line = atEnd() ? lastLine() : tokens_[pos_].line;
+            parseError(comm_, file_, line,
+                       "'" + std::string(key) + "' expects at least one number");
+        }
+        return value;
+    }
+
+    PetscInt lastLine() const
+    {
+        return tokens_.empty() ? 1 : tokens_.back().line;
+    }
+
+    MPI_Comm comm() const { return comm_; }
+    const std::string& file() const { return file_; }
+    int line() const { return atEnd() ? lastLine() : tokens_[pos_].line; }
+
+private:
+    MPI_Comm           comm_;
+    std::string        file_;
+    std::vector<Token> tokens_;
+    std::size_t        pos_ = 0;
+};
+
+PetscBool parseShape
+(
+    Parser&            p,
+    const std::string& word,
+    RegionShape&       shape
+)
+{
+    if (word == "box")      { shape = RegionShape::box;      return PETSC_TRUE; }
+    if (word == "sphere")   { shape = RegionShape::sphere;   return PETSC_TRUE; }
+    if (word == "cylinder") { shape = RegionShape::cylinder; return PETSC_TRUE; }
+    parseError
+    (
+        p.comm(), p.file(), p.line(),
+        "unknown shape '" + word + "' (expected box | sphere | cylinder)"
+    );
+}
+
+} // namespace
+
+const char* regionShapeName(const RegionShape shape)
+{
+    switch (shape)
+    {
+    case RegionShape::box:      return "box";
+    case RegionShape::sphere:   return "sphere";
+    case RegionShape::cylinder: return "cylinder";
+    }
+    return "unknown";
+}
+
+PetscErrorCode readInitFields
+(
+    MPI_Comm                 comm,
+    const std::string&       file,
+    std::vector<InitRegion>& regions
+)
+{
+    regions.clear();
+    Parser p(comm, file, tokenise(comm, file));
+
+    LOG(0, "[initFields] reading '%s'", file.c_str());
+
+    while (!p.atEnd())
+    {
+        p.expect("region", "a region block");
+        const Token nameTok = p.take("a region name");
+        p.expect("{", "the region body");
+
+        InitRegion region;
+        region.name = nameTok.text;
+        PetscBool seenShape = PETSC_FALSE;
+        PetscBool seenRadius = PETSC_FALSE;
+        PetscBool seenHalfLength = PETSC_FALSE;
+
+        while (true)
+        {
+            const Token keyTok = p.take("a region key or '}'");
+            if (keyTok.text == "}") break;
+
+            const std::string& key = keyTok.text;
+            if (key == "shape")
+            {
+                const Token shapeTok = p.take("a shape name");
+                parseShape(p, shapeTok.text, region.shape);
+                seenShape = PETSC_TRUE;
+            }
+            else if (key == "min")
+            {
+                region.min = p.takeVec
+                (
+                    "min", Vec3(-1.0e30, -1.0e30, -1.0e30)
+                );
+            }
+            else if (key == "max")
+            {
+                region.max = p.takeVec
+                (
+                    "max", Vec3(1.0e30, 1.0e30, 1.0e30)
+                );
+            }
+            else if (key == "center")
+            {
+                region.center = p.takeVec("center", Vec3(0, 0, 0));
+            }
+            else if (key == "axis")
+            {
+                region.axis = p.takeVec("axis", Vec3(1, 0, 0));
+            }
+            else if (key == "radius")
+            {
+                region.radius = p.takeReal("radius");
+                seenRadius = PETSC_TRUE;
+            }
+            else if (key == "halfLength")
+            {
+                region.halfLength = p.takeReal("halfLength");
+                seenHalfLength = PETSC_TRUE;
+            }
+            else if (key == "rho")
+            {
+                region.rho = p.takeReal("rho");
+                region.hasRho = PETSC_TRUE;
+            }
+            else if (key == "T")
+            {
+                region.T = p.takeReal("T");
+                region.hasT = PETSC_TRUE;
+            }
+            else if (key == "U")
+            {
+                region.U = p.takeVec("U", Vec3(0, 0, 0));
+                region.hasU = PETSC_TRUE;
+            }
+            else if (key == "blend")
+            {
+                region.blend = p.takeReal("blend");
+            }
+            else if (key == "blendDir")
+            {
+                const Token dTok = p.take("a blend direction (x | y | z)");
+                if (dTok.text == "x")      region.blendDir = 0;
+                else if (dTok.text == "y") region.blendDir = 1;
+                else if (dTok.text == "z") region.blendDir = 2;
+                else
+                {
+                    parseError
+                    (
+                        comm, file, dTok.line,
+                        "'blendDir' expects x, y or z, got '" + dTok.text + "'"
+                    );
+                }
+            }
+            else
+            {
+                parseError
+                (
+                    comm, file, keyTok.line,
+                    "unknown region key '" + key + "'"
+                );
+            }
+        }
+
+        if (!seenShape)
+        {
+            parseError(comm, file, nameTok.line,
+                       "region '" + region.name + "' is missing 'shape'");
+        }
+        if (!region.hasRho || !region.hasT)
+        {
+            parseError(comm, file, nameTok.line,
+                       "region '" + region.name
+                       + "' must set both 'rho' and 'T' (there is no base "
+                       "state to inherit them from)");
+        }
+        if (region.hasRho)
+        {
+            PetscCheck
+            (
+                region.rho > 0 && std::isfinite(region.rho),
+                comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': rho must be positive, got %g",
+                region.name.c_str(), static_cast<double>(region.rho)
+            );
+        }
+        if (region.hasT)
+        {
+            PetscCheck
+            (
+                region.T > 0 && std::isfinite(region.T),
+                comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': T must be positive, got %g",
+                region.name.c_str(), static_cast<double>(region.T)
+            );
+        }
+        if (region.hasU)
+        {
+            PetscCheck
+            (
+                std::isfinite(region.U.x) && std::isfinite(region.U.y)
+                && std::isfinite(region.U.z),
+                comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': U must be finite", region.name.c_str()
+            );
+        }
+        PetscCheck
+        (
+            region.blend >= 0 && std::isfinite(region.blend),
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "region '%s': blend must be a non-negative width, got %g",
+            region.name.c_str(), static_cast<double>(region.blend)
+        );
+        PetscCheck
+        (
+            region.blendDir >= 0 && region.blendDir <= 2,
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "region '%s': blendDir must be 0, 1 or 2",
+            region.name.c_str()
+        );
+
+        switch (region.shape)
+        {
+        case RegionShape::box:
+            for (int d = 0; d < 3; ++d)
+            {
+                PetscCheck
+                (
+                    region.min[d] <= region.max[d],
+                    comm, PETSC_ERR_ARG_OUTOFRANGE,
+                    "region '%s': min must not exceed max",
+                    region.name.c_str()
+                );
+            }
+            break;
+        case RegionShape::sphere:
+            PetscCheck
+            (
+                seenRadius && region.radius > 0 && std::isfinite(region.radius),
+                comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': sphere needs radius > 0",
+                region.name.c_str()
+            );
+            break;
+        case RegionShape::cylinder:
+            PetscCheck
+            (
+                seenRadius && region.radius > 0 && std::isfinite(region.radius),
+                comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': cylinder needs radius > 0",
+                region.name.c_str()
+            );
+            PetscCheck
+            (
+                seenHalfLength && region.halfLength > 0
+                && std::isfinite(region.halfLength),
+                comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': cylinder needs halfLength > 0",
+                region.name.c_str()
+            );
+            PetscCheck
+            (
+                magSqr(region.axis) > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
+                "region '%s': cylinder axis must be non-zero",
+                region.name.c_str()
+            );
+            break;
+        }
+
+        regions.push_back(region);
+    }
+
+    PetscCheck
+    (
+        !regions.empty(), comm, PETSC_ERR_ARG_WRONG,
+        "initFields file '%s' defines no region", file.c_str()
+    );
+    LOG(0, "[initFields] %d region(s) loaded from '%s'",
+              static_cast<int>(regions.size()), file.c_str());
+
+    return PETSC_SUCCESS;
+}
+
+bool regionContains
+(
+    const InitRegion& region,
+    const Vec3&       x,
+    const PetscInt    dim
+)
+{
+    const PetscInt nd = std::max<PetscInt>(1, std::min<PetscInt>(3, dim));
+
+    switch (region.shape)
+    {
+    case RegionShape::box:
+        for (PetscInt d = 0; d < nd; ++d)
+        {
+            if (x[d] < region.min[d] || x[d] > region.max[d]) return false;
+        }
+        return true;
+
+    case RegionShape::sphere:
+    {
+        Real d2 = 0;
+        for (PetscInt d = 0; d < nd; ++d)
+        {
+            const Real dx = x[d] - region.center[d];
+            d2 += dx*dx;
+        }
+        return d2 <= region.radius*region.radius;
+    }
+
+    case RegionShape::cylinder:
+    {
+        const Vec3 a = normalised(region.axis);
+        const Vec3 d = x - region.center;
+
+        Real along = 0;
+        for (PetscInt i = 0; i < nd; ++i) along += d[i]*a[i];
+        if (std::abs(along) > region.halfLength) return false;
+
+        Real radial2 = 0;
+        for (PetscInt i = 0; i < nd; ++i)
+        {
+            const Real r = d[i] - along*a[i];
+            radial2 += r*r;
+        }
+        return radial2 <= region.radius*region.radius;
+    }
+    }
+
+    return false;
+}
+
+//- Signed distance to the region boundary along the blending direction:
+//- positive inside, negative outside, and 0 on the boundary.  For a box only
+//- the two faces normal to `blendDir` contribute, so a face that coincides
+//- with the domain boundary (the axis, the wedge planes) never acts as a
+//- transition.
+Real regionBlendDistance
+(
+    const InitRegion& region,
+    const Vec3&       x,
+    const PetscInt    dim
+)
+{
+    const PetscInt nd = std::max<PetscInt>(1, std::min<PetscInt>(3, dim));
+    const PetscInt bd = std::max<PetscInt>
+    (
+        0, std::min<PetscInt>(nd - 1, region.blendDir)
+    );
+
+    switch (region.shape)
+    {
+    case RegionShape::box:
+        return std::min(x[bd] - region.min[bd], region.max[bd] - x[bd]);
+
+    case RegionShape::sphere:
+    {
+        Real d2 = 0;
+        for (PetscInt d = 0; d < nd; ++d)
+        {
+            const Real dx = x[d] - region.center[d];
+            d2 += dx*dx;
+        }
+        return region.radius - std::sqrt(d2);
+    }
+
+    case RegionShape::cylinder:
+    {
+        const Vec3 a = normalised(region.axis);
+        const Vec3 d = x - region.center;
+
+        Real along = 0;
+        for (PetscInt i = 0; i < nd; ++i) along += d[i]*a[i];
+
+        Real radial2 = 0;
+        for (PetscInt i = 0; i < nd; ++i)
+        {
+            const Real r = d[i] - along*a[i];
+            radial2 += r*r;
+        }
+        return std::min
+        (
+            region.radius - std::sqrt(radial2),
+            region.halfLength - std::abs(along)
+        );
+    }
+    }
+
+    return -1.0e30;
+}
+
+} // namespace wpd

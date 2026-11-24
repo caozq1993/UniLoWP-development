@@ -158,7 +158,7 @@ PetscErrorCode FieldWriter::writeState
             }
         }
 
-        LOG(0, "[io] wrote '%s' (%d cells)", filename.c_str(),
+        LOG(2, "[io] wrote '%s' (%d cells)", filename.c_str(),
                   static_cast<int>(nRows));
     }
 
@@ -404,7 +404,7 @@ PetscErrorCode FieldWriter::writeVTK
 
         LOG
         (
-            0, "[io] wrote '%s' (%d pieces, open the .pvtu in ParaView)",
+            2, "[io] wrote '%s' (%d pieces, open the .pvtu in ParaView)",
             pvtuFile.c_str(), static_cast<int>(PetscGlobalSize)
         );
     }

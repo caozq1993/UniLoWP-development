@@ -23,6 +23,8 @@ void BoundaryLedger::reset()
     {
         waveOut[k] = 0;
         partOut[k] = 0;
+        waveEnergyOut[k] = 0;
+        partEnergyOut[k] = 0;
     }
 }
 
@@ -38,6 +40,22 @@ void BoundaryLedger::addParticle(const PatchKind kind, const Real mass)
     if (k >= 0) partOut[k] += mass;
 }
 
+void BoundaryLedger::addWaveEnergy(const PatchKind kind, const Real energy)
+{
+    const PetscInt k = slotOf(kind);
+    if (k >= 0) waveEnergyOut[k] += energy;
+}
+
+void BoundaryLedger::addParticleEnergy
+(
+    const PatchKind kind,
+    const Real      energy
+)
+{
+    const PetscInt k = slotOf(kind);
+    if (k >= 0) partEnergyOut[k] += energy;
+}
+
 Real BoundaryLedger::waveTotal() const
 {
     Real s = 0;
@@ -49,6 +67,20 @@ Real BoundaryLedger::particleTotal() const
 {
     Real s = 0;
     for (PetscInt k = 0; k < nKinds; ++k) s += partOut[k];
+    return s;
+}
+
+Real BoundaryLedger::waveEnergyTotal() const
+{
+    Real s = 0;
+    for (PetscInt k = 0; k < nKinds; ++k) s += waveEnergyOut[k];
+    return s;
+}
+
+Real BoundaryLedger::particleEnergyTotal() const
+{
+    Real s = 0;
+    for (PetscInt k = 0; k < nKinds; ++k) s += partEnergyOut[k];
     return s;
 }
 

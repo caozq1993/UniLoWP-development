@@ -314,6 +314,25 @@ PetscErrorCode readInitFields
                 region.U = p.takeVec("U", Vec3(0, 0, 0));
                 region.hasU = PETSC_TRUE;
             }
+            else if (key == "blend")
+            {
+                region.blend = p.takeReal("blend");
+            }
+            else if (key == "blendDir")
+            {
+                const Token dTok = p.take("a blend direction (x | y | z)");
+                if (dTok.text == "x")      region.blendDir = 0;
+                else if (dTok.text == "y") region.blendDir = 1;
+                else if (dTok.text == "z") region.blendDir = 2;
+                else
+                {
+                    parseError
+                    (
+                        comm, file, dTok.line,
+                        "'blendDir' expects x, y or z, got '" + dTok.text + "'"
+                    );
+                }
+            }
             else
             {
                 parseError
@@ -366,6 +385,20 @@ PetscErrorCode readInitFields
                 "region '%s': U must be finite", region.name.c_str()
             );
         }
+        PetscCheck
+        (
+            region.blend >= 0 && std::isfinite(region.blend),
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "region '%s': blend must be a non-negative width, got %g",
+            region.name.c_str(), static_cast<double>(region.blend)
+        );
+        PetscCheck
+        (
+            region.blendDir >= 0 && region.blendDir <= 2,
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "region '%s': blendDir must be 0, 1 or 2",
+            region.name.c_str()
+        );
 
         switch (region.shape)
         {
@@ -478,6 +511,65 @@ bool regionContains
     }
 
     return false;
+}
+
+//- Signed distance to the region boundary along the blending direction:
+//- positive inside, negative outside, and 0 on the boundary.  For a box only
+//- the two faces normal to `blendDir` contribute, so a face that coincides
+//- with the domain boundary (the axis, the wedge planes) never acts as a
+//- transition.
+Real regionBlendDistance
+(
+    const InitRegion& region,
+    const Vec3&       x,
+    const PetscInt    dim
+)
+{
+    const PetscInt nd = std::max<PetscInt>(1, std::min<PetscInt>(3, dim));
+    const PetscInt bd = std::max<PetscInt>
+    (
+        0, std::min<PetscInt>(nd - 1, region.blendDir)
+    );
+
+    switch (region.shape)
+    {
+    case RegionShape::box:
+        return std::min(x[bd] - region.min[bd], region.max[bd] - x[bd]);
+
+    case RegionShape::sphere:
+    {
+        Real d2 = 0;
+        for (PetscInt d = 0; d < nd; ++d)
+        {
+            const Real dx = x[d] - region.center[d];
+            d2 += dx*dx;
+        }
+        return region.radius - std::sqrt(d2);
+    }
+
+    case RegionShape::cylinder:
+    {
+        const Vec3 a = normalised(region.axis);
+        const Vec3 d = x - region.center;
+
+        Real along = 0;
+        for (PetscInt i = 0; i < nd; ++i) along += d[i]*a[i];
+
+        Real radial2 = 0;
+        for (PetscInt i = 0; i < nd; ++i)
+        {
+            const Real r = d[i] - along*a[i];
+            radial2 += r*r;
+        }
+        return std::min
+        (
+            region.radius - std::sqrt(radial2),
+            region.halfLength - std::abs(along)
+        );
+    }
+    }
+
+    return -1.0e30;
 }
 
 } // namespace wpd

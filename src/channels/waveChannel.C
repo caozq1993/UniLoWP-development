@@ -3,7 +3,6 @@
 #include "physics/flux.H"
 #include "physics/kineticModel.H"
 #include "core/logging.H"
-#include "core/trace.H"
 #include "numerics/faceState.H"
 #include "physics/wallProps.H"
 
@@ -37,7 +36,7 @@ WaveChannel::WaveChannel
     cloud(cloudIn),
     ledger(ledgerIn),
     nd(meshIn.dim),
-    wallSolve(meshIn, propsIn, gasIn, bcsIn, derivedIn, stateIn)
+    wallSolve(meshIn, propsIn, gasIn, bcsIn, reconIn, derivedIn, stateIn)
 {}
 
 void WaveChannel::reserve(const PetscInt nFaces)
@@ -50,6 +49,10 @@ void WaveChannel::reserve(const PetscInt nFaces)
     buf.wallCorrEnergy.assign(nFaces, Real(0));
     buf.wallRhoF.assign(nFaces, Real(0));
     buf.wallTF.assign(nFaces, Real(0));
+    buf.wallDutDnGhost.assign(nFaces, Real(0));
+    buf.wallDutDnGas.assign(nFaces, Real(0));
+    buf.wallDTdnGhost.assign(nFaces, Real(0));
+    buf.wallDTdnGas.assign(nFaces, Real(0));
     buf.fm.assign(nFaces, Real(0));
     buf.fe.assign(nFaces, Real(0));
     buf.fpv.assign(nFaces, Vec3(0, 0, 0));
@@ -94,7 +97,7 @@ void WaveChannel::initializeWallDiagnostics()
 PetscErrorCode WaveChannel::computeFlux
 (
     const Real     dt,
-    const PetscInt step,
+    const PetscInt /*step*/,
     const Real     time
 )
 {
@@ -105,10 +108,8 @@ PetscErrorCode WaveChannel::computeFlux
       //- (Eq.53-54), not from a cell Green-Gauss gradient; see reconstruction.C.
 
     for (Cons& w : state.increment) w = Cons();
-    WPD_TRACE(step, "wave:reset");
 
     reserve(nf);
-    WPD_TRACE(step, "wave:reserve");
 
     //- F_W of every face, kept for the positivity factor below.
     std::vector<Real>& faceMass   = buf.faceMass;
@@ -119,6 +120,10 @@ PetscErrorCode WaveChannel::computeFlux
     //- Ghost (imposed) wall state, recorded for the wall diagnostics.
     std::vector<Real>& wallRhoF = buf.wallRhoF;
     std::vector<Real>& wallTF   = buf.wallTF;
+    std::vector<Real>& wallDutDnGhost = buf.wallDutDnGhost;
+    std::vector<Real>& wallDutDnGas   = buf.wallDutDnGas;
+    std::vector<Real>& wallDTdnGhost = buf.wallDTdnGhost;
+    std::vector<Real>& wallDTdnGas   = buf.wallDTdnGas;
 
     std::fill(faceMass.begin(), faceMass.end(), Real(0));
     std::fill(faceEnergy.begin(), faceEnergy.end(), Real(0));
@@ -127,6 +132,10 @@ PetscErrorCode WaveChannel::computeFlux
     std::fill(wallCorrEnergy.begin(), wallCorrEnergy.end(), Real(0));
     std::fill(wallRhoF.begin(), wallRhoF.end(), Real(0));
     std::fill(wallTF.begin(), wallTF.end(), Real(0));
+    std::fill(wallDutDnGhost.begin(), wallDutDnGhost.end(), Real(0));
+    std::fill(wallDutDnGas.begin(), wallDutDnGas.end(), Real(0));
+    std::fill(wallDTdnGhost.begin(), wallDTdnGhost.end(), Real(0));
+    std::fill(wallDTdnGas.begin(), wallDTdnGas.end(), Real(0));
 
     //- Face states come from the reconstructor, which degrades to first order
     //- when a linear reconstruction is not realizable; no floor is applied
@@ -304,6 +313,10 @@ PetscErrorCode WaveChannel::computeFlux
         faceEnergy[f] = sgn*fluxFace[1 + nd];
     }
 
+    //- Characteristic-ray diagnostics of the isothermal-wall closure.
+    PetscInt nRayFallback = 0;
+    PetscInt nRayInvalid  = 0;
+
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] != FaceKind::boundary) continue;
@@ -328,42 +341,122 @@ PetscErrorCode WaveChannel::computeFlux
         wallCorrMom[f]    = wf.corrMom;
         wallCorrEnergy[f] = wf.corrEnergy;
 
-        FaceGrad fgrad;
-        if (liveO)
+        //- The A1 group uses the imposed ghost derivative.  The gas-side
+        //- one-sided slope is recorded below for diagnosis only: at eta ~ O(1)
+        //- the wall-adjacent cell can contain an extremum (Couette: u
+        //- overshoots Uw and T has a minimum), so that slope flips sign and
+        //- must not feed the closure.
+        Cons cellO = state.total[o];
+        cellO.rhoU = localise(state.total[o].rhoU, e, nd);
+        Prim pCell;
+        consToPrim(cellO, gas, pCell);
+
+        PetscInt nbIn = -1;
+        Real bestC = -0.2;
+        Real lenPerp = 0;
+        const PetscInt nfCell = mesh.faceCount(o);
+        for (PetscInt j = 0; j < nfCell; ++j)
         {
-            const Real invDn = 1.0/wf.dn;
-            Cons cellO = state.total[o];
-            cellO.rhoU = localise(state.total[o].rhoU, e, nd);
-
-            FaceGradCons gc;
-            gc.drho  = (consR.rho  - cellO.rho )*invDn;
-            gc.drhoE = (consR.rhoE - cellO.rhoE)*invDn;
-            for (PetscInt a = 0; a < nd; ++a)
+            const PetscInt fk = mesh.faceAt(o, j);
+            if (fk == f) continue;
+            const PetscInt on = mesh.otherCell(o, fk);
+            if (on < 0) continue;
+            const Vec3 d = mesh.cellCenter[on] - mesh.cellCenter[o];
+            const Real L = mag(d);
+            if (!(L > VSMALL_)) continue;
+            const Real c = (d & e[0])/L;
+            if (c < bestC)
             {
-                gc.drhoU[a] = (consR.rhoU[a] - cellO.rhoU[a])*invDn;
+                bestC  = c;
+                nbIn   = on;
+                lenPerp = -(d & e[0]);
             }
-
-            const GksState ifs = interfaceState(0, nd, gas, totL, consR);
-            consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
-            const FaceTanGrad& tg = recon.faceTangentialGrad(f);
-            fillTangentialGrad(fgrad, tg, e, nd);
         }
 
+        bool haveIn = false;
+        Cons cellIn;
+        if (nbIn >= 0 && lenPerp > VSMALL_)
+        {
+            cellIn = state.total[nbIn];
+            cellIn.rhoU = localise(state.total[nbIn].rhoU, e, nd);
+            haveIn = true;
+        }
+
+        const Real invDn = 1.0/wf.dn;
+        FaceGradCons gc;
+        gc.drho  = (consR.rho  - cellO.rho )*invDn;
+        gc.drhoE = (consR.rhoE - cellO.rhoE)*invDn;
+        for (PetscInt a = 0; a < nd; ++a)
+        {
+            gc.drhoU[a] = (consR.rhoU[a] - cellO.rhoU[a])*invDn;
+        }
+
+        //- Tier 0: record both A1 gradient inputs.  Ghost is the one used
+        //- by the closure above; gas is the one-sided inner-neighbour slope,
+        //- kept in the CSV to expose its sign reversal at eta ~ O(1).
+        if (liveO)
+        {
+            const Real rhoO = std::max(cellO.rho, rhoFloorFlux);
+            const Real utCell  = cellO.rhoU[1]/rhoO;
+            const Real utGhost = consR.rhoU[1]/std::max(consR.rho, rhoFloorFlux);
+            wallDutDnGhost[f] = (utGhost - utCell)*invDn;
+            wallDTdnGhost[f]  = (wallTF[f] - pCell.T)*invDn;
+            if (haveIn)
+            {
+                Prim pIn;
+                consToPrim(cellIn, gas, pIn);
+                wallDutDnGas[f] =
+                    (utCell - cellIn.rhoU[1]/std::max(cellIn.rho, rhoFloorFlux))
+                    /lenPerp;
+                wallDTdnGas[f] = (pCell.T - pIn.T)/lenPerp;
+            }
+            else
+            {
+                wallDutDnGas[f] = wallDutDnGhost[f];
+                wallDTdnGas[f]  = wallDTdnGhost[f];
+            }
+        }
         const Real nuFace = liveO ? derived.nu[o] : Real(0);
         const Real etaCellOwner = liveO ? derived.eta[o] : Real(0);
-        Real fluxFace[NQMAX] = {};
-        //- The ghost state is imposed, so both half spaces use the owner
-        //- cell's eta.
-        waveFlux
-        (
-            0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
-            etaCellOwner, etaCellOwner, nuFace, dt, fluxFace, wf.mirror
-        );
-        faceMass[f]   = fluxFace[0];
-        faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
-        faceEnergy[f] = fluxFace[1 + nd];
-
         const PetscInt pkv = mesh.facePatch[f];
+
+        //- The isothermal wall uses the half-space characteristic wave flux
+        //- (numerics/wallSolve.C) instead of the ghost-jump closure.  The
+        //- ghost state is still solved above for the wall diagnostics and the
+        //- particle correction.  Every other boundary keeps waveFlux().
+        if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::isothermalWall)
+        {
+            PetscCall(wallSolve.characteristicWaveFlux(f, primTL, e, wf));
+            faceMass[f]   = wf.waveMass;
+            faceMom[f]    = wf.waveMom;
+            faceEnergy[f] = wf.waveEnergy;
+            nRayFallback += wf.rayFallback;
+            nRayInvalid  += wf.rayInvalid;
+        }
+        else
+        {
+            FaceGrad fgrad;
+            if (liveO)
+            {
+                const GksState ifs = interfaceState(0, nd, gas, totL, consR);
+                consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
+                const FaceTanGrad& tg = recon.faceTangentialGrad(f);
+                fillTangentialGrad(fgrad, tg, e, nd);
+            }
+
+            Real fluxFace[NQMAX] = {};
+            //- The ghost state is imposed, so both half spaces use the owner
+            //- cell's eta.
+            waveFlux
+            (
+                0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
+                etaCellOwner, etaCellOwner, nuFace, dt, fluxFace, wf.mirror
+            );
+            faceMass[f]   = fluxFace[0];
+            faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
+            faceEnergy[f] = fluxFace[1 + nd];
+        }
+
         if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::vacuum
             && faceMass[f] < 0)
         {
@@ -371,6 +464,12 @@ PetscErrorCode WaveChannel::computeFlux
             faceMom[f]    = Vec3(0, 0, 0);
             faceEnergy[f] = Real(0);
         }
+    }
+
+    if (nRayFallback > 0 || nRayInvalid > 0)
+    {
+        LOG(2, "[wall] characteristic rays: fallback=%d invalid=%d",
+            static_cast<int>(nRayFallback), static_cast<int>(nRayInvalid));
     }
 
     //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
@@ -666,7 +765,6 @@ PetscErrorCode WaveChannel::computeFlux
     std::vector<Real>& fm  = buf.fm;
     std::vector<Real>& fe  = buf.fe;
     std::vector<Vec3>& fpv = buf.fpv;
-    WPD_TRACE(step, "wave:bcsDone");
     std::fill(fm.begin(), fm.end(), Real(0));
     std::fill(fe.begin(), fe.end(), Real(0));
     std::fill(fpv.begin(), fpv.end(), Vec3(0, 0, 0));
@@ -734,7 +832,6 @@ PetscErrorCode WaveChannel::computeFlux
             state.increment[nb].rhoE += fe[f]/Vn;
         }
     }
-    WPD_TRACE(step, "wave:rebuildDw");
 
     wallDiag.clear();
     for (PetscInt f = 0; f < nf; ++f)
@@ -768,6 +865,23 @@ PetscErrorCode WaveChannel::computeFlux
         d.a0  = 1.0 - std::exp(-d.eta);
         WallProps::evaluate(Fm, faceMom[f], Fe, faceEnergy[f],
                            n, Uw, d);
+        //- Tier 0: clean split on the throttled fluxes.  qRawWave is the
+        //- legacy q_w_wave; qThrottle is what the positivity limiter removed.
+        {
+            const Real th = buf.faceTheta[f];
+            const Real qRawWave = faceEnergy[f] - (Uw & faceMom[f]);
+            const Real qRawCorr = wallCorrEnergy[f] - (Uw & wallCorrMom[f]);
+            const Vec3 FmCross = cloud.crossedMomentum[f]/s;
+            const Real qRawCross = cloud.crossedEnergy[f]/s - (Uw & FmCross);
+            d.qWaveThr  = th*qRawWave;
+            d.qCorr     = th*qRawCorr;
+            d.qCross    = qRawCross;
+            d.qThrottle = (1.0 - th)*qRawWave;
+            d.dutDnGhost = wallDutDnGhost[f];
+            d.dutDnGas   = wallDutDnGas[f];
+            d.dTdnGhost = wallDTdnGhost[f];
+            d.dTdnGas   = wallDTdnGas[f];
+        }
         //- Tw is the IMPOSED wall temperature; the ghost state the face sees
         //- is reported separately as Tghost/rhoGhost.
         d.Tghost   = wallTF[f];
@@ -809,8 +923,13 @@ PetscErrorCode WaveChannel::computeFlux
         const PatchKind kind = mesh.patches[pk].kind;
         const Real s = dt*mesh.faceArea[f];
         ledger.addWave(kind, buf.faceTheta[f]*s*faceMass[f]);
+        ledger.addWaveEnergy
+        (
+            kind, buf.faceTheta[f]*s*(faceEnergy[f] + wallCorrEnergy[f])
+        );
         //- The parcel crossing is a real ledger entry.
         ledger.addParticle(kind, cloud.crossedMass[f]);
+        ledger.addParticleEnergy(kind, cloud.crossedEnergy[f]);
     }
 
     LOG

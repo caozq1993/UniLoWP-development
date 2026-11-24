@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <unordered_map>
 
 //- Free flight with exact face-crossing bookkeeping, and the rank
 //- boundary exchange of the parcels that leave an owned cell.
@@ -17,9 +19,9 @@ namespace wpd
 // free flight of parcel ip over `travel`, exact face-crossing bookkeeping
 PetscErrorCode ParticleCloud::fly
 (
-    PetscInt&   ip,
-    const Real  travel,
-    const PetscInt step
+    PetscInt&           ip,
+    const Real          travel,
+    const std::uint64_t streamBase
 )
 {
     PetscInt c = cell[ip];
@@ -32,10 +34,9 @@ PetscErrorCode ParticleCloud::fly
     Real rem = travel;
     PetscInt nZeros = 0;
 
-    Rng rng
-    (
-        cellStreamSeed(stepStreamSeed(props->seed, step, 1), RNGKey[ip])
-    );
+    //- Only a diffuse wall draws a random number, so the generator is built
+    //- on the first such hit and then reused for the rest of the flight.
+    std::optional<Rng> rng;
 
     for (PetscInt it = 0; it < maxSub; ++it)
     {
@@ -95,7 +96,7 @@ PetscErrorCode ParticleCloud::fly
         const Real xScale = std::fabs(xp.x) + std::fabs(xp.y) + std::fabs(xp.z);
         const Real epsDist = std::max
         (
-            1.0e-10*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
+            1.0e-10*mesh->cellLength[c],
             64.0*std::numeric_limits<Real>::epsilon()*xScale
         );
 
@@ -111,11 +112,12 @@ PetscErrorCode ParticleCloud::fly
                              *(0.5*magSqr(vp) + eip);
 
             Migrant m{};
-            m.fc = mesh->faceCenter[bestF];
             m.x = xp.x; m.y = xp.y; m.z = xp.z;
             m.vx = vp.x; m.vy = vp.y; m.vz = vp.z;
             m.ei = eip; m.mass = mp; m.rem = rem;
             m.RNGKey = RNGKey[ip];
+            m.faceId = faceIdentity64(mesh->faceCenter[bestF]);
+            m.destRank = mesh->cellRemoteRank[mesh->faceNeighbor[bestF]];
             outbox.push_back(m);
 
             alive[ip] = 0;
@@ -162,12 +164,6 @@ PetscErrorCode ParticleCloud::fly
             mpatch.name.c_str()
         );
 
-        //- [g2] Per-patch hit tally of this step.
-        if (static_cast<std::size_t>(patch) < patchHits.size())
-        {
-            ++patchHits[patch];
-        }
-
         switch ((*bcs)[patch].particleAction())
         {
             case ParticleAction::specular:
@@ -187,7 +183,8 @@ PetscErrorCode ParticleCloud::fly
                 const Vec3 vBefore = vp;
                 const Real eBefore = eip;
 
-                PetscCall(collideWall(ip, rng, bestF));
+                if (!rng) rng.emplace(cellStreamSeed(streamBase, RNGKey[ip]));
+                PetscCall(collideWall(ip, *rng, bestF));
                 ++nDiffuseHits;
                 vp = Vec3(vx[ip], vy[ip], vz[ip]);
 
@@ -268,7 +265,7 @@ PetscErrorCode ParticleCloud::fly
 
     const Real tol = std::max
     (
-        1.0e-8*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
+        1.0e-8*mesh->cellLength[c],
         4.0*std::numeric_limits<Real>::epsilon()
             *(std::fabs(xp.x) + std::fabs(xp.y) + std::fabs(xp.z))
     );
@@ -280,9 +277,11 @@ PetscErrorCode ParticleCloud::fly
         const Real s = (xp - mesh->faceCenter[fk]) & mesh->outwardNormal(c, fk);
         if (s > tol && s > violation) { violation = s; worstFace = fk; }
     }
+    //- This scan is exactly the half-space test of Mesh::insideCell(); reusing
+    //- its violation avoids a second topology sweep of the same cell.
     PetscCheck
     (
-        mesh->insideCell(c, xp, tol), mesh->comm, PETSC_ERR_PLIB,
+        violation <= tol, mesh->comm, PETSC_ERR_PLIB,
         "particle %d outside its cell %d after transport (dim=%d): "
         "x=(%.17g, %.17g, %.17g) v=(%.6g, %.6g, %.6g) tol=%.1e "
         "worstFace=%d violation=%.3e C=(%.17g, %.17g, %.17g)",
@@ -313,22 +312,24 @@ PetscErrorCode ParticleCloud::exchangeParticles
         return PETSC_SUCCESS;
     }
 
-    std::vector<PetscInt> procFaces;
-    for (PetscInt f = 0; f < mesh->nFaces; ++f)
+    const std::uint64_t streamBase = stepStreamSeed(props->seed, step, 1);
+    //- Exact face routing: a migrant carries the identity of the face it
+    //- crossed (the quantised centroid, which is mesh- and rank-independent),
+    //- so both sides resolve the face through one hash lookup instead of a
+    //- linear search over all rank-boundary faces.
+    if (!procFaceMapReady)
     {
-        if (mesh->faceKind[f] == FaceKind::processor) procFaces.push_back(f);
-    }
-    auto nearestProcFace = [&](const Vec3& fc) -> PetscInt
-    {
-        PetscInt best = -1;
-        Real bestD = GREAT_;
-        for (const PetscInt g : procFaces)
+        procFaceById.clear();
+        procFaceById.reserve(static_cast<std::size_t>(mesh->nFaces));
+        for (PetscInt f = 0; f < mesh->nFaces; ++f)
         {
-            const Real d = magSqr(mesh->faceCenter[g] - fc);
-            if (d < bestD) { bestD = d; best = g; }
+            if (mesh->faceKind[f] == FaceKind::processor)
+            {
+                procFaceById.emplace(faceIdentity64(mesh->faceCenter[f]), f);
+            }
         }
-        return best;
-    };
+        procFaceMapReady = true;
+    }
 
     const int nRanks = static_cast<int>(PetscGlobalSize);
     constexpr PetscInt maxRounds = 50;
@@ -353,27 +354,16 @@ PetscErrorCode ParticleCloud::exchangeParticles
         std::vector<std::vector<Migrant>> bins(nRanks);
         for (const Migrant& m : outbox)
         {
-            const PetscInt f = nearestProcFace(m.fc);
-            PetscCheck
-            (
-                f >= 0 && mesh->faceKind[f] == FaceKind::processor,
-                mesh->comm, PETSC_ERR_PLIB,
-                "migrant parcel has no matching local processor face"
-            );
-            const PetscInt r = mesh->cellRemoteRank[mesh->faceNeighbor[f]];
+            const PetscInt r = m.destRank;
             PetscCheck
             (
                 r >= 0 && r < nRanks && r != PetscGlobalRank,
                 mesh->comm, PETSC_ERR_PLIB,
-                "migrant parcel has no destination rank (face %d pt %d "
-                "kind %d owner %d ghost %d remote %d procRank %d)",
-                static_cast<int>(f),
-                static_cast<int>(mesh->facePoint(f)),
-                static_cast<int>(mesh->faceKind[f]),
-                static_cast<int>(mesh->faceOwner[f]),
-                static_cast<int>(mesh->faceNeighbor[f]),
+                "migrant parcel has no destination rank (faceId %llu "
+                "remote %d procRank %d)",
+                static_cast<unsigned long long>(m.faceId),
                 static_cast<int>(r),
-                static_cast<int>(procRank[f])
+                static_cast<int>(PetscGlobalRank)
             );
             bins[r].push_back(m);
         }
@@ -437,13 +427,15 @@ PetscErrorCode ParticleCloud::exchangeParticles
                 &m, recv.data() + static_cast<std::size_t>(k)*sizeof(Migrant),
                 sizeof(Migrant)
             );
-            const PetscInt f = nearestProcFace(m.fc);
+            const auto it = procFaceById.find(m.faceId);
             PetscCheck
             (
-                f >= 0 && mesh->faceKind[f] == FaceKind::processor,
-                mesh->comm, PETSC_ERR_PLIB,
-                "received parcel has no matching local processor face"
+                it != procFaceById.end(), mesh->comm, PETSC_ERR_PLIB,
+                "received parcel crosses face %llu, which is not a "
+                "local processor face",
+                static_cast<unsigned long long>(m.faceId)
             );
+            const PetscInt f = it->second;
 
             const PetscInt c = mesh->faceOwner[f];
             PetscCheck
@@ -457,7 +449,7 @@ PetscErrorCode ParticleCloud::exchangeParticles
                               + std::fabs(m.z);
             const Real epsDist = std::max
             (
-                1.0e-10*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
+                1.0e-10*mesh->cellLength[c],
                 64.0*std::numeric_limits<Real>::epsilon()*xScale
             );
             const Vec3 v(m.vx, m.vy, m.vz);
@@ -473,7 +465,7 @@ PetscErrorCode ParticleCloud::exchangeParticles
             }
             const Real tol = std::max
             (
-                1.0e-8*std::sqrt(std::max(mesh->cellVolume[c], VSMALL_)),
+                1.0e-8*mesh->cellLength[c],
                 4.0*std::numeric_limits<Real>::epsilon()
                     *(std::fabs(pos.x) + std::fabs(pos.y) + std::fabs(pos.z))
             );
@@ -507,7 +499,7 @@ PetscErrorCode ParticleCloud::exchangeParticles
             //- Finish the free flight that was interrupted by the crossing.
             if (m.rem > VSMALL_)
             {
-                PetscCall(fly(ip, m.rem, step));
+                PetscCall(fly(ip, m.rem, streamBase));
             }
         }
     }
