@@ -1,0 +1,48 @@
+"""Cylinder M5 Kn=1: stagnation-line density vs DUGKS and DSMC REF.
+
+Read:  output/cyl_m5_r0p01_kn1_quad.h5, REF/density.txt, REF/density_dsmc.txt
+Write: figures/cylinder_rerun_kn1_density.png
+"""
+import os
+import sys
+
+import numpy as np
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
+import wpd_io  # noqa: E402
+
+R0 = 0.01
+
+#- read: cell-centred fields and the two reference tables
+d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad.h5"))
+ref_dugks = np.loadtxt(os.path.join(HERE, "REF/density.txt"), skiprows=1)
+ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/density_dsmc.txt"), skiprows=1)
+
+#- process: keep the y ~ 0 band upstream of the front stagnation point at
+#- x = -R0, then sort by x
+m = (np.abs(d["y"]) < 0.005) & (d["x"] <= -R0)
+o = np.argsort(d["x"][m])
+
+#- plot
+fig, ax = plt.subplots(figsize=(8, 8))
+ax.plot(d["x"][m][o], d["rho"][m][o]*10000, "-", lw=2, color="C3",
+        label="UniLoWP")
+ax.plot(ref_dugks[:, 0], ref_dugks[:, 1]*10000, "s", ms=10, mfc="none",
+        color="k", ls="none", label="DUGKS")
+ax.plot(ref_dsmc[:, 0], ref_dsmc[:, 1]*10000, "^", ms=10, color="C0",
+        ls="none", label="DSMC")
+ax.set_xlabel("$x\\ (\\mathrm{m})$", fontsize=16)
+ax.set_ylabel("Density $(\\times 10^{4}\\ \\mathrm{kg/m^3})$", fontsize=16)
+ax.tick_params(labelsize=16)
+ax.grid(alpha=0.5)
+ax.legend(fontsize=16)
+ax.set_xlim(-0.1,)
+os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
+fig.savefig(os.path.join(HERE, "figures", "cylinder_rerun_kn1_density.png"),
+            dpi=150, bbox_inches="tight")
+print("wrote figures/cylinder_rerun_kn1_density.png")

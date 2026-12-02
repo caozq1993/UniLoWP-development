@@ -5,6 +5,7 @@
 
 #include "physics/kineticModel.H"
 #include "physics/relaxTarget.H"
+#include "state/kineticHorizon.H"
 
 namespace wpd
 {
@@ -218,6 +219,8 @@ inline GksState interfaceState
 }
 
 //- Conservative face-normal derivative, used by the A1 group (Eq.54).
+//- The two-point part (Phi_N - Phi_O)/(d.n) is the over-relaxed coefficient;
+//- the tangential remainder is removed by faceState.H::applySkewCorrection.
 struct FaceGradCons
 {
     Real drho      = 0;
@@ -442,6 +445,10 @@ inline void computeGksParts
     Real qn = 0;
     nsStress(mu, gas, g, dir, nd, tn, qn);
 
+    //- A0 group: the equilibrium flux of the single interface state U_Gamma of
+    //- Eq.(57).  The compatibility condition fixes that state, so this group is
+    //- a central Euler flux; the two-sided free-flight share of the same
+    //- variable belongs to the particle channel, not here.
     if (wallFace)
     {
         parts.fluxEquil[0] = 0;
@@ -453,22 +460,37 @@ inline void computeGksParts
     }
     else
     {
-        const Real s0 = std::sqrt(gas.R*T);
-        halfSpaceFlux(dir, nd, gas, rho, U, s0, true,  parts.fluxEquilPos);
-        halfSpaceFlux(dir, nd, gas, rho, U, s0, false, parts.fluxEquilNeg);
-        for (int n = 0; n < nd + 2; ++n)
+        const GksState st
+            = interfaceState(dir, nd, gas, conservedL, conservedR);
+        if (!(st.rho > SMALL_))
         {
-            parts.fluxEquil[n] =
-                parts.fluxEquilPos[n] + parts.fluxEquilNeg[n];
+            for (int n = 0; n < nd + 2; ++n) parts.fluxEquil[n] = 0;
+        }
+        else
+        {
+            const Real cpR = gas.cp()/gas.R;
+            parts.fluxEquil[0] = st.rho*st.U[dir];
+            for (int a = 0; a < nd; ++a)
+            {
+                parts.fluxEquil[1 + a] = st.rho*st.U[a]*st.U[dir]
+                    + ((a == dir) ? st.p : Real(0));
+            }
+            parts.fluxEquil[1 + nd] = st.rho*st.U[dir]
+                *(0.5*magSqr(st.U) + cpR*gas.R*st.T);
         }
     }
+
+    //- The A1 group is a Navier-Stokes correction measured against the same
+    //- interface equilibrium flux.
+    Real fluxEqCenter[NQMAX];
+    for (int n = 0; n < nd + 2; ++n) fluxEqCenter[n] = parts.fluxEquil[n];
 
     //- The Shakhov target changes only the normal energy flux, by
     //- (1/Pr - 1) q_n.  It is part of the first-order group.
     const Real qShakhov = shakhovHeatFluxCorrection(gas, qn);
 
     Real fluxFull[NQMAX];
-    for (int n = 0; n < nd + 2; ++n) fluxFull[n] = parts.fluxEquil[n];
+    for (int n = 0; n < nd + 2; ++n) fluxFull[n] = fluxEqCenter[n];
     for (int a = 0; a < nd; ++a) fluxFull[1 + a] -= tn[a];
 
     Real ue = 0;
@@ -490,54 +512,87 @@ inline void computeGksParts
     }
 }
 
+//- Terms absent from the pure-Maxwellian, G_t = 0 characteristic-wall K0
+//- integral.  Its spatial equilibrium-target variation already carries the
+//- ordinary NS part, so only the wall time moment and Shakhov q_n belong here.
+inline void characteristicWallCorrection
+(
+    const int          nd,
+    const GasModel&    gas,
+    const GksState&    st,
+    const FaceGrad&    g,
+    const FaceWeights& w,
+    const Real         dtStep,
+    Real&              normalMom,
+    Real&              energy
+)
+{
+    normalMom = 0;
+    energy = 0;
+    if (!(st.rho > 0) || !(st.T > 0) || !(st.p > 0)
+        || !(w.nuFace > SMALL_))
+    {
+        return;
+    }
+
+    //- A0/A1/bt of this wall face come from the single FaceWeights object, so
+    //- they cannot differ from the ones used by the wave flux itself.
+    const Real bt = (dtStep > VSMALL_)
+        ? (0.5*dtStep*w.A0Face - w.A1Face*w.tauFace) : Real(0);
+
+    Real Mdt[NQMAX] = {};
+    integralDtMoment(0, nd, st.rho, st.U, st.T, gas, g, Mdt, true);
+    normalMom = bt*Mdt[1];
+
+    const Real mu = st.p/w.nuFace;
+    Real tn[3] = {0, 0, 0};
+    Real qn = 0;
+    nsStress(mu, gas, g, 0, nd, tn, qn);
+    energy = w.A1Face*shakhovHeatFluxCorrection(gas, qn);
+}
+
 inline void waveFlux
 (
-    const int       dir,
-    const int       nd,
-    const GasModel& gas,
-    const Cons&     consL,
-    const Cons&     consR,
-    const FaceGrad& g,
-    const bool      wallFace,
-    const Real      etaCellL,   //- cell eta of the L side
-    const Real      etaCellR,   //- cell eta of the R side
-    const Real      nuFace,     //- face collision frequency (harmonic mean)
-    const Real      dtStep,
-    Real            F[NQMAX],
-    const bool      mirrorFace = false
+    const int          dir,
+    const int          nd,
+    const GasModel&    gas,
+    const Cons&        consL,
+    const Cons&        consR,
+    const FaceGrad&    g,
+    const bool         wallFace,
+    const FaceWeights& w,        //- single face eta with its A0/A1/tau
+    const Real         dtStep,
+    Real               F[NQMAX],
+    const bool         mirrorFace = false
 )
 {
     //- Eq.(43) of WPD-I and Eq.(45)-(46) of WPD-II: the wave flux is the
-    //- Euler flux of the single face state U_Gamma weighted by A0(eta_Gamma),
-    //- plus the Navier-Stokes correction weighted by A1(eta_Gamma).  A0 and
-    //- A1 are face quantities.  Weighting the two half-space equilibria by
-    //- their own cell eta (A0_L F+ + A0_R F-) is not the flux of any
-    //- admissible state: it breaks the algebraic complementarity
-    //- U = U_W + U_P at a face where eta jumps, and it slowly injects
-    //- total energy at expansion fronts.  Keep one face weight here.
-    const Real etaFace = 0.5*(etaCellL + etaCellR);
-    Real A0Face, A1Face;
-    horizonWeights(etaFace, A0Face, A1Face);
-
+    //- Euler flux of the single face state U_Gamma weighted by A0(etaFace),
+    //- plus the Navier-Stokes correction weighted by A1(etaFace).  A0 and A1
+    //- are face quantities, and both come from the same FaceWeights object
+    //- built by KineticHorizon, so the equilibrium, viscous and time-moment
+    //- groups can never use different horizon weights.
+    //- Weighting the two half-space equilibria by their own cell eta
+    //- (A0_L F+ + A0_R F-) is not the flux of any admissible state: it breaks
+    //- the algebraic complementarity U = U_W + U_P at a face where eta jumps.
     const bool includeDt = (dtStep > VSMALL_);
 
     GksParts p;
     computeGksParts
     (
-        dir, nd, gas, consL, consR, nuFace, g,
+        dir, nd, gas, consL, consR, w.nuFace, g,
         wallFace, includeDt, p
     );
 
-    const Real tauFace = (nuFace > SMALL_) ? 1.0/nuFace : Real(0);
     const Real bt = includeDt
-        ? (0.5*dtStep*A0Face - A1Face*tauFace) : Real(0);
+        ? (0.5*dtStep*w.A0Face - w.A1Face*w.tauFace) : Real(0);
 
     for (int n = 0; n < nd + 2; ++n)
     {
-        F[n] = A0Face*p.fluxEquil[n];
+        F[n] = w.A0Face*p.fluxEquil[n];
         if (!mirrorFace)
         {
-            F[n] += A1Face*p.fluxVisc[n] + bt*p.Mdt[n];
+            F[n] += w.A1Face*p.fluxVisc[n] + bt*p.Mdt[n];
         }
     }
 }

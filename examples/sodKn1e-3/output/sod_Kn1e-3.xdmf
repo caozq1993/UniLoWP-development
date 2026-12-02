@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="sod_Kn1e-3" GridType="Collection" CollectionType="Temporal">
+      <Grid Name="t0.14999999999999999" GridType="Uniform">
+        <Time Value="0.14999999999999999"/>
+        <Topology TopologyType="Triangle" NumberOfElements="400">
+          <DataItem Dimensions="400 3" NumberType="Int" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="402 3" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_Kn1e-3_000712.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+    </Grid>
+  </Domain>
+</Xdmf>

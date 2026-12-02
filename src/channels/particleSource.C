@@ -55,7 +55,8 @@ PetscErrorCode ParticleCloud::sampleWPD
 (
     const Real dt,
     const PetscInt step,
-    const std::vector<Real>& eta,
+    const std::vector<Real>& betaCell,     // particle source share exp(-eta_cell)
+    const std::vector<Real>& horizonTime,  // cell horizon T_c [s]
     const std::vector<Real>& nu,
     const std::vector<Real>& alpha,
     const std::vector<Real>& horizonTimeRate,
@@ -82,7 +83,8 @@ PetscErrorCode ParticleCloud::sampleWPD
     );
     PetscCheck
     (
-        eta.size() >= static_cast<std::size_t>(nc)
+        betaCell.size() >= static_cast<std::size_t>(nc)
+        && horizonTime.size() >= static_cast<std::size_t>(nc)
         && nu.size() >= static_cast<std::size_t>(nc)
         && alpha.size() >= static_cast<std::size_t>(nc)
         && horizonTimeRate.size() >= static_cast<std::size_t>(nc)
@@ -93,9 +95,12 @@ PetscErrorCode ParticleCloud::sampleWPD
         && mParcel.size() >= static_cast<std::size_t>(nc)
         && wave.size() >= static_cast<std::size_t>(nc), mesh->comm,
         PETSC_ERR_ARG_OUTOFRANGE,
-        "sampleWPD(%s): inconsistent input sizes eta=%d nu=%d alpha=%d "
-        "tot=%d target=%d grad=%d mParcel=%d wave=%d cells=%d", mode,
-        static_cast<int>(eta.size()), static_cast<int>(nu.size()),
+        "sampleWPD(%s): inconsistent input sizes beta=%d horizon=%d "
+        "nu=%d alpha=%d tot=%d target=%d grad=%d mParcel=%d wave=%d "
+        "cells=%d", mode,
+        static_cast<int>(betaCell.size()),
+        static_cast<int>(horizonTime.size()),
+        static_cast<int>(nu.size()),
         static_cast<int>(alpha.size()),
         static_cast<int>(tot.size()), static_cast<int>(target.size()),
         static_cast<int>(grad.size()), static_cast<int>(mParcel.size()),
@@ -139,13 +144,14 @@ PetscErrorCode ParticleCloud::sampleWPD
         }
 
         const Real Vcell = mesh->cellVolume[c];
-        const Real etaC = eta[c];
+        const Real betaC = betaCell[c];
         const Real nuC = nu[c];
         PetscCheck
         (
-            etaC >= 0 && std::isfinite(etaC), mesh->comm, PETSC_ERR_FP,
-            "sampleWPD(%s): invalid eta[%d]=%.6e", mode,
-            static_cast<int>(c), static_cast<double>(etaC)
+            betaC >= 0 && betaC <= 1 && std::isfinite(betaC),
+            mesh->comm, PETSC_ERR_FP,
+            "sampleWPD(%s): invalid beta[%d]=%.6e", mode,
+            static_cast<int>(c), static_cast<double>(betaC)
         );
         PetscCheck
         (
@@ -154,7 +160,7 @@ PetscErrorCode ParticleCloud::sampleWPD
             static_cast<int>(c), static_cast<double>(nuC)
         );
 
-        const Real share = std::exp(-etaC);
+        const Real share = betaC;
         const bool empty = !temperatureResolvable(w);
         const Real alphaC = (initial || empty) ? Real(1) : alpha[c];
         PetscCheck
@@ -225,7 +231,7 @@ PetscErrorCode ParticleCloud::sampleWPD
         (
             dMstep >= 0 && std::isfinite(dMstep), mesh->comm, PETSC_ERR_FP,
             "sampleWPD(%s): invalid source mass dM=%.6e at cell %d "
-            "(Pabs=%.6e exp(-eta)=%.6e rho=%.6e V=%.6e)", mode,
+            "(Pabs=%.6e beta=%.6e rho=%.6e V=%.6e)", mode,
             static_cast<double>(dMstep), static_cast<int>(c),
             static_cast<double>(Pabs), static_cast<double>(share),
             static_cast<double>(w.rho), static_cast<double>(Vcell)
@@ -334,12 +340,11 @@ PetscErrorCode ParticleCloud::sampleWPD
             const Real RT = Rgas*Tcell;
             const bool usePsi = (nDrawN > 1) && (oneMinusPr != 0)
                 && (pT > VSMALL_) && (magSqr(qPhys) > 0);
-            //- Eq.(67): the source is G_T(xi) at the horizon x_c - xi*T_h,
-            //- T_h = eta/nu.  One velocity fixes both the backward path and
-            //- the molecule, so xi is drawn from the cell Maxwellian and
-            //- carries the density ratio G_T(xi)/M_c(xi) of the horizon
-            //- state as its weight.
-            const Real Th = (nuC > VSMALL_) ? etaC/nuC : Real(0);
+            //- Eq.(67): the source is G_T(xi) at the horizon x_c - xi*T_h.
+            //- One velocity fixes both the backward path and the molecule, so
+            //- xi is drawn from the cell Maxwellian and carries the density
+            //- ratio G_T(xi)/M_c(xi) of the horizon state as its weight.
+            const Real Th = horizonTime[c];
 
             PetscInt nKept = 0;
             Real wSum = 0;
@@ -353,6 +358,8 @@ PetscErrorCode ParticleCloud::sampleWPD
                     std::sqrt(RT)*rng.gaussNormal(),
                     std::sqrt(RT)*rng.gaussNormal()
                 );
+                Vec3 pos(0, 0, 0);
+                PetscCall(mesh->sampleCellPoint(c, rng, pos));
                 const Vec3 dxH = -Th*xi;
 
                 Real rhoLoc = w.rho + (gcell.rho & dxH);
@@ -377,13 +384,15 @@ PetscErrorCode ParticleCloud::sampleWPD
                   + 1.5*std::log(Tcell/Tloc)
                   + 0.5*(magSqr(xi - Ucell)/RT
                          - magSqr(xi - Uloc)/(Rgas*Tloc));
-                const Real ratio = std::exp(std::min(lnRatio, Real(700.0)));
+                const Real ratio =
+                    std::exp(std::min(lnRatio, Real(700.0)));
 
                 Real wgt = 1.0;
                 if (ratio < 1.0)
                 {
-                    //- Thinning: a sample from a denser part of the proposal
-                    //- survives with probability ratio, at unit weight.
+                    //- Thinning: a sample from a denser part of the
+                    //- proposal survives with probability ratio, at
+                    //- unit weight.
                     if (rng.uniform01() >= ratio) continue;
                 }
                 else
@@ -391,16 +400,16 @@ PetscErrorCode ParticleCloud::sampleWPD
                     wgt = ratio;
                 }
 
-                PetscCall(mesh->sampleCellPoint(c, rng, posNew[nKept]));
                 vNew[nKept] = xi;
+                posNew[nKept] = pos;
                 eiNew[nKept] = 0.5*nRot*Rgas*Tloc;
 
                 if (usePsi)
                 {
-                    //- Shakhov polynomial at the horizon state.  q is itself
-                    //- O(tau), so shifting it again is second order; the O(1)
-                    //- factors (peculiar velocity, c^2/RT, pT) follow G_T at
-                    //- x - xi*T_h.
+                    //- Shakhov polynomial at the horizon state.  q is
+                    //- itself O(tau), so shifting it again is second
+                    //- order; the O(1) factors (peculiar velocity,
+                    //- c^2/RT, pT) follow G_T at x - xi*T_h.
                     const Real RTloc = Rgas*Tloc;
                     const Real pTloc = rhoLoc*RTloc;
                     if (pTloc > VSMALL_)
@@ -514,12 +523,7 @@ PetscErrorCode ParticleCloud::sampleWPD
             }
 
             //- Rows divided by the mass row: the mean velocity and the
-            //- translational energy per unit source mass of Eq.(75).  They
-            //- are the reporting reference only.  The batch is not shifted
-            //- or rescaled onto them: every sample already carries the
-            //- horizon-shifted state G_T(x - xi T_h), and forcing its mean
-            //- back onto the cell-centred rows of S would erase that
-            //- first-order content of Eq.(67).
+            //- translational energy per unit source mass of Eq.(75).
             const Vec3 Usrc = (1.0/S.m)*S.mU;
             const Real eTrans = S.mE/S.m;
             const Vec3 momTarget = dM*activeVector(Usrc, mesh->dim);
@@ -528,6 +532,42 @@ PetscErrorCode ParticleCloud::sampleWPD
             const bool energyTargetOk = qTransTarget > VSMALL_
                 && std::isfinite(static_cast<double>(qTransTarget));
             if (!energyTargetOk) ++nEnergyDegenerate;
+
+            //- Eq.(75): the batch must deliver dM, dM*Usrc and dM*eTarget.
+            //- The affine map therefore targets the horizon-weighted source
+            //- rows Usrc and the source translational energy, not the
+            //- cell-centred state: every node already carries
+            //- G_T(x - xi T_h) with its alpha weight, and shifting the batch
+            //- back onto Ucell/Tcell would erase that first-order content of
+            //- Eq.(67).  Only the sampling error of this batch is removed.
+            if (Ns > 1 && energyTargetOk)
+            {
+                Real mB = 0, m2B = 0;
+                Vec3 mvB(0, 0, 0);
+                for (PetscInt i = 0; i < Ns; ++i)
+                {
+                    mB += massNew[i];
+                    mvB += massNew[i]*vNew[i];
+                    m2B += massNew[i]*magSqr(vNew[i]);
+                }
+                const Vec3 Ub = (mB > VSMALL_)
+                    ? mvB*(1.0/mB) : Vec3(0, 0, 0);
+                //- Peculiar translational energy sum m|xi - Ub|^2 of the batch;
+                //- qTransTarget is the same quantity at the source rows.
+                const Real Cb = m2B - mB*magSqr(Ub);
+                if (Cb > VSMALL_ && qTransTarget > VSMALL_)
+                {
+                    const Real sT = std::sqrt(qTransTarget/Cb);
+                    for (PetscInt i = 0; i < Ns; ++i)
+                    {
+                        vNew[i] = Usrc + sT*(vNew[i] - Ub);
+                    }
+                }
+                else
+                {
+                    for (PetscInt i = 0; i < Ns; ++i) vNew[i] += (Usrc - Ub);
+                }
+            }
 
             Vec3 batchMom(0, 0, 0), batchQ(0, 0, 0);
             Real batchEnergy = 0, massActual = 0, eRotBatch = 0;
@@ -645,6 +685,18 @@ PetscErrorCode ParticleCloud::sampleWPD
     {
         minNEffGlobal = 0;
     }
+    //- The per-step skew warning is too noisy at level 1 (it can fire every
+    //- step); the counts[7] (skewBatches) diagnostic remains visible at the
+    //- debug level in the wpd-sample-order2 report above.
+    if (counts[7] > 0 && debugLevel() >= 2)
+    {
+        LOG
+        (
+            2, "[wpd-sample] %s step=%d skew: %d batches with N_eff<2 "
+            "(global min N_eff=%.2f, local)", mode, static_cast<int>(step),
+            static_cast<int>(counts[7]), static_cast<double>(minNEffGlobal)
+        );
+    }
 
     //- P1-2 (M2): report the alpha guard only when it actually fired, so a
     //- clean run does not print one line per call.
@@ -676,15 +728,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             "(%.3e kg left in the wave, local)", mode,
             static_cast<int>(step), static_cast<int>(nMassCap),
             static_cast<double>(massCapped)
-        );
-    }
-    if (counts[7] > 0)
-    {
-        LOG
-        (
-            1, "[wpd-sample] %s step=%d skew: %d batches with N_eff<2 "
-            "(global min N_eff=%.2f, local)", mode, static_cast<int>(step),
-            static_cast<int>(counts[7]), static_cast<double>(minNEffGlobal)
         );
     }
 
@@ -795,7 +838,7 @@ PetscErrorCode ParticleCloud::injectInflow
     const Real dt,
     const PetscInt step,
     const std::vector<Cons>& tot,
-    const std::vector<Real>& eta,
+    const std::vector<Real>& betaCell,     // particle share exp(-eta_cell)
     const std::vector<Real>& mParcelCell
 )
 {
@@ -890,10 +933,7 @@ PetscErrorCode ParticleCloud::injectInflow
                 expMassPatch += bc.influxMass(mpatch.rho, UnP, sig, Real(1))*A*dt;
             }
 
-            const Real etaC    = eta[c];
-            const Real shareEq = (etaC >= 0 && etaC < 40.0)
-                               ? std::exp(-etaC) : Real(0);
-            const Real parcelShare = shareEq;
+            const Real parcelShare = betaCell[c];
 
             const BoundaryCondition::Inflow st = bc.inflow(n);
             const Real sigIn = std::sqrt(std::max(gas.R*st.T, VSMALL_));

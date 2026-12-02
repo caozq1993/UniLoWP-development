@@ -44,7 +44,8 @@ Props::Props()
     steadyAverage(PETSC_FALSE), steadyAverageStart(0.0), steadyAverageEnd(0.0),
     wallAccommodation(1.0), wallT(0.0), wallAverage(PETSC_TRUE),
     wallAvgStart(0.2),
-    outputFile(""), debug(0),
+    outputFile(""), outputDouble(PETSC_FALSE),
+    outputCompression(4), debug(0),
     restartFile(""), restartWrite(PETSC_FALSE)
 {}
 
@@ -534,39 +535,6 @@ PetscErrorCode readProperties
             "scheme", filename, name.c_str()
         );
     }
-    {
-        auto lower = [](std::string s)
-        {
-            std::transform(s.begin(), s.end(), s.begin(),
-                           [](unsigned char ch)
-                           { return static_cast<char>(std::tolower(ch)); });
-            return s;
-        };
-        const std::string wallClosure  = lower(getStr(d, "wallClosure", "pressure"));
-        const std::string wallIncident = lower(getStr(d, "wallIncident", "face"));
-        const PetscInt    wallCorr     = getInt(d, "wallCorrection", 1, comm);
-
-        PetscCheck
-        (
-            wallClosure == "pressure", comm, PETSC_ERR_ARG_WRONG,
-            "'%s': wallClosure '%s' is no longer available -- the pressure "
-            "split is the only wall closure", filename, wallClosure.c_str()
-        );
-        PetscCheck
-        (
-            wallIncident == "face", comm, PETSC_ERR_ARG_WRONG,
-            "'%s': wallIncident '%s' is no longer available -- the "
-            "reconstructed face state is the only incident state",
-            filename, wallIncident.c_str()
-        );
-        PetscCheck
-        (
-            wallCorr == 1, comm, PETSC_ERR_ARG_WRONG,
-            "'%s': wallCorrection=%d is no longer available -- the particle "
-            "one-sided O(h) correction is always on", filename,
-            static_cast<int>(wallCorr)
-        );
-    }
     PetscCheck
     (
         props.prandtl > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
@@ -696,6 +664,23 @@ PetscErrorCode readProperties
 
     PetscCall(requireKeys(comm, d, filename, {"output"}));
     props.outputFile = getStr(d, "output", "");
+    props.outputDouble = static_cast<PetscBool>
+    (
+        getInt(d, "output.precision.double",
+               static_cast<PetscInt>(props.outputDouble), comm)
+    );
+    props.outputCompression = getInt
+    (
+        d, "output.compression", props.outputCompression, comm
+    );
+    PetscCheck
+    (
+        !has(d, "output.format"),
+        comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "'%s': 'output.format' is retired -- the only snapshot backend is "
+        "xdmf (parallel HDF5 + XDMF)",
+        filename
+    );
     props.debug      = getInt(d, "debug", props.debug, comm);
     props.restartFile = getStr(d, "restart.file", props.restartFile);
     PetscCall(requireKeys(comm, d, filename, {"initFieldsFile"}));

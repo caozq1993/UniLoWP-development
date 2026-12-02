@@ -30,7 +30,9 @@ PetscErrorCode ParticleChannel::sampleSource
     //- it neither flies nor undergoes survival until the next step.
     PetscCall(cloud.sampleWPD
     (
-        dt, step, derived.eta, derived.nu, derived.alphaSrc,
+        dt, step,
+        derived.horizon.betaCellField(), derived.horizon.horizonTimeField(),
+        derived.nu, derived.alphaSrc,
         derived.horizonTimeRate, derived.horizonTimeGrad, state.total,
         derived.target, derived.cgrad, derived.parcelMassCell,
         state.wave, initial
@@ -68,7 +70,8 @@ PetscErrorCode ParticleChannel::advance
     cloud.resetLedger();
     PetscCall(cloud.injectInflow
     (
-        dt, step, state.total, derived.eta, derived.parcelMassCell
+        dt, step, state.total, derived.horizon.betaCellField(),
+        derived.parcelMassCell
     ));
 
     //- Eq.(73): every persistent parcel flies for the full dt; all face

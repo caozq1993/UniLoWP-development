@@ -100,6 +100,10 @@ struct Props
 
     //- Output / debugging.
     std::string outputFile;
+    //- HDF5 dataset precision: single (float32) | double.
+    PetscBool   outputDouble;
+    //- HDF5 deflate level (0 = no compression).
+    PetscInt    outputCompression;
     PetscInt debug;
     std::string restartFile;
     PetscBool restartWrite;

@@ -129,7 +129,8 @@ public:
     (
         const Real   dt,
         const PetscInt step,
-        const std::vector<Real>& eta,
+        const std::vector<Real>& betaCell,     // particle share exp(-eta_cell)
+        const std::vector<Real>& horizonTime,  // cell horizon T_c [s]
         const std::vector<Real>& nu,
         const std::vector<Real>& alpha,
         const std::vector<Real>& horizonTimeRate,          // Eq.(66) d_t T_i per cell
@@ -160,7 +161,7 @@ public:
         const Real dt,
         const PetscInt step,
         const std::vector<Cons>& tot,
-        const std::vector<Real>& eta,   // WPD particle share e^{-eta}
+        const std::vector<Real>& betaCell,   // WPD particle share e^{-eta}
         const std::vector<Real>& mParcel
     );
 
@@ -182,10 +183,6 @@ public:
         std::vector<Vec3>&       q,
         std::vector<SymTensor>*  pi = nullptr
     ) const;
-
-    //- Live parcels per local cell.  The cell target is
-    //- e^{-eta_i} N_r, which reweight() maintains.
-    PetscErrorCode countPerCell(std::vector<PetscInt>& n) const;
 
     PetscErrorCode compact();
 

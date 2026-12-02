@@ -356,6 +356,10 @@ int main(int argc, char** argv)
             )
         );
         const Real defectM = (book.mass - mass0) + vac[0] + boundOut;
+
+        //- No model term is subtracted here: the total state is advanced by the
+        //- metered wave and parcel fluxes only, so both residuals are genuine
+        //- defects of the discrete update.
         const Real defectE = (book.energy - energy0) + vac[1] + boundEnergyOut;
         const Real scaleM = std::max(Real(1.0), std::fabs(mass0));
         const Real scaleE = std::max(Real(1.0), std::fabs(energy0));

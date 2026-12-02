@@ -104,13 +104,12 @@ PetscErrorCode WaveChannel::computeFlux
     const PetscInt nf = mesh.nFaces;
 
     const Vec3 planeNormal(0, 0, 1);
-      //- Tangential derivatives come from the RECONSTRUCTED slopes
-      //- (Eq.53-54), not from a cell Green-Gauss gradient; see reconstruction.C.
+    //- Tangential derivatives come from the RECONSTRUCTED LSQ slopes
+    //- (Eq.53-54); see reconstruction.C.
 
     for (Cons& w : state.increment) w = Cons();
 
     reserve(nf);
-
     //- F_W of every face, kept for the positivity factor below.
     std::vector<Real>& faceMass   = buf.faceMass;
     std::vector<Real>& faceEnergy = buf.faceEnergy;
@@ -166,11 +165,20 @@ PetscErrorCode WaveChannel::computeFlux
         FaceGrad fgrad;
         if (liveO && liveNb)
         {
-            const Real lenCellCenters = mag(mesh.cellCenter[nb] - mesh.cellCenter[o]);
-            PetscCheck(lenCellCenters > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
+            const Vec3 dCell = mesh.cellCenter[nb] - mesh.cellCenter[o];
+            //- The compact formula below sums to g . (x_N - x_O), whose
+            //- component along the face normal is the normal derivative.
+            //- Dividing by the full centre distance would divide by g . t
+            //- instead, i.e. it projects the gradient on the centre line.
+            //- On a long thin cell that line is nearly tangential to the
+            //- face, so the tangential variation would be injected into the
+            //- normal NS stress.  Use the normal projection, as the wall
+            //- path already does.
+            const Real lenNormal = std::fabs(dCell & e[0]);
+            PetscCheck(lenNormal > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
                        "degenerate cell-centre distance at face %d",
                        static_cast<int>(f));
-            const Real invLenCellCenters = 1.0/lenCellCenters;
+            const Real invLenCellCenters = 1.0/lenNormal;
 
             Cons cellO = state.total[o];
             cellO.rhoU = localise(state.total[o].rhoU, e, nd);
@@ -190,27 +198,26 @@ PetscErrorCode WaveChannel::computeFlux
             consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
             const FaceTanGrad& tg = recon.faceTangentialGrad(f);
             fillTangentialGrad(fgrad, tg, e, nd);
+            applySkewCorrection(fgrad, dCell, e, nd);
         }
 
-        const Real nuO = derived.nu[o];
-        const Real nuN = derived.nu[nb];
-        const Real nuFace = (nuO + nuN > VSMALL_)
-            ? 2.0*nuO*nuN/(nuO + nuN) : Real(0);
-        //- Cell horizon weights: the owner half space uses the owner cell's
-        //- eta, the neighbour half space the neighbour cell's eta.
-        //- etaCell = T_c nu_c is the quantity whose complement exp(-etaCell)
-        //- is the particle fraction of that cell, so this pairing keeps
-        //- A0(etaCell) + exp(-etaCell) = 1 at every face.
-        const Real etaCellOwner = derived.eta[o];
-        const Real etaCellNeighbour = derived.eta[nb];
+        //- Single interface construction: the face eta is the mean of the two
+        //- cell eta values and the face tau comes from the harmonic mean of
+        //- the two collision frequencies.
+        const FaceWeights fw = KineticHorizon::internalFace
+        (
+            derived.horizon.etaCell(static_cast<int>(o)),
+            derived.horizon.etaCell(static_cast<int>(nb)),
+            derived.nu[o], derived.nu[nb]
+        );
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            etaCellOwner, etaCellNeighbour, nuFace, dt, fluxFace
+            fw, dt, fluxFace
         );
-        faceMass[f]   = fluxFace[0];
+        faceMass[f] = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
         faceEnergy[f] = fluxFace[1 + nd];
     }
@@ -251,11 +258,12 @@ PetscErrorCode WaveChannel::computeFlux
         FaceGrad fgrad;
         if (liveO && liveG)
         {
-            const Real lenCellCenters = mag(mesh.cellCenter[ghost] - mesh.cellCenter[o]);
-            PetscCheck(lenCellCenters > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
+            const Vec3 dCell = mesh.cellCenter[ghost] - mesh.cellCenter[o];
+            const Real lenNormal = std::fabs(dCell & e[0]);
+            PetscCheck(lenNormal > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
                        "degenerate processor-face distance at face %d",
                        static_cast<int>(f));
-            const Real invLenCellCenters = 1.0/lenCellCenters;
+            const Real invLenCellCenters = 1.0/lenNormal;
 
             //- The neighbour rank ships its cell-centre state in the face pack
             //- in the global momentum frame.
@@ -282,27 +290,28 @@ PetscErrorCode WaveChannel::computeFlux
             consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
             const FaceTanGrad& tg = recon.faceTangentialGrad(f);
             fillTangentialGrad(fgrad, tg, e, nd);
+            applySkewCorrection(fgrad, dCell, e, nd);
         }
 
-        //- The face collision frequency (used for mu_ij and b_t only) is the
-        //- harmonic mean in nu; the horizon weights below are per cell.  The
-        //- owner's nu and eta arrive in the face pack: a ghost cell cannot
-        //- recompute them, because its local face set is truncated.
+        //- The owner's eta and nu arrive in the face pack: a ghost cell cannot
+        //- recompute them, because its local face set is truncated.  The face
+        //- weights are built from the same two-side rule as an internal face.
         const Real nuG = pk.nu;
-        const Real nuFace = (derived.nu[o] + nuG > VSMALL_)
-            ? 2.0*derived.nu[o]*nuG/(derived.nu[o] + nuG) : Real(0);
-        const Real etaCellOwner = derived.eta[o];
-        const Real etaCellGhost = pk.eta;
-        //- Cell eta of the face's L/R side (not a face average); waveFlux
-        //- applies each one to its own half space.
+        const Real etaCellOwner = derived.horizon.etaCell(static_cast<int>(o));
+        const Real etaCellGhost = pk.etaCell;
         const Real etaCellL = flip ? etaCellGhost : etaCellOwner;
         const Real etaCellR = flip ? etaCellOwner : etaCellGhost;
+        const Real nuL = flip ? nuG : derived.nu[o];
+        const Real nuR = flip ? derived.nu[o] : nuG;
+
+        const FaceWeights fw =
+            KineticHorizon::internalFace(etaCellL, etaCellR, nuL, nuR);
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            etaCellL, etaCellR, nuFace, dt, fluxFace
+            fw, dt, fluxFace
         );
 
         //- Canonical F points from the lower-rank cell to the higher one; the
@@ -391,6 +400,16 @@ PetscErrorCode WaveChannel::computeFlux
             gc.drhoU[a] = (consR.rhoU[a] - cellO.rhoU[a])*invDn;
         }
 
+        FaceGrad fgrad;
+        GksState ifs;
+        if (liveO)
+        {
+            ifs = interfaceState(0, nd, gas, totL, consR);
+            consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
+            const FaceTanGrad& tg = recon.faceTangentialGrad(f);
+            fillTangentialGrad(fgrad, tg, e, nd);
+        }
+
         //- Tier 0: record both A1 gradient inputs.  Ghost is the one used
         //- by the closure above; gas is the one-sided inner-neighbour slope,
         //- kept in the CSV to expose its sign reversal at eta ~ O(1).
@@ -416,14 +435,23 @@ PetscErrorCode WaveChannel::computeFlux
                 wallDTdnGas[f]  = wallDTdnGhost[f];
             }
         }
-        const Real nuFace = liveO ? derived.nu[o] : Real(0);
-        const Real etaCellOwner = liveO ? derived.eta[o] : Real(0);
+        //- Wall rule: no exterior fluid cell exists, so the owner cell
+        //- supplies eta and nu of the face.
+        const FaceWeights fw = liveO
+            ? KineticHorizon::wallFace
+              (
+                  derived.horizon.etaCell(static_cast<int>(o)),
+                  derived.nu[o]
+              )
+            : FaceWeights{};
         const PetscInt pkv = mesh.facePatch[f];
 
         //- The isothermal wall uses the half-space characteristic wave flux
-        //- (numerics/wallSolve.C) instead of the ghost-jump closure.  The
-        //- ghost state is still solved above for the wall diagnostics and the
-        //- particle correction.  Every other boundary keeps waveFlux().
+        //- (numerics/wallSolve.C) instead of the ghost-jump closure.  Its K0
+        //- integral contains the spatial equilibrium-target variation.  Add
+        //- only the two pieces absent from that pure-Maxwellian, G_t = 0 ray
+        //- target: the wall time-derivative moment and the Shakhov heat flux.
+        //- Adding all of A1*fluxVisc here would count the spatial NS part twice.
         if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::isothermalWall)
         {
             PetscCall(wallSolve.characteristicWaveFlux(f, primTL, e, wf));
@@ -432,31 +460,32 @@ PetscErrorCode WaveChannel::computeFlux
             faceEnergy[f] = wf.waveEnergy;
             nRayFallback += wf.rayFallback;
             nRayInvalid  += wf.rayInvalid;
+
+            if (liveO)
+            {
+                Real normalMom = 0, energy = 0;
+                characteristicWallCorrection
+                (
+                    nd, gas, ifs, fgrad, fw, dt, normalMom, energy
+                );
+                faceMom[f]    += normalMom*e[0];
+                faceEnergy[f] += energy;
+            }
         }
         else
         {
-            FaceGrad fgrad;
-            if (liveO)
-            {
-                const GksState ifs = interfaceState(0, nd, gas, totL, consR);
-                consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
-                const FaceTanGrad& tg = recon.faceTangentialGrad(f);
-                fillTangentialGrad(fgrad, tg, e, nd);
-            }
-
             Real fluxFace[NQMAX] = {};
             //- The ghost state is imposed, so both half spaces use the owner
-            //- cell's eta.
+            //- cell's face weights.
             waveFlux
             (
                 0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
-                etaCellOwner, etaCellOwner, nuFace, dt, fluxFace, wf.mirror
+                fw, dt, fluxFace, wf.mirror
             );
             faceMass[f]   = fluxFace[0];
             faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
             faceEnergy[f] = fluxFace[1 + nd];
         }
-
         if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::vacuum
             && faceMass[f] < 0)
         {
@@ -470,9 +499,7 @@ PetscErrorCode WaveChannel::computeFlux
     {
         LOG(2, "[wall] characteristic rays: fallback=%d invalid=%d",
             static_cast<int>(nRayFallback), static_cast<int>(nRayInvalid));
-    }
-
-    //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
+    }    //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
     //- exceed the mass it actually holds after the parcels of this step have
     //- left; otherwise a strong expansion or a near-vacuum interface can drive
     //- rho negative.  The parcel crossing is exact and is booked against the
@@ -576,11 +603,12 @@ PetscErrorCode WaveChannel::computeFlux
         PetscCall(recon.exchangeTheta(ctheta));
     }
 
-    //- B4: symmetric positivity factor.  The wave part of a face flux is a
-    //- per-cell A0-weighted combination of two half-space fluxes, so it is
-    //- not the flux of one realizable state; a cell whose neighbour has a
-    //- much larger A0 can therefore receive a momentum-heavy increment that
-    //- leaves eInt < 0.  The admissible set
+    //- B4: symmetric positivity factor.  The wave increment is the
+    //- A0(etaFace)-weighted equilibrium flux plus the A1(etaFace) Navier-Stokes
+    //- and b_t groups of one interface state; that combination is not the flux
+    //- of a single realizable state, so a cell whose neighbour has a much
+    //- larger etaFace can receive a momentum-heavy increment that leaves
+    //- eInt < 0.  The admissible set
     //-     G = { (rho, m, E) : rho > 0, E - |m|^2/(2 rho) > 0 }
     //- is convex (Zhang & Shu, JCP 229 (2010), Lemma 2.1).  Along the affine
     //- path U(beta) = U(0) + beta*dU_wave the admissible beta therefore form
@@ -861,8 +889,26 @@ PetscErrorCode WaveChannel::computeFlux
         d.theta  = std::atan2(d.centre.y, d.centre.x)*180.0/3.14159265358979;
         if (d.theta < 0) d.theta += 360.0;
         d.area   = mesh.faceArea[f];
-        d.eta = derived.horizon[o]*derived.nu[o];
-        d.a0  = 1.0 - std::exp(-d.eta);
+        d.eta = derived.horizon.etaCell(static_cast<int>(o));
+        d.a0  = derived.horizon.A0Cell(static_cast<int>(o));
+        //- Admission metrics: cell height over the wall face, the
+        //- tangential/normal ratio, and the hydraulic radius over the local
+        //- mean free path.  Reported only; never used by the flux.
+        {
+            const Real vol   = mesh.cellVolume[o];
+            const Real aFace = mesh.faceArea[f];
+            Real perim = 0;
+            const PetscInt nfc = mesh.faceCount(o);
+            for (PetscInt k = 0; k < nfc; ++k)
+            {
+                perim += mesh.faceArea[mesh.faceAt(o, k)];
+            }
+            d.hNorm  = (aFace > VSMALL_) ? 2.0*vol/aFace : Real(0);
+            d.aspect = (d.hNorm > VSMALL_) ? aFace/d.hNorm : Real(0);
+            d.lambdaWall = props.meanFreePath(wallRhoF[f]);
+            d.rOverLambda = (perim > VSMALL_ && d.lambdaWall > VSMALL_)
+                ? (vol/perim)/d.lambdaWall : Real(0);
+        }
         WallProps::evaluate(Fm, faceMom[f], Fe, faceEnergy[f],
                            n, Uw, d);
         //- Tier 0: clean split on the throttled fluxes.  qRawWave is the
@@ -877,6 +923,13 @@ PetscErrorCode WaveChannel::computeFlux
             d.qCorr     = th*qRawCorr;
             d.qCross    = qRawCross;
             d.qThrottle = (1.0 - th)*qRawWave;
+            d.pCorr = th*(wallCorrMom[f] & n);
+            {
+                const Real rhoO = state.total[o].rho;
+                const Real vol  = mesh.cellVolume[o];
+                d.mpFrac = (rhoO > VSMALL_ && vol > VSMALL_)
+                    ? cloud.cellMass[o]/(rhoO*vol) : Real(0);
+            }
             d.dutDnGhost = wallDutDnGhost[f];
             d.dutDnGas   = wallDutDnGas[f];
             d.dTdnGhost = wallDTdnGhost[f];

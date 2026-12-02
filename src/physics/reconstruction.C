@@ -113,14 +113,15 @@ Reconstruction::Reconstruction
 PetscErrorCode Reconstruction::update
 (
     const std::vector<Cons>& tot,
-    const std::vector<Real>* eta,
+    const std::vector<Real>* etaCell,
     const std::vector<Real>* nu
 )
 {
     PetscCall(computePrimitiveValues(tot));
+    PetscCall(computeCellGradients());
     PetscCall(computeFaceIncrements(tot));
     PetscCall(computeTangentialGradients());
-    PetscCall(exchangeFacePacks(tot, eta, nu));
+    PetscCall(exchangeFacePacks(tot, etaCell, nu));
 
     LOG
     (
@@ -157,6 +158,105 @@ PetscErrorCode Reconstruction::computePrimitiveValues
         pU0[c]  = u0;
         pU1[c]  = u1;
         pU2[c]  = u2;
+    }
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode Reconstruction::computeCellGradients()
+{
+    const PetscInt nc = mesh.nCells;
+    gRho.assign(static_cast<std::size_t>(nc), Vec3(0, 0, 0));
+    gT.assign(static_cast<std::size_t>(nc), Vec3(0, 0, 0));
+    gU0.assign(static_cast<std::size_t>(nc), Vec3(0, 0, 0));
+    gU1.assign(static_cast<std::size_t>(nc), Vec3(0, 0, 0));
+    gU2.assign(static_cast<std::size_t>(nc), Vec3(0, 0, 0));
+
+    //- Solve the symmetric normal equations A g = b for a small system.
+    auto solve = [](const Real a[3][3], const Real b[3], const int n,
+                    Real out[3]) -> bool
+    {
+        Real m[3][4];
+        for (int i = 0; i < n; ++i)
+        {
+            for (int k = 0; k < n; ++k) m[i][k] = a[i][k];
+            m[i][n] = b[i];
+        }
+        Real scale = 0;
+        for (int i = 0; i < n; ++i) scale += std::fabs(m[i][i]);
+        if (!(scale > VSMALL_)) return false;
+
+        for (int i = 0; i < n; ++i)
+        {
+            int piv = i;
+            for (int r = i + 1; r < n; ++r)
+            {
+                if (std::fabs(m[r][i]) > std::fabs(m[piv][i])) piv = r;
+            }
+            if (std::fabs(m[piv][i]) <= 1.0e-10*scale) return false;
+            if (piv != i)
+            {
+                for (int k = 0; k <= n; ++k) std::swap(m[i][k], m[piv][k]);
+            }
+            for (int r = 0; r < n; ++r)
+            {
+                if (r == i) continue;
+                const Real f = m[r][i]/m[i][i];
+                for (int k = 0; k <= n; ++k) m[r][k] -= f*m[i][k];
+            }
+        }
+        for (int i = 0; i < 3; ++i) out[i] = 0;
+        for (int i = 0; i < n; ++i) out[i] = m[i][n]/m[i][i];
+        return true;
+    };
+
+    for (PetscInt c = 0; c < nc; ++c)
+    {
+        Real a[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+        Real bR[3] = {0, 0, 0}, bT[3] = {0, 0, 0};
+        Real b0[3] = {0, 0, 0}, b1[3] = {0, 0, 0}, b2[3] = {0, 0, 0};
+
+        PetscInt nUsed = 0;
+        const PetscInt nf = mesh.faceCount(c);
+        for (PetscInt j = 0; j < nf; ++j)
+        {
+            const PetscInt nb = mesh.otherCell(c, mesh.faceAt(c, j));
+            if (nb < 0) continue;
+
+            const Vec3 d = mesh.cellCenter[nb] - mesh.cellCenter[c];
+            const Real dx[3] = {d.x, d.y, (nd >= 3) ? d.z : Real(0)};
+            const Real dr = pRho[nb] - pRho[c];
+            const Real dt = pT[nb] - pT[c];
+            const Real d0 = pU0[nb] - pU0[c];
+            const Real d1 = pU1[nb] - pU1[c];
+            const Real d2 = pU2[nb] - pU2[c];
+
+            for (int i = 0; i < nd; ++i)
+            {
+                for (int k = 0; k < nd; ++k) a[i][k] += dx[i]*dx[k];
+                bR[i] += dx[i]*dr;
+                bT[i] += dx[i]*dt;
+                b0[i] += dx[i]*d0;
+                b1[i] += dx[i]*d1;
+                b2[i] += dx[i]*d2;
+            }
+            ++nUsed;
+        }
+
+        if (nUsed < nd) continue;   //- not enough geometry: first order
+
+        Real gr[3] = {0, 0, 0}, gt[3] = {0, 0, 0};
+        Real g0[3] = {0, 0, 0}, g1[3] = {0, 0, 0}, g2[3] = {0, 0, 0};
+        if (!solve(a, bR, nd, gr)) continue;
+        if (!solve(a, bT, nd, gt)) continue;
+        if (!solve(a, b0, nd, g0)) continue;
+        if (!solve(a, b1, nd, g1)) continue;
+        if (!solve(a, b2, nd, g2)) continue;
+
+        gRho[c] = Vec3(gr[0], gr[1], gr[2]);
+        gT[c]   = Vec3(gt[0], gt[1], gt[2]);
+        gU0[c]  = Vec3(g0[0], g0[1], g0[2]);
+        gU1[c]  = Vec3(g1[0], g1[1], g1[2]);
+        gU2[c]  = Vec3(g2[0], g2[1], g2[2]);
     }
     return PETSC_SUCCESS;
 }
@@ -217,44 +317,41 @@ PetscErrorCode Reconstruction::computeFaceIncrements
         }
     }
 
-    auto oppositeNeighbour = [&](const PetscInt c, const PetscInt targetFace,
-                                 const Vec3& dvec, PetscInt& bestNb,
-                                 Real& bestLen) -> void
+    //- LSQ one-sided slope for ALL faces (internal and boundary): the cell's
+    //- LSQ gradient of the conserved component projected on the centre
+    //- distance (boundary: centre-to-face-point).  For a linear field the
+    //- projection equals the centre jump exactly on ANY cell shape, so the
+    //- reconstructed face state is linear-exact.  The older opposite-neighbour
+    //- difference is not linear-exact: on triangles its "opposite" neighbour
+    //- sits at +-60 degrees, and the van Leer harmonic mean then biases the
+    //- face state by O(30-50%) of the jump, which feeds a mesh-structured
+    //- face-pressure error into the A0 equilibrium flux.  The limiter still
+    //- compares against bJump, so no new extrema appear; cells without a
+    //- usable LSQ gradient keep slope 0 (first order).
+    auto gConsDot = [&](const PetscInt c, const int k, const Vec3& d) -> Real
     {
-        bestNb  = -1;
-        bestLen = 0;
-        const Real dlen = mag(dvec);
-        if (!(dlen > VSMALL_)) return;
-
-        Real bestDot = GREAT_;
-        PetscInt nbBest = -1;
-        Real lenBest = 0;
-        const PetscInt nf = mesh.faceCount(c);
-        for (PetscInt j = 0; j < nf; ++j)
+        const Real cv = 0.5*static_cast<Real>(gas.nDOF)*gas.R;
+        Vec3 g(0, 0, 0);
+        if (k == 0)
         {
-            const PetscInt fk = mesh.faceAt(c, j);
-            if (fk == targetFace) continue;
-            const PetscInt on = mesh.otherCell(c, fk);
-            if (on < 0) continue;
-            const Vec3 dir = mesh.cellCenter[on] - mesh.cellCenter[c];
-            const Real L = mag(dir);
-            if (!(L > VSMALL_)) continue;
-            const Real dot = (dir & dvec)/(L*dlen);
-            if (dot < bestDot) { bestDot = dot; nbBest = on; lenBest = L; }
+            g = gRho[c];
         }
-
-        //- No genuinely opposite neighbour (corner cell, highly skewed mesh):
-        //- leave the slope at zero, i.e. first order on that side.
-        if (nbBest < 0 || bestDot > -0.2) return;
-        bestNb  = nbBest;
-        bestLen = lenBest;
-    };
-
-    auto slopeFrom = [&](const PetscInt c, const PetscInt nb, const Real dl,
-                         const Real len, const int k) -> Real
-    {
-        if (nb < 0) return 0;
-        return (comp(tot[c], k) - comp(tot[nb], k))*(dl/len);
+        else if (k <= nd)
+        {
+            const Real uk = (k == 1) ? pU0[c] : ((k == 2) ? pU1[c] : pU2[c]);
+            const Vec3& gk = (k == 1) ? gU0[c] : ((k == 2) ? gU1[c] : gU2[c]);
+            g = uk*gRho[c] + pRho[c]*gk;
+        }
+        else
+        {
+            const Real U2 = pU0[c]*pU0[c] + pU1[c]*pU1[c]
+                          + ((nd >= 3) ? pU2[c]*pU2[c] : Real(0));
+            Vec3 uDotG = pU0[c]*gU0[c] + pU1[c]*gU1[c];
+            if (nd >= 3) uDotG += pU2[c]*gU2[c];
+            g = (0.5*U2 + cv*pT[c])*gRho[c] + pRho[c]*uDotG
+              + pRho[c]*cv*gT[c];
+        }
+        return g & d;
     };
 
     PetscInt nInternal = 0, nBoundary = 0;
@@ -273,22 +370,15 @@ PetscErrorCode Reconstruction::computeFaceIncrements
             const bool internalOwned =
                 mesh.owned(nb) && mesh.faceKind[f] == FaceKind::internal;
 
-            PetscInt nbO = -1, nbN = -1;
-            Real lenO = 0, lenN = 0;
-            oppositeNeighbour(o, f, dO, nbO, lenO);
-            if (internalOwned) oppositeNeighbour(nb, f, dN, nbN, lenN);
-            const Real dlO = mag(dO);
-            const Real dlN = mag(dN);
-
             for (PetscInt k = 0; k < ncg; ++k)
             {
                 const Real bJump = comp(tot[nb], k) - comp(tot[o], k);
-                const Real aO = slopeFrom(o, nbO, dlO, lenO, k);
+                const Real aO = gConsDot(o, k, dO);
                 incOwner[f][k] = 0.5*limitedSlope(limiter, aO, bJump);
 
                 if (internalOwned)
                 {
-                    const Real aN = slopeFrom(nb, nbN, dlN, lenN, k);
+                    const Real aN = gConsDot(nb, k, dN);
                     incNbr[f][k] = 0.5*limitedSlope(limiter, aN, -bJump);
                 }
             }
@@ -296,15 +386,17 @@ PetscErrorCode Reconstruction::computeFaceIncrements
         }
         else
         {
+            //- Boundary face state: the owning cell's LSQ gradient projected
+            //- onto the centre-to-face distance, clamped to the cell extrema.
+            //- For a linear field the projection reproduces the exact value at
+            //- the face point on ANY cell shape (same argument as the internal
+            //- branch), so no opposite-neighbour +-60-degree bias or
+            //- first-order fallback enters the wall state.
             const Vec3 dFace = mesh.faceCenter[f] - mesh.cellCenter[o];
-            PetscInt nbO = -1;
-            Real lenO = 0;
-            oppositeNeighbour(o, f, dFace, nbO, lenO);
-            const Real dlO = mag(dFace);
             for (PetscInt k = 0; k < ncg; ++k)
             {
                 const Real phiC = comp(tot[o], k);
-                const Real slope = slopeFrom(o, nbO, dlO, lenO, k);
+                const Real slope = gConsDot(o, k, dFace);
                 Real val = phiC + limitedSlope(limiter, slope, slope);
                 val = std::min(std::max(val, lo[o][k]), hi[o][k]);
                 incOwner[f][k] = val - phiC;
@@ -446,22 +538,23 @@ FaceTanGrad Reconstruction::sideTangentialGrad
 {
     FaceTanGrad g;
 
-    //- One neighbour scan per direction serves all five primitive fields.
-    const DirStencil s1 = dirStencil(cell, e[1]);
-    g.rho = slopeFromStencil(pRho, cell, s1)*e[1];
-    g.T   = slopeFromStencil(pT,   cell, s1)*e[1];
-    g.u0  = slopeFromStencil(pU0,  cell, s1)*e[1];
-    g.u1  = slopeFromStencil(pU1,  cell, s1)*e[1];
-    g.u2  = slopeFromStencil(pU2,  cell, s1)*e[1];
+    //- The tangential derivative is the least-squares cell gradient projected
+    //- on the tangential direction: exact for a linear field on any convex
+    //- cell, so a uniform flow gives exactly zero.  The former direction-pair
+    //- stencil was under-determined on a triangle.
+    g.rho = (gRho[cell] & e[1])*e[1];
+    g.T   = (gT[cell]   & e[1])*e[1];
+    g.u0  = (gU0[cell]  & e[1])*e[1];
+    g.u1  = (gU1[cell]  & e[1])*e[1];
+    g.u2  = (gU2[cell]  & e[1])*e[1];
 
     if (nd >= 3)
     {
-        const DirStencil s2 = dirStencil(cell, e[2]);
-        g.rho += slopeFromStencil(pRho, cell, s2)*e[2];
-        g.T   += slopeFromStencil(pT,   cell, s2)*e[2];
-        g.u0  += slopeFromStencil(pU0,  cell, s2)*e[2];
-        g.u1  += slopeFromStencil(pU1,  cell, s2)*e[2];
-        g.u2  += slopeFromStencil(pU2,  cell, s2)*e[2];
+        g.rho += (gRho[cell] & e[2])*e[2];
+        g.T   += (gT[cell]   & e[2])*e[2];
+        g.u0  += (gU0[cell]  & e[2])*e[2];
+        g.u1  += (gU1[cell]  & e[2])*e[2];
+        g.u2  += (gU2[cell]  & e[2])*e[2];
     }
     return g;
 }
@@ -542,7 +635,7 @@ Cons Reconstruction::faceState
 PetscErrorCode Reconstruction::exchangeFacePacks
 (
     const std::vector<Cons>& tot,
-    const std::vector<Real>* eta,
+    const std::vector<Real>* etaCell,
     const std::vector<Real>* nu
 )
 {
@@ -605,8 +698,8 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         //- Horizon weight and collision frequency of the owner cell.  The
         //- ghost copy cannot recompute them (its local face set is
         //- truncated), so the receiver must use these values in the flux.
-        rec[25] = (eta != nullptr) ? (*eta)[o] : Real(0);
-        rec[26] = (nu  != nullptr) ? (*nu)[o]  : Real(0);
+        rec[25] = (etaCell != nullptr) ? (*etaCell)[o] : Real(0);
+        rec[26] = (nu      != nullptr) ? (*nu)[o]      : Real(0);
 
         recOfFace[f] = rec;
         hasRec[f] = 1;
@@ -755,8 +848,8 @@ PetscErrorCode Reconstruction::exchangeFacePacks
             pk.tan.u0  = Vec3(p[16], p[17], p[18]);
             pk.tan.u1  = Vec3(p[19], p[20], p[21]);
             pk.tan.u2  = Vec3(p[22], p[23], p[24]);
-            pk.eta = p[25];
-            pk.nu  = p[26];
+            pk.etaCell = p[25];
+            pk.nu      = p[26];
             nbrPacks[f] = pk;
             hasNbr[f] = 1;
             procRank[f] = r;

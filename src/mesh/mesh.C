@@ -934,8 +934,131 @@ PetscErrorCode Mesh::orderedCellVertices
                 }
             }
         }
+        else if (uniq.size() == 6)
+        {
+            //- Triangular prism.  XDMF/VTK expect the two triangular faces as
+            //- [b0,b1,b2, t0,t1,t2] with t_i the vertex joined to b_i by a
+            //- vertical edge.  The plain unique-vertex list (face discovery
+            //- order) does not satisfy that, which inverts/degenerates the
+            //- prisms in ParaView, so pair the triangles here.
+            auto cyclicFace =
+                [&](const PetscInt f, std::vector<PetscInt>& fv)
+                -> PetscErrorCode
+            {
+                PetscCall(faceVertexPoints(f, fv));
 
-        //- Non-hex 3-D cells: fall back to the unique vertex list.
+                Vec3 nrm(0, 0, 0);
+                const Vec3 p0 = vertices[fv[0] - vertexStart];
+                for (std::size_t k = 1; k + 1 < fv.size(); ++k)
+                {
+                    const Vec3 a = vertices[fv[k] - vertexStart] - p0;
+                    const Vec3 b = vertices[fv[k + 1] - vertexStart] - p0;
+                    nrm += a ^ b;
+                }
+                if ((nrm & outwardNormal(cell, f)) < 0)
+                {
+                    std::reverse(fv.begin(), fv.end());
+                }
+                return PETSC_SUCCESS;
+            };
+
+            std::vector<PetscInt> triA, triB;
+            const PetscInt nf = faceCount(cell);
+            for (PetscInt k = 0; k < nf; ++k)
+            {
+                std::vector<PetscInt> fv;
+                PetscCall(cyclicFace(faceAt(cell, k), fv));
+                if (fv.size() == 3)
+                {
+                    if (triA.empty()) triA = std::move(fv);
+                    else if (triB.empty()) triB = std::move(fv);
+                }
+            }
+
+            if (triA.size() == 3 && triB.size() == 3)
+            {
+                std::vector<PetscInt> ordered(6, -1);
+                ordered[0] = triA[0];
+                ordered[1] = triA[1];
+                ordered[2] = triA[2];
+
+                for (PetscInt i = 0; i < 3; ++i)
+                {
+                    const PetscInt b = triA[static_cast<std::size_t>(i)];
+                    for (PetscInt t = 0; t < 3; ++t)
+                    {
+                        const PetscInt tv = triB[static_cast<std::size_t>(t)];
+                        bool joined = false;
+                        for (PetscInt k = 0; k < nf && !joined; ++k)
+                        {
+                            PetscInt ne = 0;
+                            const PetscInt* ec = nullptr;
+                            PetscCall(DMPlexGetConeSize
+                                      (dm, facePoint(faceAt(cell, k)), &ne));
+                            PetscCall(DMPlexGetCone
+                                      (dm, facePoint(faceAt(cell, k)), &ec));
+                            for (PetscInt q = 0; q < ne; ++q)
+                            {
+                                PetscInt nv = 0;
+                                const PetscInt* ev = nullptr;
+                                PetscCall(DMPlexGetConeSize(dm, ec[q], &nv));
+                                PetscCall(DMPlexGetCone(dm, ec[q], &ev));
+                                if (nv != 2) continue;
+                                if ((ev[0] == b && ev[1] == tv)
+                                    || (ev[0] == tv && ev[1] == b))
+                                {
+                                    joined = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (joined)
+                        {
+                            ordered[static_cast<std::size_t>(3 + i)] = tv;
+                            break;
+                        }
+                    }
+                }
+
+                bool complete = true;
+                for (const PetscInt v : ordered) complete = complete && (v >= 0);
+                if (complete)
+                {
+                    auto P = [&](const int k) -> Vec3
+                    {
+                        return vertices[ordered[static_cast<std::size_t>(k)]
+                                        - vertexStart];
+                    };
+                    auto tet6 = [&](const int a, const int b,
+                                    const int c, const int d) -> Real
+                    {
+                        return (P(b) - P(a))
+                               & ((P(c) - P(a)) ^ (P(d) - P(a)));
+                    };
+                    const Real V = tet6(0, 1, 2, 3) + tet6(1, 2, 3, 4)
+                                 + tet6(2, 3, 4, 5);
+                    if (V < 0)
+                    {
+                        //- swapped bottom/top: same prism, positive volume.
+                        std::vector<PetscInt> flipped(6);
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            flipped[static_cast<std::size_t>(k)] =
+                                ordered[static_cast<std::size_t>(3 + k)];
+                            flipped[static_cast<std::size_t>(3 + k)] =
+                                ordered[static_cast<std::size_t>(k)];
+                        }
+                        ordered.swap(flipped);
+                    }
+
+                    verts = ordered;
+                    for (PetscInt& v : verts) v -= vertexStart;
+                    return PETSC_SUCCESS;
+                }
+            }
+        }
+
+        //- Non-hex/non-wedge 3-D cells: fall back to the unique vertex list.
         verts = uniq;
         for (PetscInt& v : verts) v -= vertexStart;
         return PETSC_SUCCESS;

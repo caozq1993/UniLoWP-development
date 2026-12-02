@@ -23,7 +23,7 @@ Solver::Solver(Mesh& meshIn, const Props& propsIn)
     ledger(),
     wave(meshIn, propsIn, gas, bcs, recon, derived, state, cloud, ledger),
     particles(derived, state, cloud),
-    writer(meshIn, gas),
+    writer(meshIn, gas, propsIn.outputDouble, propsIn.outputCompression),
     restart(meshIn, state, cloud),
     nd(meshIn.dim),
     ncomp(meshIn.dim + 2),
@@ -84,7 +84,7 @@ PetscErrorCode Solver::initialize()
         LOG
         (
             0, "[steadyAvg] cell-state averaging over [%.4e, %.4e] s "
-            "(one sample per time step, written as <stem>_mean.csv)",
+            "(one sample per time step, written as <stem>_mean.xdmf)",
             static_cast<double>(props.steadyAverageStart),
             static_cast<double>(props.steadyAverageEnd)
         );
@@ -164,7 +164,13 @@ PetscErrorCode Solver::initialize()
     PetscCall(derived.computeHorizon(state));
     PetscCall(derived.computeParcelResolution(state));
     PetscCall(updateWaveState());
-    PetscCall(recon.update(state.total, &derived.eta, &derived.nu));
+    PetscCall
+    (
+        recon.update
+        (
+            state.total, &derived.horizon.etaCellField(), &derived.nu
+        )
+    );
     PetscCall(writeFields());
     PetscCall(fields.refresh(state.total));
 
@@ -298,7 +304,15 @@ PetscErrorCode Solver::setInitialState()
 
 PetscErrorCode Solver::updateParticleMoments()
 {
+    //- Eq.(72): U_P is read off the transported parcel book.  It feeds the
+    //- particle channel of the update and the wave residual U_W = U - U_P of
+    //- Eq.(80).  It never overwrites the total state: Eq.(51) advances U by
+    //- the wave and parcel fluxes only, and the identity U_P = U_W = U holds
+    //- only for a uniform equilibrium where P = (1-A0) M.  Off equilibrium the
+    //- two books differ by the genuine first-order moment -A1 tau D_t G_0 of
+    //- Eq.(60), so any per-step projection of U onto U_P removes physics.
     PetscCall(cloud.moments(state.particle));
+
     return PETSC_SUCCESS;
 }
 
@@ -439,7 +453,7 @@ PetscErrorCode Solver::updateSourceFactor(const Real dt)
     {
         Real alpha = 0;
         const Cons& w = state.total[c];
-        const Real horizonTime = derived.horizon[c];
+        const Real horizonTime = derived.horizon.horizonTime(c);
 
         if (mesh.owned(c) && w.rho > rhoFloorFlux
             && horizonTime > VSMALL_)
@@ -450,24 +464,29 @@ PetscErrorCode Solver::updateSourceFactor(const Real dt)
                 ? (horizonTime - derived.horizonTimePrev[c])/derived.prevDt
                 : Real(0);
             const Real advect = (um > VSMALL_)
-                ? recon.directionalSlope(derived.horizon, c, u/um)*um : Real(0);
+                ? recon.directionalSlope
+                  (
+                      derived.horizon.horizonTimeField(), c, u/um
+                  )*um : Real(0);
             Real a = 1.0 - horizonTimeRate - advect;
             if (!(a > 0) || !std::isfinite(a)) a = 0;
             alpha = a;
             //- grad T_i from the same limited slopes (Eq.64), one direction
             //- per active coordinate.
+            const std::vector<Real>& horizonField =
+                derived.horizon.horizonTimeField();
             Vec3 horizonTimeGrad(0, 0, 0);
             horizonTimeGrad.x =
-                recon.directionalSlope(derived.horizon, c, Vec3(1, 0, 0));
+                recon.directionalSlope(horizonField, c, Vec3(1, 0, 0));
             if (mesh.dim > 1)
             {
                 horizonTimeGrad.y =
-                    recon.directionalSlope(derived.horizon, c, Vec3(0, 1, 0));
+                    recon.directionalSlope(horizonField, c, Vec3(0, 1, 0));
             }
             if (mesh.dim > 2)
             {
                 horizonTimeGrad.z =
-                    recon.directionalSlope(derived.horizon, c, Vec3(0, 0, 1));
+                    recon.directionalSlope(horizonField, c, Vec3(0, 0, 1));
             }
             derived.horizonTimeGrad[c] = horizonTimeGrad;
             derived.horizonTimeRate[c] = horizonTimeRate;
@@ -531,7 +550,7 @@ PetscErrorCode Solver::computeRelaxationTarget()
             const Real kappa = cp*mu/Pr;
             const Vec3 qNS = -(kappa)*derived.cgrad[c].T;
 
-            t.q = derived.A1[c]*qNS + qP[c];
+            t.q = derived.horizon.A1Cell(static_cast<int>(c))*qNS + qP[c];
 
             const Real qm = mag(t.q);
             if (std::isfinite(qm) && qm > VSMALL_)
@@ -760,7 +779,10 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
                 static_cast<double>(worstX.z),
                 static_cast<double>(worstSpeed),
                 static_cast<double>(derived.prim[worstCell].T),
-                static_cast<double>(derived.A0[worstCell]),
+                static_cast<double>
+                (
+                    derived.horizon.A0Cell(static_cast<int>(worstCell))
+                ),
                 static_cast<double>(enthalpyTotal/envelope.enthalpyTotalMax)
             );
         }
@@ -856,6 +878,7 @@ PetscErrorCode Solver::evolution(const Real dt)
     //- Stage 3: Eq.(57)-(59) wave flux; Eq.(51) conservative update with
     //- F_W + F_P.
     PetscCall(wave.computeFlux(dt, step, time));
+
     PetscCall(applyIncrement());
 
     PetscCall(recordStepMinimum());
@@ -909,7 +932,13 @@ PetscErrorCode Solver::prepareStep(const Real dt)
 
     //- Eq.(64): the van Leer face increments and the tangential slopes that
     //- feed the NS part of the wave flux.
-    PetscCall(recon.update(state.total, &derived.eta, &derived.nu));
+    PetscCall
+    (
+        recon.update
+        (
+            state.total, &derived.horizon.etaCellField(), &derived.nu
+        )
+    );
 
     //- Eq.(66): alpha_i = max(0, 1 - D_t T_i) for the source state.
     PetscCall(updateSourceFactor(dt));
@@ -1287,7 +1316,7 @@ PetscErrorCode Solver::report(const char* tag)
 
 PetscErrorCode Solver::writeState(const std::string& filename)
 {
-    PetscCall(writer.writeSnapshot(filename, state.total, wave.wallDiag));
+    PetscCall(writer.writeSnapshot(filename, state.total, wave.wallDiag, time));
 
     if (props.steadyAverage && meanW > 0
         && time >= props.steadyAverageEnd*(1.0 - 1.0e-12))
@@ -1338,7 +1367,13 @@ PetscErrorCode Solver::readRestart(const std::string& filename)
     PetscCall(derived.computeHorizon(state));
     PetscCall(derived.computeParcelResolution(state));
     PetscCall(updateWaveState());
-    PetscCall(recon.update(state.total, &derived.eta, &derived.nu));
+    PetscCall
+    (
+        recon.update
+        (
+            state.total, &derived.horizon.etaCellField(), &derived.nu
+        )
+    );
     PetscCall(writeFields());
 
     LOG

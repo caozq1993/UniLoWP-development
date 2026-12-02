@@ -8,51 +8,52 @@
 
 #include "config/gasModel.H"
 #include "core/types.H"
+#include "io/hdfWriter.H"
 #include "mesh/mesh.H"
 #include "physics/wallProps.H"
 
 namespace wpd
 {
 
+//- Snapshot output.  The only backend is parallel HDF5 + XDMF: one .h5 per
+//- snapshot (nodes, cell centroids, six cell fields and the wall-face
+//- diagnostics) plus the .xdmf collection ParaView opens.  There is no VTK
+//- or CSV writer.
 class FieldWriter
 {
 public:
 
-    FieldWriter(const Mesh& meshIn, const GasModel& gasIn);
+    FieldWriter
+    (
+        const Mesh&     meshIn,
+        const GasModel& gasIn,
+        PetscBool       doubleIn,
+        PetscInt        deflateIn
+    );
 
-    //- Owned-cell CSV of `src` (x,y[,z],rho,u,v[,w],T,p), gathered in x order.
+    //- A time-averaged field (steadyAverage): one .h5 + .xdmf, no wall block.
     PetscErrorCode writeState
     (
         const std::string&       filename,
         const std::vector<Cons>& src
     ) const;
 
-    //- Cell CSV plus its companions: '<stem>_wall.csv' and the VTK pieces.
+    //- One snapshot: fields, cell centroids and wall-face diagnostics.
     PetscErrorCode writeSnapshot
     (
         const std::string&                  filename,
         const std::vector<Cons>&            src,
-        const std::vector<WallProps::Data>& wallDiag
-    ) const;
-
-    //- Wall-face companion CSV only.
-    PetscErrorCode writeWallDiag
-    (
-        const std::string&                  filename,
-        const std::vector<WallProps::Data>& wallDiag
-    ) const;
-
-    //- One .vtu per rank plus the .pvtu that references them.
-    PetscErrorCode writeVTK
-    (
-        const std::string&       stem,
-        const std::vector<Cons>& src
+        const std::vector<WallProps::Data>& wallDiag,
+        double                              time = 0.0
     ) const;
 
 private:
 
     const Mesh&     mesh;
     const GasModel& gas;
+    PetscBool       useDouble;
+    PetscInt        deflate;
+    HdfWriter       hdf;
 };
 
 }

@@ -37,9 +37,22 @@ public:
         //- the no-penetration closure and carries no shear information.
         Real     dutDnGhost = 0, dutDnGas = 0;
         Real     dTdnGhost = 0, dTdnGas = 0;
+        //- Normal momentum carried by the analytic particle-face correction
+        //- alone; zero when the wall normal slope vanishes.
+        Real     pCorr = 0;
+        //- Live parcel mass of the owner cell over rho*V: the realised
+        //- particle-channel share, to be compared with 1 - a0.
+        Real     mpFrac = 0;
         Real     Tw = 0;
         Real     Tghost = 0, rhoGhost = 0;
         Real     eta = 0, a0 = 0;
+        //- Admission metrics of the wall-adjacent cell.  The wall closure is
+        //- only valid when the cell is quasi-isotropic and its hydraulic
+        //- radius is comparable to the local mean free path; `hNorm` is the
+        //- cell height over the wall face, `aspect` the tangential/normal
+        //- ratio, and `rOverLambda` = (V/sum A_f)/lambda_w.
+        Real     hNorm = 0, aspect = 0;
+        Real     lambdaWall = 0, rOverLambda = 0;
     };
 
     static void evaluate
@@ -52,6 +65,17 @@ public:
 
     //- Time average a += w*d.  Geometry is copied (not accumulated).
     static void accumulate(Data& a, const Data& d, Real w);
+
+    //- Admission report for the wall-adjacent cells: the wall closure is only
+    //- calibrated for quasi-isotropic cells whose hydraulic radius is
+    //- comparable to the local mean free path.  Logged once per run; it never
+    //- modifies the mesh or the flux.
+    static PetscErrorCode checkAdmission
+    (
+        MPI_Comm                 comm,
+        PetscInt                 rank,
+        const std::vector<Data>& diag
+    );
 
     //- out = weighted mean of a; geometry is taken from `out` as already set.
     static void mean(Data& out, const Data& a, Real wAcc);

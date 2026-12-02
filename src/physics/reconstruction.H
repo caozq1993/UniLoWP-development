@@ -30,11 +30,11 @@ struct FacePack
     Cons        tot;
     Cons        cell;
     FaceTanGrad tan;
-    //- Owner-side horizon weight and collision frequency (B4): a ghost cell
-    //- cannot recompute them from its truncated local face set, so the
-    //- processor-face flux must use the owner's values on both ranks.
-    Real        eta = 0.0;
-    Real        nu  = 0.0;
+    //- Owner-side cell eta and collision frequency (B4): a ghost cell cannot
+    //- recompute them from its truncated local face set, so the processor-face
+    //- flux must use the owner's values on both ranks.
+    Real        etaCell = 0.0;
+    Real        nu      = 0.0;
     //- Mass-limiter factor of the remote owner cell (B3).
     Real        theta = 1.0;
     //- Symmetric positivity factor of the remote owner cell (B4).
@@ -58,8 +58,8 @@ public:
     PetscErrorCode update
     (
         const std::vector<Cons>&   tot,
-        const std::vector<Real>*   eta = nullptr,
-        const std::vector<Real>*   nu  = nullptr
+        const std::vector<Real>*   etaCell = nullptr,
+        const std::vector<Real>*   nu      = nullptr
     );
 
     //- Exchange the per-cell mass-limiter factor of the processor-face
@@ -117,13 +117,20 @@ private:
     //- Primitive values of every cell, used by the directional slope.
     std::vector<Real> pRho, pT, pU0, pU1, pU2;
 
+    //- Least-squares cell gradients of the five primitive fields: exact for a
+    //- linear field on any convex cell, so a uniform flow gives exactly zero
+    //- tangential contamination.  Replaces the direction-pair stencil, which
+    //- is under-determined on a triangle.
+    std::vector<Vec3> gRho, gT, gU0, gU1, gU2;
+
     PetscErrorCode computePrimitiveValues(const std::vector<Cons>& tot);
+    PetscErrorCode computeCellGradients();
     PetscErrorCode computeFaceIncrements(const std::vector<Cons>& tot);
     PetscErrorCode computeTangentialGradients();
     PetscErrorCode exchangeFacePacks
     (
         const std::vector<Cons>&  tot,
-        const std::vector<Real>*  eta,
+        const std::vector<Real>*  etaCell,
         const std::vector<Real>*  nu
     );
 

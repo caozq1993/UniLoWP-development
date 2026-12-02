@@ -209,7 +209,7 @@ PetscErrorCode WallSolve::characteristicWaveFlux
     const Real R  = gas.R;
     const Real Tw = props.wallT;
     const Real nu = derived.nu[o];
-    const Real Th = derived.horizon[o];
+    const Real Th = derived.horizon.horizonTime(o);
     if (!(Tw > 0) || !std::isfinite(Tw)
         || !(nu > 0) || !std::isfinite(nu)
         || !(Th > 0) || !std::isfinite(Th))
@@ -297,7 +297,12 @@ PetscErrorCode WallSolve::characteristicWaveFlux
     for (int j = 0; j < 3; ++j)
     {
         tNode[j]   = sigSqrt2*kGhNode[j];
-        tWeight[j] = sigSqrt2*kGhWeight[j];
+        //- kGhWeight already carries the exp(-x^2) measure, while unitMaxwell
+        //- below contains the tangential Gaussian itself.  Dividing the
+        //- measure out (multiplying by exp(x^2)) yields the plain integration
+        //- rule, so the Maxwellian is integrated once instead of twice.
+        tWeight[j] = sigSqrt2*kGhWeight[j]
+                   * std::exp(kGhNode[j]*kGhNode[j]);
     }
     const Real Ut1 = mp.U & t1;
     const Real Ut2 = mp.U & t2;
@@ -355,9 +360,10 @@ PetscErrorCode WallSolve::characteristicWaveFlux
     //- at the horizon or at the mesh boundary.  A ray that leaves the mesh or
     //- exhausts the step cap is completed by holding its last sampled target
     //- (counted in rayFallback); unusable samples are counted in rayInvalid.
-    //- The temporal derivative of the target is set to zero (steady closure,
-    //- G_t = 0), so only the zeroth moment K0 is needed; K1 of
-    //- segmentK0K1 is not evaluated here.
+    //- This is the spatial K0 integral of the equilibrium target, with G_t = 0
+    //- on the rays.  WaveChannel::computeFlux adds the wall time-derivative
+    //- moment and the Shakhov heat-flux correction separately; K1 of
+    //- segmentK0K1 is therefore not part of this spatial integral.
     constexpr PetscInt maxSteps = 200;
     const Real tEps = 1.0e-12*Th;
     auto kernelMoment = [&](const Vec3& xi, Real& K0out)

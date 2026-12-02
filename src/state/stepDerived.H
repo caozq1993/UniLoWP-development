@@ -13,6 +13,7 @@
 #include "state/conservedState.H"
 #include "config/properties.H"
 #include "physics/relaxTarget.H"
+#include "state/kineticHorizon.H"
 
 namespace wpd
 {
@@ -81,7 +82,7 @@ public:
     //- symptom that can be polluted by the split drift itself.
     bool continuumResolved(const PetscInt c) const
     {
-        return A0[static_cast<std::size_t>(c)] >= Real(1.0e-3);
+        return horizon.A0Cell(static_cast<int>(c)) >= Real(1.0e-3);
     }
 
     void setReference(const Real rhoIn, const Real TIn)
@@ -142,11 +143,12 @@ public:
     Real nuOfState(const Cons& w) const;
 
     std::vector<Real>        nu;
-    std::vector<Real>        horizon;
-    std::vector<Real>        eta;
-    std::vector<Real>        A0;
-    std::vector<Real>        A1;
     std::vector<CellPrim>    prim;
+
+    //- Cell horizon time T_c, eta_c = T_c nu_c (the paper's chi_i), the
+    //- particle share beta_c = exp(-eta_c) and the cell weights A0/A1.
+    //- Owned and produced exclusively by computeHorizon().
+    KineticHorizon           horizon;
 
     //- Per-cell face rate sum of Eq.(50), rate[c] = sum_f (|u.n_f|+a) A_f.
     //- The CFL step and the horizon are the SAME sum on the same state.
@@ -191,6 +193,10 @@ private:
     Real temperatureMaxEnv = 1.0e300;
     Real uMaxEnv = 1.0e300;
     Real enthalpyTotalBoundEnv = 1.0e300;
+
+    //- Scratch of the horizon pass: nu[c] on owned cells, nuOfState() on the
+    //- ghost layers (updateNu leaves those at zero).
+    std::vector<Real> nuEta;
 
     PetscInt nClampT = 0;
     PetscInt nClampU = 0;

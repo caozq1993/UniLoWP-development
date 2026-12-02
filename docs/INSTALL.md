@@ -16,7 +16,7 @@ PETSc/DMPlex, supporting two- and three-dimensional unstructured meshes (quad/tr
 | MPI | OpenMPI 4.x or MPICH 3.x | provides `mpicxx` and `mpirun` |
 | PETSc | ≥ 3.19, **real scalar type**, double precision | needs `petsc.pc` / `petsc_3.19.pc` for `pkg-config` |
 | GNU make | any | build script is `Makefile` |
-| Python 3 (optional) | 3.8+, `numpy`, `matplotlib` | post-processing only; the mesh scripts write plain-text Gmsh 2.2 and do **not** need the `gmsh` module |
+| Python 3 (optional) | 3.8+, `numpy`, `matplotlib`, `scipy`, `h5py` | post-processing only |
 
 Ubuntu / Debian reference commands:
 
@@ -74,9 +74,6 @@ make asan        # AddressSanitizer + UBSan debug build, produces ./unilowp_asan
 make clean       # removes build/, unilowp and unilowp_asan
 ```
 
-> The repository root may contain a pre-built `unilowp` (Linux x86-64, Ubuntu 24.04 + PETSc 3.19.6).
-> Always rebuild with `make` on a different machine or against a different PETSc; do not rely on it.
-
 ---
 
 ## 3. Running a case
@@ -112,11 +109,14 @@ mpirun --oversubscribe -np 4 ../../unilowp input.conf
 
 Output:
 
-- `output/*.csv` — field snapshots. Names carrying a step suffix (`<stem>_001000.csv`) are
-  intermediate snapshots; the file without a suffix (`<stem>.csv`) is the state written at
-  `endTime`.
-- With `steadyAverage` enabled, `<stem>_mean.csv` (time-averaged steady field) and
-  `<stem>_wall.csv` (wall-flux diagnostics) are written as well.
+- `output/*.h5` — field snapshots (parallel HDF5, one file per snapshot). Each holds the
+  mesh, the cell centroids, the six fields and the wall-face diagnostics. The matching
+  `<stem>.xdmf` is a temporal collection that ParaView opens directly; snapshots carrying
+  a step suffix (`<stem>_001000.h5`) are the intermediate frames.
+- With `steadyAverage` enabled, `<stem>_mean.h5` / `<stem>_mean.xdmf` hold the time-averaged
+  steady field. Wall-flux diagnostics live inside every snapshot under `/Wall`.
+- Python post-processing reads either form through `tools/wpd_io.py`
+  (`load_fields`, `load_wall`, `latest`); VTK/CSV output has been removed.
 - Restart: `restart.write 1` writes `*.rst`, which is resumed with `restart.file <path>`.
 
 ---
@@ -129,12 +129,12 @@ chain all work:
 ```bash
 cd examples/sodKn1e-5
 mpirun -np 4 ../../unilowp input.conf
-ls output/                                # sod_Kn1e-5_*.csv should appear
-python3 postprocessing/plot_sod_ref.py    # compare against the reference in REF/
+ls output/                                # sod_Kn1e-5*.h5 / *.xdmf should appear
+python3 postprocessing/plot_density.py    # compare against the reference in REF/
 ```
 
-The installation is good if the run finishes, the csv files are produced and the density,
-velocity and temperature profiles agree with the reference data in `REF/`.
+The installation is good if the run finishes and the density, velocity, temperature
+and pressure profiles in `figures/` agree with the reference data in `REF/`.
 
 ---
 
@@ -145,12 +145,11 @@ examples/<case>/
 ├── input.conf              # main configuration (no built-in defaults for case data)
 ├── initFields.conf         # initial-field regions (`region` blocks)
 ├── *.msh                   # Gmsh 2.2 text mesh
-├── make_*_mesh.py          # mesh generator (pure Python, no gmsh dependency)
 ├── REF/                    # reference data from the literature / benchmarks
-├── postprocessing/         # csv readers and comparison plots against REF/
+├── plot_*.py               # comparison plots against REF/ (Sod cases: postprocessing/)
 ├── figures/                # generated result figures
 ├── output/                 # run output (regenerable)
-└── clean.sh                # removes logs and output/ (--all also removes figures/)
+└── log.*                   # run log
 ```
 
 ---
@@ -174,7 +173,7 @@ examples/<case>/
 | `endTime`, `adjustTimeStep`, `maxCo` | end time, adaptive time step, CFL number |
 | `reportInterval`, `writeEverySteps` | log and snapshot frequency |
 | `steadyCheck`, `steadyTol`, `steadyWindow` | steady-state criterion |
-| `steadyAverage`, `steadyAverageStart/End` | averaging window; writes `<stem>_mean.csv` |
+| `steadyAverage`, `steadyAverageStart/End` | averaging window; writes `<stem>_mean.h5`/`.xdmf` |
 | `output`, `debug`, `seed` | output file, log level, random seed (case identity — must be given in the deck) |
 
 ---
@@ -183,16 +182,13 @@ examples/<case>/
 
 | Case | Physics | Dimension | Reference |
 |---|---|---|---|
-| `sodKn1e-1`, `sodKn1e-3`, `sodKn1e-5` | one-dimensional Sod shock tube, Kn = 0.1 / 1e-3 / 1e-5 | 2D strip (200×2 tri) | analytical / reference profiles |
-| `cavity_kn0.1`, `cavity_kn1`, `cavity_kn10` | lid-driven cavity, Kn = 0.1 / 1 / 10 | 2D (31×31) | UGKS/DSMC data |
-| `cylinder_M5_Kn0.1`, `cylinder_M5_Kn1` | M = 5 cylinder cross-flow, Kn = 0.1 / 1 | 2D O-grid | SPARTA |
-| `nozzle_bykov2023_argon` | argon micro-nozzle (Bykov 2023) | 3D 5° wedge prism | published data |
-| `nozzle_li2024_internal` | internal micro-nozzle (Li 2024) | 3D 5° wedge prism (18540 hex) | published data |
+| `sodKn1e-1`, `sodKn1e-3`, `sodKn1e-5` | one-dimensional Sod shock tube, Kn = 0.1 / 1e-3 / 1e-5 | 2D strip (200×2 tri) | UGKS |
+| `cavity_kn0.1`, `cavity_kn1` | lid-driven cavity, Kn = 0.1 / 1 | 2D (36×36 quad) | UGKWP |
+| `cylinder_M5_Kn0.1`, `cylinder_M5_Kn1` | M = 5 cylinder cross-flow, Kn = 0.1 / 1 | 2D (60×60 quad O-grid) | DUGKS / DSMC |
+| `axisymmetric_nozzle` | underexpanded argon micro-nozzle (Bykov 2023) | axisymmetric 5° wedge prisms | DSMC (Bykov 2023) |
 
-Inside `examples/`, `REF/` holds read-only reference data, while `output/` and `figures/` are
-regenerable products that each case's `clean.sh` can remove. To keep the repository small, every
-case ships only its **final** state (`output/`) and only the mesh and deck actually used by
-`input.conf`.
+Inside `examples/`, `REF/` holds read-only reference data, while `output/` and `figures/`
+are regenerable products.
 
 ---
 

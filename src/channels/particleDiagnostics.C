@@ -128,18 +128,6 @@ PetscErrorCode ParticleCloud::heatFlux
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode ParticleCloud::countPerCell(std::vector<PetscInt>& n) const
-{
-    n.assign(static_cast<std::size_t>(mesh->nCells), 0);
-    const std::size_t nPar = alive.size();
-    for (std::size_t i = 0; i < nPar; ++i)
-    {
-        if (!alive[i]) continue;
-        ++n[static_cast<std::size_t>(cell[i])];
-    }
-    return PETSC_SUCCESS;
-}
-
 PetscErrorCode ParticleCloud::compact()
 {
     const std::size_t n = alive.size();

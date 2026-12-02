@@ -65,11 +65,12 @@ public:
         WallFace&      out
     ) const;
 
-    //- Half-space characteristic wave flux of an ISOTHERMAL wall: the
-    //- incident wave is the exponential-kernel integral of the target G
-    //- along every gas-incidence characteristic, the emitted wave is the
-    //- A0-weighted wall Maxwellian that balances its mass.  Fills the
-    //- wave fields of `out`; everything else in `out` is left untouched.
+    //- Spatial K0 part of the half-space characteristic wave flux of an
+    //- ISOTHERMAL wall: the incident wave is the exponential-kernel integral
+    //- of the equilibrium target along every gas-incidence characteristic,
+    //- and the emitted wall Maxwellian balances its mass.  The caller adds
+    //- the wall time-derivative moment and Shakhov heat-flux correction.
+    //- Fills the wave fields of `out`; everything else is left untouched.
     PetscErrorCode characteristicWaveFlux
     (
         const PetscInt face,

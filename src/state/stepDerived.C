@@ -28,12 +28,10 @@ void StepDerived::resize(const PetscInt nCells)
     const std::size_t n = static_cast<std::size_t>(nCells);
 
     nu.assign(n, Real(0));
-    horizon.assign(n, Real(0));
-    eta.assign(n, Real(0));
-    A0.assign(n, Real(1));
-    A1.assign(n, Real(1));
     prim.assign(n, CellPrim());
     cellRate.assign(n, Real(0));
+    horizon.resize(static_cast<int>(nCells));
+    nuEta.assign(n, Real(0));
 
     alphaSrc.assign(n, Real(1));
     horizonTimePrev.assign(n, Real(0));
@@ -274,48 +272,51 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
     Real horLo = GREAT_, horHi = 0;
     PetscInt nActive = 0;
 
+    //- updateNu() leaves nu = 0 on ghost cells, but their horizon is still
+    //- needed by the wall diagnostics.  The fallback is applied here, once,
+    //- and nowhere else.
+    const std::size_t n = static_cast<std::size_t>(mesh.nCells);
+    PetscCheck
+    (
+        nuEta.size() == n && cellRate.size() == n,
+        mesh.comm, PETSC_ERR_PLIB,
+        "computeHorizon: scratch not sized (%d/%d vs %d)",
+        static_cast<int>(nuEta.size()), static_cast<int>(cellRate.size()),
+        static_cast<int>(mesh.nCells)
+    );
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        nuEta[static_cast<std::size_t>(c)] =
+            mesh.owned(c) ? nu[c] : nuOfState(state.total[c]);
+    }
+
+    //- Eq.(50),(60),(81): the single production point of T_c, eta_c and the
+    //- cell weights A0/A1.
+    horizon.update(cellRate, mesh.cellVolume, nuEta, props.CFL_l);
+
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         const CellPrim& p = prim[c];
         Real speed = 0;
-        Real nuC = 0;
         if (p.rho > rhoFloorFlux)
         {
             speed = mag(p.U) + p.a;
-            nuC = mesh.owned(c) ? nu[c] : nuOfState(state.total[c]);
             if (std::isfinite(speed) && speed > VSMALL_) ++nActive;
         }
         else
         {
             speed = aRef;
-            nuC   = 0;
         }
-
-        const Real rate = cellRate[c];
-        horizon[c] = (rate > VSMALL_)
-                   ? props.CFL_l*mesh.cellVolume[c]/rate : Real(0);
-        eta[c] = horizon[c]*std::max(nuC, Real(0));
-
-        horizonWeights(eta[c], A0[c], A1[c]);
 
         if (isResolvable(state, c) && speed > 0)
         {
-            etaLo = std::min(etaLo, eta[c]);
-            etaHi = std::max(etaHi, eta[c]);
-            horLo = std::min(horLo, horizon[c]);
-            horHi = std::max(horHi, horizon[c]);
+            const int ci = static_cast<int>(c);
+            etaLo = std::min(etaLo, horizon.etaCell(ci));
+            etaHi = std::max(etaHi, horizon.etaCell(ci));
+            horLo = std::min(horLo, horizon.horizonTime(ci));
+            horHi = std::max(horHi, horizon.horizonTime(ci));
         }
     }
-
-    PetscCheck
-    (
-        A0.size() == static_cast<std::size_t>(mesh.nCells)
-        && A1.size() == static_cast<std::size_t>(mesh.nCells),
-        mesh.comm, PETSC_ERR_PLIB,
-        "computeHorizon: weight arrays not sized (%d/%d vs %d)",
-        static_cast<int>(A0.size()), static_cast<int>(A1.size()),
-        static_cast<int>(mesh.nCells)
-    );
 
     if (debugLevel() >= 2)
     {
@@ -380,9 +381,9 @@ PetscErrorCode StepDerived::computeParcelResolution
 
         //- Parcel-count cap of the reweighting pass: a memory bound only, the
         //- mass itself is carried by the parcels (P is not re-anchored).
-        const Real em = (eta[c] >= 0 && eta[c] < 40.0)
-            ? std::exp(-eta[c]) : Real(0);
-        parcelCountTarget[c] = em*static_cast<Real>(nRef);
+        //- The particle share beta_c = exp(-eta_c) is produced by the horizon.
+        parcelCountTarget[c] =
+            horizon.betaCell(static_cast<int>(c))*static_cast<Real>(nRef);
 
         //- Hard bound P <= U for the particle-mass projection.  P is defined
         //- by the particle equation, not by an e^{-eta} share of U, so no

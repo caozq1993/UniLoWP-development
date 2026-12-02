@@ -1,6 +1,6 @@
-# unilowp
+# UniLoWP
 
-A rarefied-gas kinetic solver based on **wave-particle decomposition (WPD-I)** with Monte Carlo
+A unified gas-kinetic solver based on **wave-particle decomposition (WPD)** with Monte Carlo
 sampling, for flows that span the continuum and the free-molecular regimes in one simulation.
 
 ## What the solver does
@@ -16,8 +16,9 @@ F_W = A0 · F(G0) + A1 · F_NS + b_t · M_Δt
 A0 = 1 − e^(−η),   A1 = 1 − (1 + η) e^(−η),   η = Δt / τ
 ```
 
-so a cell close to the continuum (η → 0) is almost entirely wave, with a particle share of
-e^(−η), while a cell deep in the rarefied regime is carried by particles. One code therefore
+so a continuum-resolved cell (η ≫ 1) is almost entirely wave, with a particle share
+e^(−η) ≪ 1, while a rarefied (free-molecular) cell with η → 0 has A0 → 0 and is carried
+by particles. One code therefore
 covers Knudsen numbers from the hydrodynamic limit to free molecular flow without switching
 between separate solvers.
 
@@ -30,10 +31,8 @@ between separate solvers.
 - Shakhov and BGK collision models, variable-hard-sphere viscosity, monatomic and diatomic gases.
 - Maxwell wall scattering (isothermal, adiabatic, slip), reservoir/inlet/outlet, symmetry, wedge,
   vacuum and periodic boundaries.
-- A conservation ledger with a strict mode that aborts on any correction outside the discrete
-  conservation statement, plus logged repairs when running in relaxed mode.
-- Steady-state detection, time-averaging windows (`*_mean.csv`), wall-flux diagnostics
-  (`*_wall.csv`), restart files, and MPI domain decomposition.
+- Steady-state detection, time-averaging windows (`*_mean.h5`/`.xdmf`), wall-flux diagnostics
+  (inside each snapshot's `/Wall` group), restart files, and MPI domain decomposition.
 
 ## Repository layout
 
@@ -49,8 +48,9 @@ between separate solvers.
 │   ├── physics/      boundary conditions, reconstruction, wall properties
 │   ├── solver/       time integration driver and main
 │   └── state/        conserved/derived state containers
-├── examples/         ten self-contained cases (Sod, cavity, cylinder, two nozzles)
-├── tools/            mesh generators and comparison scripts
+├── examples/         eight self-contained cases (Sod tube, lid-driven cavity,
+│                     cylinder, axisymmetric nozzle)
+├── tools/            Python reader (wpd_io.py) for the HDF5 output
 ├── docs/             installation and usage guide
 ├── Makefile
 └── LICENSE
@@ -73,13 +73,13 @@ in [docs/INSTALL.md](docs/INSTALL.md).
 | Case | Problem | Dimension |
 |---|---|---|
 | `sodKn1e-1`, `sodKn1e-3`, `sodKn1e-5` | Sod shock tube, Kn = 0.1 / 1e-3 / 1e-5 | 2D strip |
-| `cavity_kn0.1`, `cavity_kn1`, `cavity_kn10` | lid-driven cavity, Kn = 0.1 / 1 / 10 | 2D 31×31 |
-| `cylinder_M5_Kn0.1`, `cylinder_M5_Kn1` | M = 5 cylinder cross-flow, Kn = 0.1 / 1 | 2D O-grid |
-| `nozzle_bykov2023_argon` | argon micro-nozzle (Bykov 2023) | 3D 5° wedge |
-| `nozzle_li2024_internal` | internal micro-nozzle (Li 2024) | 3D 5° wedge |
+| `cavity_kn0.1`, `cavity_kn1` | lid-driven cavity, Kn = 0.1 / 1 | 2D 36×36 quad |
+| `cylinder_M5_Kn0.1`, `cylinder_M5_Kn1` | M = 5 cylinder cross-flow, Kn = 0.1 / 1 | 2D quad O-grid |
+| `axisymmetric_nozzle` | underexpanded argon micro-nozzle (Bykov 2023) | axisymmetric 5° wedge |
 
-Each case carries its final state in `output/` and reference data in `REF/`; see the individual
-`postprocessing/` scripts for the comparison plots.
+Each case carries its final state in `output/` (`output_ax25/` for the nozzle) and
+reference data in `REF/`; the comparison plots are the `plot_*.py` scripts in each
+case directory (`postprocessing/` for the Sod cases).
 
 ## License
 

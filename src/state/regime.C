@@ -26,7 +26,13 @@ PetscErrorCode makeEnvelope
         }
         else if (mp.kind == PatchKind::isothermalWall)
         {
-            const Real Tw = (mp.T > 0) ? mp.T : props.wallT;
+            //- The isothermal wall temperature is the global wallT: that is the
+            //- value the ghost state, the half-space wall flux and the parcel
+            //- reflection all use.  A per-patch T (defaulted to 1 K) must not
+            //- shrink the physical envelope below the wall data, otherwise
+            //- temperatureMaxEnv clamps every cell and corrupts nu, the horizon
+            //- and the source sampling of a wall-only enclosure such as cavity.
+            const Real Tw = (props.wallT > 0) ? props.wallT : props.Tref;
             enthalpyTotalPatch = gas.cp()*Tw;
         }
         enthalpyTotal = std::max(enthalpyTotal, enthalpyTotalPatch);

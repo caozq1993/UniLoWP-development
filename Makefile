@@ -15,8 +15,10 @@ PETSC_RPATH ?= /usr/lib/petscdir/petsc3.19/x86_64-linux-gnu-real/lib
 # -Wunused-parameter is enabled on purpose: the unused-parameter sweep is the
 # cheapest guard against dead code creeping back into the flux/BC interfaces.
 CXXFLAGS := -O3 -g -std=c++17 -Wall -Wextra -MMD -MP \
-            -Isrc $(shell pkg-config --cflags $(PETSC_PC))
+            -Isrc $(shell pkg-config --cflags $(PETSC_PC)) \
+            $(shell pkg-config --cflags hdf5-openmpi)
 LDLIBS   := $(shell pkg-config --libs $(PETSC_PC)) \
+            $(shell pkg-config --libs hdf5-openmpi) \
             -Wl,-rpath,$(PETSC_RPATH)
 
 # Every .C under src/ (expanded at parse time; new translation units in new

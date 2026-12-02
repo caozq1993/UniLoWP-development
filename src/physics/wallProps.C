@@ -41,6 +41,8 @@ void WallProps::accumulate(Data& a, const Data& d, Real w)
     a.area   = d.area;
     a.centre = d.centre;
     a.normal = d.normal;
+    a.hNorm  = d.hNorm;
+    a.aspect = d.aspect;
 
     a.p     += w*d.p;        a.pWave     += w*d.pWave;
     a.pPart += w*d.pPart;
@@ -52,9 +54,13 @@ void WallProps::accumulate(Data& a, const Data& d, Real w)
     a.qCross   += w*d.qCross;     a.qThrottle += w*d.qThrottle;
     a.dutDnGhost += w*d.dutDnGhost; a.dutDnGas += w*d.dutDnGas;
     a.dTdnGhost += w*d.dTdnGhost; a.dTdnGas += w*d.dTdnGas;
+    a.pCorr += w*d.pCorr;
+    a.mpFrac += w*d.mpFrac;
     a.Tw    += w*d.Tw;
     a.Tghost += w*d.Tghost;  a.rhoGhost  += w*d.rhoGhost;
     a.eta    += w*d.eta;     a.a0        += w*d.a0;
+    a.lambdaWall  += w*d.lambdaWall;
+    a.rOverLambda += w*d.rOverLambda;
 }
 
 void WallProps::mean(Data& out, const Data& a, Real wAcc)
@@ -70,9 +76,87 @@ void WallProps::mean(Data& out, const Data& a, Real wAcc)
     out.qCross   = a.qCross*inv;     out.qThrottle = a.qThrottle*inv;
     out.dutDnGhost = a.dutDnGhost*inv; out.dutDnGas = a.dutDnGas*inv;
     out.dTdnGhost = a.dTdnGhost*inv; out.dTdnGas = a.dTdnGas*inv;
+    out.pCorr = a.pCorr*inv;
+    out.mpFrac = a.mpFrac*inv;
     out.Tw      = a.Tw*inv;
     out.Tghost  = a.Tghost*inv;   out.rhoGhost  = a.rhoGhost*inv;
     out.eta     = a.eta*inv;      out.a0       = a.a0*inv;
+    out.hNorm   = a.hNorm;        out.aspect   = a.aspect;
+    out.lambdaWall  = a.lambdaWall*inv;
+    out.rOverLambda = a.rOverLambda*inv;
+}
+
+PetscErrorCode WallProps::checkAdmission
+(
+    MPI_Comm                 comm,
+    PetscInt                 rank,
+    const std::vector<Data>& diag
+)
+{
+    PetscFunctionBeginUser;
+    //- The decision to report is taken from the global wall count below, so
+    //- every rank enters the same collectives on the same call.
+    static bool reported = false;
+    if (reported) PetscFunctionReturn(PETSC_SUCCESS);
+
+    PetscInt nBad = 0;
+    Real worstAspect = 0, loRatio = 1.0e300, hiRatio = 0;
+    for (const Data& d : diag)
+    {
+        worstAspect = std::max(worstAspect, d.aspect);
+        if (d.aspect > 2.0) ++nBad;
+        if (d.rOverLambda > 0)
+        {
+            loRatio = std::min(loRatio, d.rOverLambda);
+            hiRatio = std::max(hiRatio, d.rOverLambda);
+        }
+    }
+
+    PetscInt counts[2] = { nBad, static_cast<PetscInt>(diag.size()) };
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, counts, 2, MPIU_INT, MPI_SUM, comm
+    ));
+    Real rules[2] = { worstAspect, 0 };
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, rules, 2, MPIU_REAL, MPI_MAX, comm
+    ));
+    Real ratio[2] = { -loRatio, hiRatio };
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, ratio, 2, MPIU_REAL, MPI_MAX, comm
+    ));
+    const Real loAll = -ratio[0];
+
+    if (counts[1] == 0) PetscFunctionReturn(PETSC_SUCCESS);
+    reported = true;
+
+    if (rank != 0) PetscFunctionReturn(PETSC_SUCCESS);
+
+    if (counts[0] == 0)
+    {
+        LOG
+        (
+            0, "[wall-check] %d wall cells: aspect<=2 (max %.2f), "
+            "r/lambda_w in [%.3g, %.3g]",
+            static_cast<int>(counts[1]), static_cast<double>(rules[0]),
+            static_cast<double>(loAll), static_cast<double>(ratio[1])
+        );
+        PetscFunctionReturn(PETSC_SUCCESS);
+    }
+    WARN
+    (
+        "[wall-check] %d of %d wall cells have aspect = h_t/h_n > 2 "
+        "(max %.2f), r/lambda_w in [%.3g, %.3g]; the wall closure is "
+        "calibrated for quasi-isotropic cells — every mesh tested so far is "
+        "stable for aspect <= 1.5 and unstable from about 3.5 upwards — so "
+        "treat these wall quantities with caution",
+        static_cast<int>(counts[0]), static_cast<int>(counts[1]),
+        static_cast<double>(rules[0]),
+        static_cast<double>(loAll), static_cast<double>(ratio[1])
+    );
+    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 PetscErrorCode WallProps::write
@@ -85,7 +169,7 @@ PetscErrorCode WallProps::write
 {
     namespace fs = std::filesystem;
 
-    constexpr PetscInt nCols = 33;
+    constexpr PetscInt nCols = 39;
     std::vector<double> local;
     local.reserve(static_cast<std::size_t>(diag.size()*nCols));
     for (const Data& d : diag)
@@ -125,6 +209,12 @@ PetscErrorCode WallProps::write
         local.push_back(d.dutDnGas);
         local.push_back(d.dTdnGhost);
         local.push_back(d.dTdnGas);
+        local.push_back(d.pCorr);
+        local.push_back(d.mpFrac);
+        local.push_back(d.hNorm);
+        local.push_back(d.aspect);
+        local.push_back(d.lambdaWall);
+        local.push_back(d.rOverLambda);
     }
 
     const int nLocal = static_cast<int>(local.size());
@@ -167,6 +257,9 @@ PetscErrorCode WallProps::write
         return all[nCols*a + 2] < all[nCols*b + 2];
     });
 
+    //- Admission check of the wall-adjacent cells (logged once per run).
+    PetscCall(checkAdmission(comm, rank, diag));
+
     const fs::path path(filename);
     if (path.has_parent_path())
     {
@@ -187,7 +280,8 @@ PetscErrorCode WallProps::write
            "tau_x,tau_y,tau_z,tau,tau_wave,tau_part,"
            "q_w,q_w_wave,q_w_part,Tw,Tghost,rhoGhost,eta,a0,"
            "q_w_wave_thr,q_w_corr,q_w_cross,q_w_throttle,"
-           "dut_dn_ghost,dut_dn_gas,dT_dn_ghost,dT_dn_gas\n";
+           "dut_dn_ghost,dut_dn_gas,dT_dn_ghost,dT_dn_gas,p_corr,mp_frac,"
+           "h_n,aspect,lambda_w,r_over_lambda\n";
     out << std::setprecision(17);
     for (const PetscInt i : order)
     {

@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="cavity36_kn0.1_q36_mean" GridType="Collection" CollectionType="Temporal">
+      <Grid Name="t0" GridType="Uniform">
+        <Time Value="0"/>
+        <Topology TopologyType="Quadrilateral" NumberOfElements="1296">
+          <DataItem Dimensions="1296 4" NumberType="Int" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="1369 3" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="1296" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="1296" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="1296" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="1296" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="1296" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="1296" NumberType="Float" Precision="4" Format="HDF">cavity36_kn0.1_q36_mean.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+    </Grid>
+  </Domain>
+</Xdmf>
