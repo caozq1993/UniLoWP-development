@@ -38,7 +38,6 @@ PetscErrorCode ParticleCloud::init
     crossedMass.assign(nf, 0);
     crossedEnergy.assign(nf, 0);
     crossedMomentum.assign(nf, Vec3(0, 0, 0));
-    sourceCarry.assign(mesh->nCells, 0);
 
     LOG(0, "[particles] cloud initialised on %d cells, %d faces",
               static_cast<int>(mesh->nCells), static_cast<int>(nf));

@@ -74,6 +74,11 @@ public:
     bool isVacuum(const Cons& w) const { return !(w.rho > vacRho); }
     Real vacuumDensity() const { return vacRho; }
 
+    //- Velocity envelope of the case (see setEnvelope): the largest speed an
+    //- admissible state can reach, u_vac = 2 c0/(gamma-1) of the boundary
+    //- stagnation data.  It bounds the primitives consumed by CFL, nu,
+    //- horizon, the relaxation target and the source sampling.
+
     //- A cell is continuum-resolved when its *cell-level* wave share
     //- A0_c = 1 - e^{-eta_c} is large enough for a static enthalpy to be a
     //- meaningful invariant.  eta_c/A0_c are cell quantities (not the

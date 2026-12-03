@@ -31,7 +31,7 @@ Props::Props()
     //- file (initFieldsFile) and has no built-in or default state.
     initFieldsFile(""),
     refParcelsPerCell(100), moleculeMass(0.0), seed(12345),
-    CFL_l(1.0), cflParticle(0.5),
+    CFL_l(1.0),
     defectTol(1.0e-8),
     //- P1-1 (M1): paper II solves with the Shakhov collision model, so it is
     //- the global default.  'bgk' remains available by name.
@@ -463,14 +463,6 @@ PetscErrorCode readProperties
         static_cast<double>(props.CFL_l)
     );
 
-    props.cflParticle = getReal(d, "cflParticle", props.cflParticle);
-    PetscCheck
-    (
-        props.cflParticle >= 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "cflParticle must be non-negative; 0 disables the parcel CFL "
-        "(got %g)",
-        static_cast<double>(props.cflParticle)
-    );
     props.defectTol = getReal(d, "defectTol", props.defectTol);
     PetscCheck
     (
@@ -750,6 +742,13 @@ PetscErrorCode readProperties
             || (spec.accommodation >= 0 && spec.accommodation <= 1),
             comm, PETSC_ERR_ARG_OUTOFRANGE,
             "%s.accommodation must be in [0,1] or <0 (global)", key.c_str()
+        );
+        spec.wallT = getReal(d, key + ".wallT", spec.wallT);
+        PetscCheck
+        (
+            spec.wallT < 0.0 || spec.wallT > 0.0,
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "%s.wallT must be > 0 (kelvin) or <0 (global)", key.c_str()
         );
 
         props.gmshPatches[id] = spec;

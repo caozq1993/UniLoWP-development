@@ -47,8 +47,6 @@ public:
     std::vector<Real> crossedEnergy;              // per-face crossed energy
     std::vector<Vec3> crossedMomentum;            // per-face crossed momentum
 
-    std::vector<Real> sourceCarry;
-
     //- Per-cell live parcel mass, refreshed by moments() every step.  The
     //- reconcile only reads it (O(nCells)); the surplus scaling is deferred
     //- to the existing per-parcel loop in evolve() through massScale.
@@ -139,7 +137,6 @@ public:
         const std::vector<RelaxTarget>& target,
         const std::vector<CellGrad>&    grad,
         const std::vector<Real>& mParcel,   // per-cell reference parcel mass
-        const std::vector<Cons>& wave,      // U_W = U - U_P (EMPTY source)
         const bool   initial
     );
 

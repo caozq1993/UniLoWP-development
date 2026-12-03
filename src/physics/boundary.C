@@ -2,6 +2,7 @@
 #include "core/logging.H"
 
 #include <cmath>
+#include <cstdio>
 
 namespace wpd
 {
@@ -65,7 +66,8 @@ BoundaryCondition::BoundaryCondition(const MeshPatch& mp)
     name_(mp.name),
     rho_(mp.rho),
     T_(mp.T),
-    U_(mp.U)
+    U_(mp.U),
+    wallT_(mp.wallT)
 {
 
     switch (kind_)
@@ -398,11 +400,20 @@ PetscErrorCode BcSet::initialize(const std::vector<MeshPatch>& mp)
     );
     for (const BoundaryCondition& b : bc_)
     {
+        char twBuf[32];
+        if (b.wallT() > 0)
+        {
+            std::snprintf(twBuf, sizeof(twBuf), "%g K (patch)", b.wallT());
+        }
+        else
+        {
+            std::snprintf(twBuf, sizeof(twBuf), "global");
+        }
         LOG
         (
-            0, "[bc] patch '%s' kind=%s influx=%s",
+            0, "[bc] patch '%s' kind=%s influx=%s Tw=%s",
             b.name().c_str(), patchKindName(b.kind()),
-            influxLawName(b.law())
+            influxLawName(b.law()), twBuf
         );
     }
 

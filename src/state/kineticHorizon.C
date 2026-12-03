@@ -53,18 +53,20 @@ void KineticHorizon::update
 
 FaceWeights KineticHorizon::internalFace
 (
-    const Real etaCellL,
-    const Real etaCellR,
+    const Real TL,
+    const Real TR,
     const Real nuL,
     const Real nuR
 )
 {
     FaceWeights w;
-    w.etaFace = 0.5*etaCellL + 0.5*etaCellR;
-    horizonWeights(w.etaFace, w.A0Face, w.A1Face);
-    //- nu_ij = 2 nuL nuR/(nuL+nuR), the harmonic mean.
+    //- nu_ij = 2 nuL nuR/(nuL+nuR), the harmonic mean; its reciprocal is the
+    //- arithmetic mean of tau, i.e. the paper's tau_ij = (tau_L+tau_R)/2.
     w.nuFace = (nuL + nuR > VSMALL_)
         ? 2.0*nuL*nuR/(nuL + nuR) : Real(0);
+    //- Eq.(17): eta_ij = T_ij/tau_ij with T_ij the mean horizon time.
+    w.etaFace = 0.5*(TL + TR)*w.nuFace;
+    horizonWeights(w.etaFace, w.A0Face, w.A1Face);
     w.tauFace = (w.nuFace > SMALL_) ? 1.0/w.nuFace : Real(0);
     return w;
 }

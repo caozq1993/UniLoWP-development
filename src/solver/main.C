@@ -164,6 +164,15 @@ int main(int argc, char** argv)
                 stamped(props.outputFile, solver.currentStep())
             )));
             lastWritten = solver.currentTime();
+            //- Keep the restart in step with the snapshots: a crash between
+            //- two snapshots then loses at most one write interval.
+            if (props.restartWrite && !props.restartFile.empty())
+            {
+                PetscCall(stage("writeRestart", solver.writeRestart
+                (
+                    props.restartFile
+                )));
+            }
         }
         else if (props.writeEverySteps <= 0
                  && solver.currentTime() >= nextWrite - 1.0e-14)
@@ -175,6 +184,13 @@ int main(int argc, char** argv)
             lastWritten = solver.currentTime();
             nextWrite += (props.writeInterval > 0)
                        ? props.writeInterval : GREAT_;
+            if (props.restartWrite && !props.restartFile.empty())
+            {
+                PetscCall(stage("writeRestart", solver.writeRestart
+                (
+                    props.restartFile
+                )));
+            }
         }
 
         if (solver.steadyReached()) break;

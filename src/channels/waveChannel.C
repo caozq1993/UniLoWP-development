@@ -153,17 +153,34 @@ PetscErrorCode WaveChannel::computeFlux
         Vec3 e[3];
         faceFrame(mesh.faceNormal[f], nd, planeNormal, e);
 
-        const bool liveO  = derived.isResolvable(state, o);
-        const bool liveNb = derived.isResolvable(state, nb);
+        const bool liveOwner  = derived.isResolvable(state, o);
+        const bool liveNeighbor = derived.isResolvable(state, nb);
 
         Cons totL = recon.faceState(state.total, true,  o, f, e);
         Cons totR = recon.faceState(state.total, false, nb, f, e);
 
-        if (!liveO)  totL = Cons();
-        if (!liveNb) totR = Cons();
+        if (!liveOwner)  totL = Cons();
+        if (!liveNeighbor) totR = Cons();
+
+        //- Wave-projection inputs: each side's wave share A0_k scales its own
+        //- state (rho, rhoU, rhoE together; U and T are intensives and stay).
+        //- The Euler group of waveFlux consumes these with weight 1, so a
+        //- vacuum side (A0 -> 0) contributes its parcel noise only at O(A0)
+        //- while the continuum side keeps its full emission strength.  The
+        //- NS group and the face gradient below still use the FULL states.
+        const Real a0Owner    = derived.horizon.A0Cell(static_cast<int>(o));
+        const Real a0Neighbor = derived.horizon.A0Cell(static_cast<int>(nb));
+        Cons projL = totL;
+        projL.rho  *= a0Owner;
+        projL.rhoU *= a0Owner;
+        projL.rhoE *= a0Owner;
+        Cons projR = totR;
+        projR.rho  *= a0Neighbor;
+        projR.rhoU *= a0Neighbor;
+        projR.rhoE *= a0Neighbor;
 
         FaceGrad fgrad;
-        if (liveO && liveNb)
+        if (liveOwner && liveNeighbor)
         {
             const Vec3 dCell = mesh.cellCenter[nb] - mesh.cellCenter[o];
             //- The compact formula below sums to g . (x_N - x_O), whose
@@ -180,18 +197,18 @@ PetscErrorCode WaveChannel::computeFlux
                        static_cast<int>(f));
             const Real invLenCellCenters = 1.0/lenNormal;
 
-            Cons cellO = state.total[o];
-            cellO.rhoU = localise(state.total[o].rhoU, e, nd);
-            Cons cellN = state.total[nb];
-            cellN.rhoU = localise(state.total[nb].rhoU, e, nd);
+            Cons cellOwner = state.total[o];
+            cellOwner.rhoU = localise(state.total[o].rhoU, e, nd);
+            Cons cellNeighbor = state.total[nb];
+            cellNeighbor.rhoU = localise(state.total[nb].rhoU, e, nd);
 
             FaceGradCons gc;
-            gc.drho  = ((totL.rho  - cellO.rho)  + (cellN.rho  - totR.rho ))*invLenCellCenters;
-            gc.drhoE = ((totL.rhoE - cellO.rhoE) + (cellN.rhoE - totR.rhoE))*invLenCellCenters;
+            gc.drho  = ((totL.rho  - cellOwner.rho)  + (cellNeighbor.rho  - totR.rho ))*invLenCellCenters;
+            gc.drhoE = ((totL.rhoE - cellOwner.rhoE) + (cellNeighbor.rhoE - totR.rhoE))*invLenCellCenters;
             for (PetscInt a = 0; a < nd; ++a)
             {
-                gc.drhoU[a] = ((totL.rhoU[a] - cellO.rhoU[a])
-                             + (cellN.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
+                gc.drhoU[a] = ((totL.rhoU[a] - cellOwner.rhoU[a])
+                             + (cellNeighbor.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
             }
 
             const GksState ifs = interfaceState(0, nd, gas, totL, totR);
@@ -201,13 +218,14 @@ PetscErrorCode WaveChannel::computeFlux
             applySkewCorrection(fgrad, dCell, e, nd);
         }
 
-        //- Single interface construction: the face eta is the mean of the two
-        //- cell eta values and the face tau comes from the harmonic mean of
-        //- the two collision frequencies.
+        //- Single interface construction: the face eta follows the paper
+        //- closure eta_ij = T_ij*nu_ij (tau_ij the arithmetic mean via the
+        //- harmonic nu mean) and the face tau comes from the same harmonic
+        //- mean of the two collision frequencies.
         const FaceWeights fw = KineticHorizon::internalFace
         (
-            derived.horizon.etaCell(static_cast<int>(o)),
-            derived.horizon.etaCell(static_cast<int>(nb)),
+            derived.horizon.horizonTime(static_cast<int>(o)),
+            derived.horizon.horizonTime(static_cast<int>(nb)),
             derived.nu[o], derived.nu[nb]
         );
 
@@ -215,7 +233,7 @@ PetscErrorCode WaveChannel::computeFlux
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            fw, dt, fluxFace
+            fw, dt, fluxFace, false, &projL, &projR
         );
         faceMass[f] = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
@@ -240,23 +258,38 @@ PetscErrorCode WaveChannel::computeFlux
 
         const FacePack& pk = recon.nbrPacks[f];
 
-        const bool liveO = derived.isResolvable(state, o);
-        const bool liveG = StepDerived::isResolvable(pk.cell);
+        const bool liveOwner = derived.isResolvable(state, o);
+        const bool liveGhost = StepDerived::isResolvable(pk.cell);
 
         Cons totLocal = recon.faceState(state.total, true, o, f, e);
-        if (!liveO) totLocal = Cons();
+        if (!liveOwner) totLocal = Cons();
 
         Cons totOther;
         totOther.rho  = pk.tot.rho;
         totOther.rhoU = localise(pk.tot.rhoU, e, nd);  // pack is global momentum
         totOther.rhoE = pk.tot.rhoE;
-        if (!liveG) totOther = Cons();
+        if (!liveGhost) totOther = Cons();
+
+        //- Wave-projection inputs, as on an internal face: the owner's share
+        //- scales the local side, the exchanged neighbour share (from the
+        //- face pack) scales the remote side.
+        const Real a0Owner = derived.horizon.A0Cell(static_cast<int>(o));
+        Cons projLocal = totLocal;
+        projLocal.rho  *= a0Owner;
+        projLocal.rhoU *= a0Owner;
+        projLocal.rhoE *= a0Owner;
+        Cons projOther = totOther;
+        projOther.rho  *= pk.a0Cell;
+        projOther.rhoU *= pk.a0Cell;
+        projOther.rhoE *= pk.a0Cell;
+        const Cons& projLRef = flip ? projOther : projLocal;
+        const Cons& projRRef = flip ? projLocal : projOther;
 
         const Cons totL = flip ? totOther : totLocal;
         const Cons totR = flip ? totLocal : totOther;
 
         FaceGrad fgrad;
-        if (liveO && liveG)
+        if (liveOwner && liveGhost)
         {
             const Vec3 dCell = mesh.cellCenter[ghost] - mesh.cellCenter[o];
             const Real lenNormal = std::fabs(dCell & e[0]);
@@ -272,10 +305,10 @@ PetscErrorCode WaveChannel::computeFlux
             cellGhost.rhoU = localise(pk.cell.rhoU, e, nd);
             cellGhost.rhoE = pk.cell.rhoE;
 
-            Cons cellO = state.total[o];
-            cellO.rhoU = localise(state.total[o].rhoU, e, nd);
-            const Cons cellL = flip ? cellGhost : cellO;
-            const Cons cellR = flip ? cellO : cellGhost;
+            Cons cellOwner = state.total[o];
+            cellOwner.rhoU = localise(state.total[o].rhoU, e, nd);
+            const Cons cellL = flip ? cellGhost : cellOwner;
+            const Cons cellR = flip ? cellOwner : cellGhost;
 
             FaceGradCons gc;
             gc.drho  = ((totL.rho  - cellL.rho)  + (cellR.rho  - totR.rho ))*invLenCellCenters;
@@ -293,25 +326,25 @@ PetscErrorCode WaveChannel::computeFlux
             applySkewCorrection(fgrad, dCell, e, nd);
         }
 
-        //- The owner's eta and nu arrive in the face pack: a ghost cell cannot
-        //- recompute them, because its local face set is truncated.  The face
-        //- weights are built from the same two-side rule as an internal face.
+        //- The owner's horizon time, eta and nu arrive in the face pack: a
+        //- ghost cell cannot recompute them, because its local face set is
+        //- truncated.  The face weights follow the same paper closure as an
+        //- internal face.
         const Real nuG = pk.nu;
-        const Real etaCellOwner = derived.horizon.etaCell(static_cast<int>(o));
-        const Real etaCellGhost = pk.etaCell;
-        const Real etaCellL = flip ? etaCellGhost : etaCellOwner;
-        const Real etaCellR = flip ? etaCellOwner : etaCellGhost;
-        const Real nuL = flip ? nuG : derived.nu[o];
-        const Real nuR = flip ? derived.nu[o] : nuG;
-
-        const FaceWeights fw =
-            KineticHorizon::internalFace(etaCellL, etaCellR, nuL, nuR);
+        const Real tOwner = derived.horizon.horizonTime(static_cast<int>(o));
+        const FaceWeights fw = KineticHorizon::internalFace
+        (
+            flip ? pk.Tcell : tOwner,
+            flip ? tOwner  : pk.Tcell,
+            flip ? nuG : derived.nu[o],
+            flip ? derived.nu[o] : nuG
+        );
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            fw, dt, fluxFace
+            fw, dt, fluxFace, false, &projLRef, &projRRef
         );
 
         //- Canonical F points from the lower-rank cell to the higher one; the
@@ -335,10 +368,10 @@ PetscErrorCode WaveChannel::computeFlux
         Vec3 e[3];
         faceFrame(mesh.faceNormal[f], nd, planeNormal, e);
 
-        const bool liveO = derived.isResolvable(state, o);
+        const bool liveOwner = derived.isResolvable(state, o);
 
         Cons totL = recon.faceState(state.total, true, o, f, e);
-        if (!liveO) totL = Cons();
+        if (!liveOwner) totL = Cons();
         Prim primTL;
         consToPrim(totL, gas, primTL);
 
@@ -355,10 +388,10 @@ PetscErrorCode WaveChannel::computeFlux
         //- the wall-adjacent cell can contain an extremum (Couette: u
         //- overshoots Uw and T has a minimum), so that slope flips sign and
         //- must not feed the closure.
-        Cons cellO = state.total[o];
-        cellO.rhoU = localise(state.total[o].rhoU, e, nd);
+        Cons cellOwner = state.total[o];
+        cellOwner.rhoU = localise(state.total[o].rhoU, e, nd);
         Prim pCell;
-        consToPrim(cellO, gas, pCell);
+        consToPrim(cellOwner, gas, pCell);
 
         PetscInt nbIn = -1;
         Real bestC = -0.2;
@@ -393,16 +426,16 @@ PetscErrorCode WaveChannel::computeFlux
 
         const Real invDn = 1.0/wf.dn;
         FaceGradCons gc;
-        gc.drho  = (consR.rho  - cellO.rho )*invDn;
-        gc.drhoE = (consR.rhoE - cellO.rhoE)*invDn;
+        gc.drho  = (consR.rho  - cellOwner.rho )*invDn;
+        gc.drhoE = (consR.rhoE - cellOwner.rhoE)*invDn;
         for (PetscInt a = 0; a < nd; ++a)
         {
-            gc.drhoU[a] = (consR.rhoU[a] - cellO.rhoU[a])*invDn;
+            gc.drhoU[a] = (consR.rhoU[a] - cellOwner.rhoU[a])*invDn;
         }
 
         FaceGrad fgrad;
         GksState ifs;
-        if (liveO)
+        if (liveOwner)
         {
             ifs = interfaceState(0, nd, gas, totL, consR);
             consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
@@ -413,10 +446,10 @@ PetscErrorCode WaveChannel::computeFlux
         //- Tier 0: record both A1 gradient inputs.  Ghost is the one used
         //- by the closure above; gas is the one-sided inner-neighbour slope,
         //- kept in the CSV to expose its sign reversal at eta ~ O(1).
-        if (liveO)
+        if (liveOwner)
         {
-            const Real rhoO = std::max(cellO.rho, rhoFloorFlux);
-            const Real utCell  = cellO.rhoU[1]/rhoO;
+            const Real rhoO = std::max(cellOwner.rho, rhoFloorFlux);
+            const Real utCell  = cellOwner.rhoU[1]/rhoO;
             const Real utGhost = consR.rhoU[1]/std::max(consR.rho, rhoFloorFlux);
             wallDutDnGhost[f] = (utGhost - utCell)*invDn;
             wallDTdnGhost[f]  = (wallTF[f] - pCell.T)*invDn;
@@ -437,7 +470,7 @@ PetscErrorCode WaveChannel::computeFlux
         }
         //- Wall rule: no exterior fluid cell exists, so the owner cell
         //- supplies eta and nu of the face.
-        const FaceWeights fw = liveO
+        const FaceWeights fw = liveOwner
             ? KineticHorizon::wallFace
               (
                   derived.horizon.etaCell(static_cast<int>(o)),
@@ -461,7 +494,7 @@ PetscErrorCode WaveChannel::computeFlux
             nRayFallback += wf.rayFallback;
             nRayInvalid  += wf.rayInvalid;
 
-            if (liveO)
+            if (liveOwner)
             {
                 Real normalMom = 0, energy = 0;
                 characteristicWallCorrection

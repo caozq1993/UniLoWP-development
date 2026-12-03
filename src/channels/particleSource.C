@@ -65,7 +65,6 @@ PetscErrorCode ParticleCloud::sampleWPD
     const std::vector<RelaxTarget>& target,
     const std::vector<CellGrad>&    grad,
     const std::vector<Real>& mParcel,
-    const std::vector<Cons>& wave,
     const bool initial
 )
 {
@@ -92,11 +91,10 @@ PetscErrorCode ParticleCloud::sampleWPD
         && tot.size() >= static_cast<std::size_t>(nc)
         && target.size() >= static_cast<std::size_t>(nc)
         && grad.size() >= static_cast<std::size_t>(nc)
-        && mParcel.size() >= static_cast<std::size_t>(nc)
-        && wave.size() >= static_cast<std::size_t>(nc), mesh->comm,
+        && mParcel.size() >= static_cast<std::size_t>(nc), mesh->comm,
         PETSC_ERR_ARG_OUTOFRANGE,
         "sampleWPD(%s): inconsistent input sizes beta=%d horizon=%d "
-        "nu=%d alpha=%d tot=%d target=%d grad=%d mParcel=%d wave=%d "
+        "nu=%d alpha=%d tot=%d target=%d grad=%d mParcel=%d "
         "cells=%d", mode,
         static_cast<int>(betaCell.size()),
         static_cast<int>(horizonTime.size()),
@@ -104,7 +102,6 @@ PetscErrorCode ParticleCloud::sampleWPD
         static_cast<int>(alpha.size()),
         static_cast<int>(tot.size()), static_cast<int>(target.size()),
         static_cast<int>(grad.size()), static_cast<int>(mParcel.size()),
-        static_cast<int>(wave.size()),
         static_cast<int>(nc)
     );
 
@@ -118,7 +115,6 @@ PetscErrorCode ParticleCloud::sampleWPD
     Real massCapped = 0;                 // that capped mass, left in the wave
     Real requestedMass = 0, targetMass = 0, actualMass = 0;
     Real targetEnergy = 0, actualEnergy = 0, nsSum = 0, ySum = 0;
-    Real carryOut = 0;                            // source mass deferred to next step
     Vec3 targetMom(0, 0, 0), actualMom(0, 0, 0);
     Vec3 targetQ(0, 0, 0), actualQ(0, 0, 0);
     Real targetQAbs = 0;
@@ -131,17 +127,15 @@ PetscErrorCode ParticleCloud::sampleWPD
     //- Gradients of an EMPTY cell: no reconstruction is meaningful there.
     const CellGrad zeroGrad;
 
+    //- Live parcel mass per cell (post transport and survival), for the
+    //- anchored source target below.  One pass over the parcels, not per cell.
+    PetscCall(refreshLiveMass());
+
     for (PetscInt c = 0; c < nc; ++c)
     {
         if (!mesh->owned(c)) continue;
         const Cons& w = tot[c];
-        if (!(w.rho > 0))
-        {
-            //- A cell that emptied has no source mass left to deliver; drop
-            //- the stale carry instead of resurrecting it later.
-            sourceCarry[c] = 0;
-            continue;
-        }
+        if (!(w.rho > 0)) continue;
 
         const Real Vcell = mesh->cellVolume[c];
         const Real betaC = betaCell[c];
@@ -171,8 +165,7 @@ PetscErrorCode ParticleCloud::sampleWPD
             static_cast<int>(c), static_cast<double>(alphaC)
         );
         const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
-        const RelaxTarget& tg = target[c];
-        const bool haveT = !empty && tg.valid();
+        const RelaxTarget& tg = target[c];        const bool haveT = !empty && tg.valid();
         const bool resolvable = temperatureResolvable(w);
         Vec3 Ucell(0, 0, 0);
         if (haveT)
@@ -223,32 +216,40 @@ PetscErrorCode ParticleCloud::sampleWPD
                               0.5*(magSqr(Ucell) + 3.0*RTsrc)};
         }
 
-        const Real Pabs = (initial || empty) ? Real(1) : -std::expm1(-dt*nuC);
-        const Real dMstep = empty
-            ? std::max(wave[c].rho, Real(0))*Vcell
-            : Pabs*share*w.rho*Vcell*S.m;
+        //- Anchored particle share (paper Step 3): the cell carries
+        //- e^{-eta}*rho*V of particle mass.  dM refills the deficit against
+        //- the LIVE parcel mass (post transport and survival), so transport
+        //- losses and boundary escapes are repaired and not just the mass
+        //- absorbed by survival.  In the anchored state dM reduces to the
+        //- absorbed share (1 - e^{-nu dt}) e^{-eta} rho V, i.e. the
+        //- horizon-exchange source of Eq.(67) is the anchored special case.
+        //- For an unresolvable cell nu = 0 gives beta = 1, so the empty path
+        //- needs no separate mass target.  The wave content U - P always
+        //- covers dM (share <= 1), the wave never goes negative, and the
+        //- rho*V cap below is a pure round-off guard.
+        const Real pLive = initial ? Real(0) : cellMass[c];
+        const Real dMstep = std::max(share*w.rho*Vcell - pLive, Real(0));
         PetscCheck
         (
             dMstep >= 0 && std::isfinite(dMstep), mesh->comm, PETSC_ERR_FP,
             "sampleWPD(%s): invalid source mass dM=%.6e at cell %d "
-            "(Pabs=%.6e beta=%.6e rho=%.6e V=%.6e)", mode,
+            "(beta=%.6e rho=%.6e V=%.6e pLive=%.6e)", mode,
             static_cast<double>(dMstep), static_cast<int>(c),
-            static_cast<double>(Pabs), static_cast<double>(share),
-            static_cast<double>(w.rho), static_cast<double>(Vcell)
+            static_cast<double>(share),
+            static_cast<double>(w.rho), static_cast<double>(Vcell),
+            static_cast<double>(pLive)
         );
 
-        const Real dMtotal = empty ? dMstep : dMstep + sourceCarry[c];
+        //- The anchor recomputes the deficit from the live mass every step,
+        //- so an undeliverable batch is retried automatically next step.
+        const Real dMtotal = dMstep;
         if (!(dMtotal > samplingMassFloor))
         {
-            if (empty) { sourceCarry[c] = 0; continue; }
-            sourceCarry[c] = dMtotal;
-            carryOut += dMtotal;
             continue;
         }
         ++nRequestCells;
         requestedMass += dMstep;
         Real dM = dMtotal;
-        sourceCarry[c] = 0;
 
         if (!empty)
         {
@@ -319,10 +320,8 @@ PetscErrorCode ParticleCloud::sampleWPD
         ySum += yExpect;
         if (nDrawN == 0)
         {
-            //- Rounding produced no parcel: keep the whole batch for the next
-            //- step instead of dropping it.
-            sourceCarry[c] = dM;
-            carryOut += dM;
+            //- Rounding produced no parcel: the undelivered deficit stays in
+            //- the live mass, so the next step's anchor re-requests it.
             continue;
         }
         ++nSourceCells;
@@ -457,17 +456,14 @@ PetscErrorCode ParticleCloud::sampleWPD
 
             if (Ns == 0)
             {
-                //- Thinning removed the whole batch: keep its mass for the
-                //- next step instead of dropping it.
-                sourceCarry[c] = dM;
-                carryOut += dM;
+                //- Thinning removed the whole batch: the undelivered deficit
+                //- stays in the live mass and is re-requested by the next
+                //- step's anchor.
                 continue;
             }
 
             if (!(wSum > VSMALL_) && nAlphaPos == 0)
             {
-                sourceCarry[c] = dM;
-                carryOut += dM;
                 ++nAlphaStarved;
                 continue;
             }
@@ -489,8 +485,6 @@ PetscErrorCode ParticleCloud::sampleWPD
             //- rho(x) would erase both the weighting and the horizon content.
             if (!(wSum > VSMALL_) || !std::isfinite(wSum))
             {
-                sourceCarry[c] = dM;
-                carryOut += dM;
                 ++nWeightDrop;
                 continue;
             }
@@ -639,14 +633,14 @@ PetscErrorCode ParticleCloud::sampleWPD
 
     if (debugLevel() >= 1)
     {
-    Real sums[9] =
+    Real sums[8] =
     {
         requestedMass, targetMass, actualMass, targetEnergy, actualEnergy,
-        nsSum, ySum, carryOut, targetQAbs
+        nsSum, ySum, targetQAbs
     };
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, sums, 9, MPIU_REAL, MPIU_SUM, mesh->comm
+        MPI_IN_PLACE, sums, 8, MPIU_REAL, MPIU_SUM, mesh->comm
     ));
     Real moms[12] =
     {
@@ -705,9 +699,8 @@ PetscErrorCode ParticleCloud::sampleWPD
     LOG
     (
         1, "[wpd-sample] %s step=%d alpha: zeroNodes=%d starvedBatches=%d "
-        "carryOut=%.3e (local)", mode, static_cast<int>(step),
-        static_cast<int>(nAlphaZero), static_cast<int>(nAlphaStarved),
-        static_cast<double>(carryOut)
+        "(local)", mode, static_cast<int>(step),
+        static_cast<int>(nAlphaZero), static_cast<int>(nAlphaStarved)
     );
     }
     if (nQDrop > 0 && step % 1000 == 0)
@@ -739,20 +732,19 @@ PetscErrorCode ParticleCloud::sampleWPD
         /std::max(momScaleGlobal, VSMALL_);
     const Vec3 qTarget(moms[6], moms[7], moms[8]);
     const Vec3 qActual(moms[9], moms[10], moms[11]);
-    const Real relGlobalQ = (sums[8] > VSMALL_)
-        ? mag(qActual - qTarget)/sums[8] : Real(0);
+    const Real relGlobalQ = (sums[7] > VSMALL_)
+        ? mag(qActual - qTarget)/sums[7] : Real(0);
     const Real meanDenom = static_cast<Real>(std::max(counts[0], PetscInt(1)));
     LOG
     (
         2, "[wpd-sample] %s step=%d requestCells=%d sourceCells=%d "
         "sourceParticles=%d mean(Ns/y)=%.3f/%.3f requestedM=%.6e "
-        "batchM(target/actual)=%.6e/%.6e carryM=%.3e",
+        "batchM(target/actual)=%.6e/%.6e",
         mode, static_cast<int>(step), static_cast<int>(counts[0]),
         static_cast<int>(counts[1]), static_cast<int>(counts[2]),
         static_cast<double>(sums[5]/meanDenom),
         static_cast<double>(sums[6]/meanDenom), static_cast<double>(sums[0]),
-        static_cast<double>(sums[1]), static_cast<double>(sums[2]),
-        static_cast<double>(sums[7])
+        static_cast<double>(sums[1]), static_cast<double>(sums[2])
     );
     LOG
     (

@@ -74,6 +74,8 @@ public:
     const std::string& name() const { return name_; }
     InfluxLaw law() const { return law_; }
     ParticleAction particleAction() const { return action_; }
+    //- Per-patch wall temperature; < 0 = the global wallT applies.
+    Real wallT() const { return wallT_; }
 
     //- Channel (1): analytic ghost state.
     void ghost(const GhostIn& in, GhostOut& out) const;
@@ -110,6 +112,8 @@ private:
     //- Reservoir / inlet state: the static state of the gas.
     Real rho_ = 0, T_ = 0;
     Vec3 U_{0, 0, 0};
+    //- Per-patch isothermal-wall temperature; < 0 = use the global wallT.
+    Real wallT_ = -1.0;
 
     //- Per-step ledger (mutable: the parcel channel holds a const view).
     mutable Real injM_ = 0;

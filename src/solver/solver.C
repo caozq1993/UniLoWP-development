@@ -168,7 +168,8 @@ PetscErrorCode Solver::initialize()
     (
         recon.update
         (
-            state.total, &derived.horizon.etaCellField(), &derived.nu
+            state.total, &derived.horizon.etaCellField(), &derived.nu,
+            &derived.horizon.horizonTimeField(), &derived.horizon.a0CellField()
         )
     );
     PetscCall(writeFields());
@@ -662,68 +663,28 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
     (
         MPI_IN_PLACE, &gRateInv, 1, MPIU_REAL, MPIU_MAX, mesh.comm
     ));
-    //- Parcel CFL data: the smallest cell length scale V/Sum(A_f).  With
-    //- cflParticle <= 1 a parcel cannot cross more than that fraction of its
-    //- host cell in one step, so the frozen-host and frozen-collision
-    //- assumptions of the particle channel hold.
-    Real lenCellMin = GREAT_;
-    for (PetscInt c = 0; c < nc; ++c)
-    {
-        if (!mesh.owned(c)) continue;
-        Real area = 0;
-        const PetscInt nfc = mesh.faceCount(c);
-        for (PetscInt k = 0; k < nfc; ++k)
-        {
-            const PetscInt f = mesh.faceAt(c, k);
-            if (mesh.faceKind[f] == FaceKind::unused) continue;
-            area += mesh.faceArea[f];
-        }
-        const Real V = mesh.cellVolume[c];
-        if (area > VSMALL_ && V > VSMALL_)
-        {
-            lenCellMin = std::min(lenCellMin, V/area);
-        }
-    }
-    PetscCallMPI(MPI_Allreduce
-    (
-        MPI_IN_PLACE, &lenCellMin, 1, MPIU_REAL, MPI_MIN, mesh.comm
-    ));
-
+    //- Eq.(50) free-transport step of the wave channel.  No speed clip is
+    //- applied: a resolvable cell with an out-of-envelope temperature is a
+    //- defect and is reported (with dump) in updateTotalState.
+    //- The particle channel does NOT constrain the step: fly() books every
+    //- face crossed by the remaining flight time, so a parcel may traverse
+    //- more than one cell per step without losing a collision or a crossing.
     Real lenHorizonMinGlobal = lenHorizonMin;
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, &lenHorizonMinGlobal, 1, MPIU_REAL, MPIU_MIN, mesh.comm
     ));
-
-    //- Eq.(50) free-transport step of the wave channel.  No speed clip is
-    //- applied: a resolvable cell with an out-of-envelope temperature is a
-    //- defect and is reported (with dump) in updateTotalState.
     const bool hasWave = gRateInv > 0 && std::isfinite(gRateInv);
 
     dt = hasWave ? props.maxCo/gRateInv : Real(0);
-    bool parcelLimited = false;
-    if (props.cflParticle > 0 && envelope.uMax > VSMALL_
-        && lenCellMin < GREAT_)
-    {
-        //- envelope.uMax is the fastest speed the boundary data can inject;
-        //- a sampled parcel tail can exceed it, so the crossing bound is
-        //- approximate (it is not needed for correctness: fly() books every
-        //- face crossed by the remaining flight time).
-        const Real dtParcel = props.cflParticle*lenCellMin/envelope.uMax;
-        if (!hasWave || dtParcel < dt)
-        {
-            dt = dtParcel;
-            parcelLimited = true;
-        }
-    }
 
     PetscCheck
     (
         dt > 0 && std::isfinite(dt), mesh.comm, PETSC_ERR_FP,
         "computeDeltaT produced dt=%.6e (active cells=%d, "
-        "gRateInv=%.6e, lenCellMin=%.6e)",
+        "gRateInv=%.6e)",
         static_cast<double>(dt), static_cast<int>(nActive),
-        static_cast<double>(gRateInv), static_cast<double>(lenCellMin)
+        static_cast<double>(gRateInv)
     );
 
     lastDt = dt;
@@ -733,13 +694,11 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
         LOG
         (
             2, "[cfl] dt=%.6e Co=%.3f rateInv=%.6e lenHorizonMin=%.6e "
-            "active=%d lenCellMin=%.6e uEnv=%.6e parcelLimited=%d",
+            "active=%d",
             static_cast<double>(dt), static_cast<double>(props.maxCo),
             static_cast<double>(gRateInv),
             static_cast<double>(lenHorizonMinGlobal),
-            static_cast<int>(nActive), static_cast<double>(lenCellMin),
-            static_cast<double>(envelope.uMax),
-            static_cast<int>(parcelLimited)
+            static_cast<int>(nActive)
         );
     }
 
@@ -748,21 +707,7 @@ PetscErrorCode Solver::computeDeltaT(Real& dt)
     //- the rank holding the global maximum reports it.
     if (std::abs(dt - lastCflLogDt) > 1.0e-2*dt)
     {
-        if (parcelLimited)
-        {
-            if (PetscGlobalRank == 0)
-            {
-                LOG
-                (
-                    2, "[cfl] step=%d dt=%.6e limited by the parcel CFL "
-                    "(lenCellMin=%.4e uEnv=%.4e)",
-                    static_cast<int>(step), static_cast<double>(dt),
-                    static_cast<double>(lenCellMin),
-                    static_cast<double>(envelope.uMax)
-                );
-            }
-        }
-        else if (rateInvMax >= gRateInv*(1.0 - 1.0e-14))
+        if (rateInvMax >= gRateInv*(1.0 - 1.0e-14))
         {
             const Cons& w = state.total[worstCell];
             const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
@@ -936,7 +881,8 @@ PetscErrorCode Solver::prepareStep(const Real dt)
     (
         recon.update
         (
-            state.total, &derived.horizon.etaCellField(), &derived.nu
+            state.total, &derived.horizon.etaCellField(), &derived.nu,
+            &derived.horizon.horizonTimeField(), &derived.horizon.a0CellField()
         )
     );
 
@@ -1371,7 +1317,8 @@ PetscErrorCode Solver::readRestart(const std::string& filename)
     (
         recon.update
         (
-            state.total, &derived.horizon.etaCellField(), &derived.nu
+            state.total, &derived.horizon.etaCellField(), &derived.nu,
+            &derived.horizon.horizonTimeField(), &derived.horizon.a0CellField()
         )
     );
     PetscCall(writeFields());

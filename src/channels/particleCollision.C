@@ -40,6 +40,10 @@ PetscErrorCode ParticleCloud::collideWall
     else
     {
         Real Tw = (props->wallT > 0) ? props->wallT : props->Tref;
+        if (patch >= 0 && mesh->patches[patch].wallT > 0)
+        {
+            Tw = mesh->patches[patch].wallT;
+        }
         if (patch >= 0 && mesh->patches[patch].kind == PatchKind::adiabaticWall
             && mesh->patches[patch].TwSolved > 0)
         {

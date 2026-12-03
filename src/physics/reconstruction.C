@@ -114,14 +114,16 @@ PetscErrorCode Reconstruction::update
 (
     const std::vector<Cons>& tot,
     const std::vector<Real>* etaCell,
-    const std::vector<Real>* nu
+    const std::vector<Real>* nu,
+    const std::vector<Real>* horizonTime,
+    const std::vector<Real>* a0Cell
 )
 {
     PetscCall(computePrimitiveValues(tot));
     PetscCall(computeCellGradients());
     PetscCall(computeFaceIncrements(tot));
     PetscCall(computeTangentialGradients());
-    PetscCall(exchangeFacePacks(tot, etaCell, nu));
+    PetscCall(exchangeFacePacks(tot, etaCell, nu, horizonTime, a0Cell));
 
     LOG
     (
@@ -636,7 +638,9 @@ PetscErrorCode Reconstruction::exchangeFacePacks
 (
     const std::vector<Cons>& tot,
     const std::vector<Real>* etaCell,
-    const std::vector<Real>* nu
+    const std::vector<Real>* nu,
+    const std::vector<Real>* horizonTime,
+    const std::vector<Real>* a0Cell
 )
 {
     const PetscInt nf = mesh.nFaces;
@@ -654,7 +658,7 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         if (mesh.faceKind[f] == FaceKind::processor) procFaces.push_back(f);
     }
 
-    constexpr PetscInt recEl     = 27;
+    constexpr PetscInt recEl     = 29;
     constexpr PetscInt payloadEl = recEl + 3;
     using PackRec = std::array<Real, recEl>;
 
@@ -700,6 +704,10 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         //- truncated), so the receiver must use these values in the flux.
         rec[25] = (etaCell != nullptr) ? (*etaCell)[o] : Real(0);
         rec[26] = (nu      != nullptr) ? (*nu)[o]      : Real(0);
+        //- Horizon time and wave share A0 of the owner cell: the paper face
+        //- closure (eta_ij = T_ij*nu_ij) and the wave-projection inputs.
+        rec[27] = (horizonTime != nullptr) ? (*horizonTime)[o] : Real(0);
+        rec[28] = (a0Cell      != nullptr) ? (*a0Cell)[o]      : Real(1);
 
         recOfFace[f] = rec;
         hasRec[f] = 1;
@@ -850,6 +858,8 @@ PetscErrorCode Reconstruction::exchangeFacePacks
             pk.tan.u2  = Vec3(p[22], p[23], p[24]);
             pk.etaCell = p[25];
             pk.nu      = p[26];
+            pk.Tcell   = p[27];
+            pk.a0Cell  = p[28];
             nbrPacks[f] = pk;
             hasNbr[f] = 1;
             procRank[f] = r;

@@ -136,7 +136,7 @@ PetscErrorCode WallSolve::solve
     gi.nd    = nd;
     gi.nDOF  = gas.nDOF;
     gi.Rgas  = gas.R;
-    gi.wallT = props.wallT;
+    gi.wallT = (mp.wallT > 0) ? mp.wallT : props.wallT;
     gi.wallAcc = props.wallAccommodation;
 
     GhostOut go;
@@ -164,7 +164,7 @@ PetscErrorCode WallSolve::solve
         const Real dTdn = derived.cgrad[o].T & nW;
         //- Adiabatic walls carry the temperature the ghost solved for.
         const Real Tw = (mp.kind == PatchKind::isothermalWall)
-            ? props.wallT
+            ? ((mp.wallT > 0) ? mp.wallT : props.wallT)
             : ((mp.TwSolved > 0) ? mp.TwSolved : primR.T);
         Vec3 dm(0, 0, 0);
         Real de = 0;
@@ -207,7 +207,7 @@ PetscErrorCode WallSolve::characteristicWaveFlux
 
     const PetscInt nd = mesh.dim;
     const Real R  = gas.R;
-    const Real Tw = props.wallT;
+    const Real Tw = (mp.wallT > 0) ? mp.wallT : props.wallT;
     const Real nu = derived.nu[o];
     const Real Th = derived.horizon.horizonTime(o);
     if (!(Tw > 0) || !std::isfinite(Tw)

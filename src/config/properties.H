@@ -59,8 +59,6 @@ struct Props
 
     Real CFL_l;
 
-    //- Free-flight CFL of the parcel channel (transport resolution).
-    Real cflParticle;
     //- Relative tolerance of the conservation audit (Eq.(51) ledger).
     Real defectTol;
 

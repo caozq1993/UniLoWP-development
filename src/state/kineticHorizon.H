@@ -61,15 +61,22 @@ public:
     const std::vector<Real>& horizonTimeField() const { return T_;    }
     const std::vector<Real>& etaCellField    () const { return chi_;  }
     const std::vector<Real>& betaCellField   () const { return beta_; }
+    const std::vector<Real>& a0CellField     () const { return a0_;   }
 
     //- Interface construction (pure, no state).
-    //- Internal/processor face: eta_ij = (eta_L + eta_R)/2 and
-    //- nu_ij = harmonic_mean(nu_L, nu_R).  The interface eta is defined by
-    //- this closure; there is no independent T_ij on an internal face.
+    //- Internal/processor face, paper closure of Eq.(17):
+    //-     T_ij = (T_L + T_R)/2,  tau_ij = (tau_L + tau_R)/2
+    //-       (i.e. nu_ij = harmonic mean of nu),  eta_ij = T_ij*nu_ij.
+    //- eta_ij is NOT the mean of the cell etas: the mean of the products
+    //- differs from the product of the means exactly on dense-vacuum
+    //- interfaces, where the continuum side would keep A0_ij ~ 1 and feed
+    //- the interface state with the vacuum side's parcel noise, while the
+    //- paper's closure gives eta_ij -> 0 (the wave falls silent and the
+    //- emission split of the wave-projection form takes over).
     static FaceWeights internalFace
     (
-        Real etaCellL,
-        Real etaCellR,
+        Real TL,
+        Real TR,
         Real nuL,
         Real nuR
     );

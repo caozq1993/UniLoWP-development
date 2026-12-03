@@ -35,6 +35,10 @@ struct FacePack
     //- flux must use the owner's values on both ranks.
     Real        etaCell = 0.0;
     Real        nu      = 0.0;
+    //- Owner-side horizon time and wave share A0 of the cell, for the paper
+    //- face closure (eta_ij = T_ij*nu_ij) and the wave-projection inputs.
+    Real        Tcell   = 0.0;
+    Real        a0Cell  = 1.0;
     //- Mass-limiter factor of the remote owner cell (B3).
     Real        theta = 1.0;
     //- Symmetric positivity factor of the remote owner cell (B4).
@@ -59,7 +63,9 @@ public:
     (
         const std::vector<Cons>&   tot,
         const std::vector<Real>*   etaCell = nullptr,
-        const std::vector<Real>*   nu      = nullptr
+        const std::vector<Real>*   nu      = nullptr,
+        const std::vector<Real>*   horizonTime = nullptr,
+        const std::vector<Real>*   a0Cell = nullptr
     );
 
     //- Exchange the per-cell mass-limiter factor of the processor-face
@@ -131,7 +137,9 @@ private:
     (
         const std::vector<Cons>&  tot,
         const std::vector<Real>*  etaCell,
-        const std::vector<Real>*  nu
+        const std::vector<Real>*  nu,
+        const std::vector<Real>*  horizonTime,
+        const std::vector<Real>*  a0Cell
     );
 
     //- Shared implementation of the processor-face factor exchanges.

@@ -727,6 +727,7 @@ PetscErrorCode Mesh::classifyPatches(const Props& props)
         mp.U    = kit->second.U;
         mp.T    = kit->second.T;
         mp.accommodation = kit->second.accommodation;
+        mp.wallT = kit->second.wallT;
         mp.faces = kv.second;
 
         const PetscInt p = static_cast<PetscInt>(patches.size());

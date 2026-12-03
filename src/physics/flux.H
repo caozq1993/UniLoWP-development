@@ -267,7 +267,8 @@ struct GksParts
     Real fluxEquilPos[NQMAX]; //- b0 group, owner half space (xi_n > 0)
     Real fluxEquilNeg[NQMAX]; //- b0 group, neighbour half space (xi_n < 0)
     Real fluxVisc[NQMAX];     //- b_a term: NS stress + Fourier heat (+Shakhov)
-    Real Mdt[NQMAX];          //- b_t term: time-derivative moment
+    Real Mdt[NQMAX];          //- b_t term: time-derivative moment, FULL state
+    Real MdtProj[NQMAX];      //- b_t term: time-derivative moment, projected
 };
 
 inline void halfSpaceFlux
@@ -420,7 +421,9 @@ inline void computeGksParts
     const FaceGrad& g,
     const bool      wallFace,
     const bool      wantDt,
-    GksParts&       parts
+    GksParts&       parts,
+    const Cons*     projL = nullptr,
+    const Cons*     projR = nullptr
 )
 {
     for (int n = 0; n < NQMAX; ++n)
@@ -430,13 +433,32 @@ inline void computeGksParts
         parts.fluxEquilNeg[n] = 0;
         parts.fluxVisc[n]     = 0;
         parts.Mdt[n]          = 0;
+        parts.MdtProj[n]      = 0;
     }
 
-    const GksState st = interfaceState(dir, nd, gas, conservedL, conservedR);
-    const Real rho = st.rho;
-    const Vec3& U  = st.U;
-    const Real T   = st.T;
-    const Real p   = st.p;
+    //- FULL-state interface state: it carries the transport coefficients
+    //- (mu = p/nu) and the Chapman-Enskog time moment.  Transport properties
+    //- are gas properties and do not scale with the wave share.
+    const GksState stF = interfaceState(dir, nd, gas, conservedL, conservedR);
+    const GksState* stE = &stF;
+    GksState stProj;
+    if (projL != nullptr && projR != nullptr)
+    {
+        //- Wave-projected interface state for the equilibrium group.  The
+        //- half-space moments are linear in rho at fixed (U_n, sqrt(RT)), so
+        //- on a uniform face (A0_L = A0_R) this state is the full one scaled
+        //- by A0_ij in density with unchanged U and T, and its Euler flux
+        //- equals A0_ij times the full Euler flux: the paper's b0*F_eq is
+        //- recovered exactly.  On a dense-vacuum interface the vacuum side
+        //- enters only at O(A0_vacuum), which removes the noise path that
+        //- the face-mean eta closure left open.
+        stProj = interfaceState(dir, nd, gas, *projL, *projR);
+        stE = &stProj;
+    }
+    const Real rho = stF.rho;
+    const Vec3& U  = stF.U;
+    const Real T   = stF.T;
+    const Real p   = stF.p;
 
     //- Eq.(61): mu = p tau, so a face with tau = 1/nuFace has mu = p/nuFace.
     const Real mu = (nuFace > SMALL_) ? p/nuFace : Real(0);
@@ -460,8 +482,12 @@ inline void computeGksParts
     }
     else
     {
-        const GksState st
-            = interfaceState(dir, nd, gas, conservedL, conservedR);
+        //- The equilibrium (b0) group is the Euler flux of the interface
+        //- state: the FULL state in legacy (boundary) mode, the wave-projected
+        //- state when the caller supplies projection inputs.  The caller
+        //- applies the group weight (A0Face in legacy mode, 1 in projection
+        //- mode where the scaling already sits in the inputs).
+        const GksState& st = *stE;
         if (!(st.rho > SMALL_))
         {
             for (int n = 0; n < nd + 2; ++n) parts.fluxEquil[n] = 0;
@@ -509,6 +535,23 @@ inline void computeGksParts
         (
             dir, nd, rho, U, T, gas, g, parts.Mdt, wallFace
         );
+        if (stE != &stF)
+        {
+            //- The equilibrium-evolution half of b_t follows the projected
+            //- state; the full-state moment is kept for the Chapman-Enskog
+            //- half.  Mdt is homogeneous of degree one in rho at fixed
+            //- (U, T, g), so on a uniform face MdtProj = A0_ij*Mdt and the
+            //- split reduces to the paper's single bt*Mdt form.
+            integralDtMoment
+            (
+                dir, nd, stE->rho, stE->U, stE->T, gas, g,
+                parts.MdtProj, wallFace
+            );
+        }
+        else
+        {
+            for (int n = 0; n < NQMAX; ++n) parts.MdtProj[n] = parts.Mdt[n];
+        }
     }
 }
 
@@ -563,7 +606,9 @@ inline void waveFlux
     const FaceWeights& w,        //- single face eta with its A0/A1/tau
     const Real         dtStep,
     Real               F[NQMAX],
-    const bool         mirrorFace = false
+    const bool         mirrorFace = false,
+    const Cons*        projL = nullptr,
+    const Cons*        projR = nullptr
 )
 {
     //- Eq.(43) of WPD-I and Eq.(45)-(46) of WPD-II: the wave flux is the
@@ -572,17 +617,52 @@ inline void waveFlux
     //- are face quantities, and both come from the same FaceWeights object
     //- built by KineticHorizon, so the equilibrium, viscous and time-moment
     //- groups can never use different horizon weights.
-    //- Weighting the two half-space equilibria by their own cell eta
-    //- (A0_L F+ + A0_R F-) is not the flux of any admissible state: it breaks
-    //- the algebraic complementarity U = U_W + U_P at a face where eta jumps.
+    //- Two input modes:
+    //- 1. Wave-projection mode (projL/projR given, internal and processor
+    //-    faces): each side's wave share A0_k scales its own reconstructed
+    //-    state (rho, rhoU, rhoE together; U and T are intensives), and the
+    //-    equilibrium group enters with weight 1.  By linearity of the
+    //-    half-space moments in rho this reproduces the paper's b0*F_eq
+    //-    exactly on a uniform face, realises the trajectory-honest per-side
+    //-    split on a dense-vacuum face (the continuum side keeps its full
+    //-    emission strength, the vacuum side contributes only at O(A0)), and
+    //-    removes the parcel-noise path that fed cold-beam interface states.
+    //-    The NS group keeps the FULL-state transport coefficients with the
+    //-    face weight A1_ij, and the time moment splits into the projected
+    //-    equilibrium-evolution half (dt/2) and the full-state Chapman-Enskog
+    //-    half (-A1*tau).
+    //- 2. Legacy mode (no projection, boundary faces): the imposed ghost has
+    //-    no wave-particle split of its own, so the owner cell's A0Face
+    //-    weights the equilibrium group and the state inputs are the full
+    //-    reconstructed states.
     const bool includeDt = (dtStep > VSMALL_);
+    const bool proj = (projL != nullptr && projR != nullptr && !wallFace);
 
     GksParts p;
     computeGksParts
     (
         dir, nd, gas, consL, consR, w.nuFace, g,
-        wallFace, includeDt, p
+        wallFace, includeDt, p,
+        proj ? projL : nullptr, proj ? projR : nullptr
     );
+
+    if (proj)
+    {
+        for (int n = 0; n < nd + 2; ++n)
+        {
+            F[n] = p.fluxEquil[n];
+            if (!mirrorFace)
+            {
+                F[n] += w.A1Face*p.fluxVisc[n];
+                if (includeDt)
+                {
+                    F[n] += 0.5*dtStep*p.MdtProj[n]
+                          - w.A1Face*w.tauFace*p.Mdt[n];
+                }
+            }
+        }
+        return;
+    }
 
     const Real bt = includeDt
         ? (0.5*dtStep*w.A0Face - w.A1Face*w.tauFace) : Real(0);

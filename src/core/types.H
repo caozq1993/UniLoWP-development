@@ -186,6 +186,8 @@ struct PatchSpec
     Real      T;
     //- Per-patch Maxwell accommodation; < 0 keeps the global wallAccommodation.
     Real      accommodation = -1.0;
+    //- Per-patch isothermal-wall temperature; < 0 keeps the global wallT.
+    Real      wallT = -1.0;
 };
 
 }

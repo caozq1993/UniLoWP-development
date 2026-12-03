@@ -35,7 +35,7 @@ PetscErrorCode ParticleChannel::sampleSource
         derived.nu, derived.alphaSrc,
         derived.horizonTimeRate, derived.horizonTimeGrad, state.total,
         derived.target, derived.cgrad, derived.parcelMassCell,
-        state.wave, initial
+        initial
     ));
 
     return PETSC_SUCCESS;
