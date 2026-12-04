@@ -141,10 +141,9 @@ public:
     );
 
     //- Enforce only the admissible bound P_mass <= rho V: above it the parcel
-    //- masses are scaled down (the excess stays in W = U - P).  A deficit is
-    //- not instantiated, because P is defined by the particle equation and a
-    //- per-step e^{-eta} re-anchor would erase the horizon-shifted source of
-    //- Eq.(67).  U is never modified, so the update stays conservative.
+    //- masses are scaled down (the excess stays in W = U - P).  The e^{-eta}
+    //- source target is anchored separately in sampleWPD against the live
+    //- parcel mass.  U is never modified, so the update stays conservative.
     PetscErrorCode reconcileParticleMass
     (
         const std::vector<Real>& massCap

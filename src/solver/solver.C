@@ -373,11 +373,10 @@ PetscErrorCode Solver::updateTotalState()
             static_cast<double>(w.rhoE)
         );
 
-        if (derived.isVacuum(w))
+        if (!(w.rho > 0))
         {
-            //- Near vacuum: no continuum moment is represented, so there is
-            //- no wave-side temperature to resolve.  Such cells are handled
-            //- by the face mask / density floor in the wave channel.
+            //- A strictly empty cell has no primitive temperature to check.
+            //- Positive but non-realizable states are defects, not vacuum.
             ++nZero;
             continue;
         }
@@ -453,10 +452,9 @@ PetscErrorCode Solver::updateSourceFactor(const Real dt)
     for (PetscInt c = 0; c < nc; ++c)
     {
         Real alpha = 0;
-        const Cons& w = state.total[c];
         const Real horizonTime = derived.horizon.horizonTime(c);
 
-        if (mesh.owned(c) && w.rho > rhoFloorFlux
+        if (mesh.owned(c) && derived.isResolvable(state, c)
             && horizonTime > VSMALL_)
         {
             const Vec3 u = derived.prim[c].U;
@@ -936,15 +934,14 @@ PetscErrorCode Solver::accumulateSteadyWindow(const Real dt)
 PetscErrorCode Solver::applyIncrement()
 {
     Real maxDrho = 0, maxDrhoU = 0, maxDrhoE = 0, minRho = GREAT_;
-    //- Cells whose density fell to (or below) the vacuum threshold.  Their
-    //- continuum moments are not resolvable; they are replaced by their
-    //- particle moments and the discarded mass/energy is booked.
+    //- Empty or non-realizable cells are replaced by their particle moments
+    //- and the discarded mass/energy is booked.  No density threshold is used.
     PetscInt nEmptied = 0;
     PetscInt nVacStep = 0;
 
     //- P^{n+1}: the parcel estimate after this step's transport, survival
-    //- and source.  Refreshed here so that diagnostics and any vacuum floor
-    //- see the same particle state that finishStep will store.
+    //- and source.  Refreshed here so that diagnostics and any empty-state
+    //- projection see the same particle state that finishStep will store.
     PetscCall(updateParticleMoments());
 
     for (PetscInt c = 0; c < mesh.nCells; ++c)
@@ -961,15 +958,15 @@ PetscErrorCode Solver::applyIncrement()
         maxDrhoU = std::max(maxDrhoU, mag(inc.rhoU));
         maxDrhoE = std::max(maxDrhoE, std::fabs(inc.rhoE));
 
-        //- B3: density-based vacuum projection.  Below vacRho the continuum
-        //- moments are not resolvable and the cell keeps only its particle
-        //- representation.  A genuinely negative density (larger in modulus
-        //- than the vacuum threshold) is still an instability and aborts.
-        if (w.rho <= derived.vacuumDensity())
+        //- A strictly empty state carries no primitive moments.  Keep the
+        //- particle representation when it is realizable and book the
+        //- difference.  There is no density threshold: every positive,
+        //- realizable state proceeds to the ordinary positivity check.
+        if (!(w.rho > 0))
         {
             PetscCheck
             (
-                w.rho >= -derived.vacuumDensity(), mesh.comm, PETSC_ERR_FP,
+                w.rho >= 0, mesh.comm, PETSC_ERR_FP,
                 "applyIncrement: step %d cell %d centre (%.4e,%.4e,%.4e): "
                 "negative density rho=%.6e after the Eq.(51) update",
                 static_cast<int>(step), static_cast<int>(c),
@@ -979,7 +976,7 @@ PetscErrorCode Solver::applyIncrement()
                 static_cast<double>(w.rho)
             );
             const Real V = mesh.cellVolume[c];
-            if (!(w.rho > 0)) ++nEmptied;
+            ++nEmptied;
             const Cons& P = state.particle[c];
             const bool okP = (P.rho > 0) && temperatureResolvable(P);
             vacLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;

@@ -54,8 +54,7 @@ public:
     static bool isResolvable(const Cons& w);
     bool isResolvable(const ConservedState& state, const PetscInt c) const
     {
-        const Cons& w = state.total[c];
-        return w.rho > vacRho && isResolvable(w);
+        return isResolvable(state.total[c]);
     }
 
     //- Cumulative envelope-clamp events (cell visits).  Diagnostic only: the
@@ -67,12 +66,6 @@ public:
     //- wave channel limits its increment against this value, and the total
     //- state check in Solver::updateTotalState uses the same constant.
     Real enthalpyBound() const { return enthalpyTotalBoundEnv; }
-
-    //- A cell below the vacuum density carries no resolvable continuum
-    //- moments.  The threshold is relative to the case density, with the
-    //- absolute rhoFloorFlux as a hard lower bound.
-    bool isVacuum(const Cons& w) const { return !(w.rho > vacRho); }
-    Real vacuumDensity() const { return vacRho; }
 
     //- Velocity envelope of the case (see setEnvelope): the largest speed an
     //- admissible state can reach, u_vac = 2 c0/(gamma-1) of the boundary
@@ -94,7 +87,6 @@ public:
     {
         refRho = rhoIn;
         refT   = TIn;
-        vacRho = std::max(Real(1.0e-12), Real(1.0e-10)*std::max(rhoIn, Real(0)));
     }
 
     //- Physical envelope of the case (boundary/initial data).  Only the
@@ -192,9 +184,8 @@ private:
     Real refRho = 0;
     Real refT   = 0;
 
-    //- Vacuum threshold and physical primitive envelope (see setReference
-    //- and setEnvelope).  Defaults keep the absolute floor and no envelope.
-    Real vacRho = 1.0e-12;
+    //- Physical primitive envelope (see setEnvelope).  Vacuum is classified
+    //- only by realizability and the WPD weights, never by a density floor.
     Real temperatureMaxEnv = 1.0e300;
     Real uMaxEnv = 1.0e300;
     Real enthalpyTotalBoundEnv = 1.0e300;

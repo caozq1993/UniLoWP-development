@@ -185,18 +185,15 @@ PetscErrorCode HdfWriter::write
         centers.push_back(cc.z);
 
         const Cons& w = src[c];
-        Real rho = w.rho, u = 0, vv = 0, ww = 0, T = 0;
-        if (rho > rhoFloorFlux)
+        Real rho = 0, u = 0, vv = 0, ww = 0, T = 0;
+        Prim p;
+        if (consToPrim(w, gas, p))
         {
-            u = w.rhoU.x/rho;
-            vv = w.rhoU.y/rho;
-            ww = w.rhoU.z/rho;
-            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/rho;
-            T = (eInt > 0) ? 2.0*eInt/(nDOF*rho*gas.R) : Real(0);
-        }
-        else
-        {
-            rho = 0;
+            rho = p.rho;
+            u = p.U.x;
+            vv = p.U.y;
+            ww = p.U.z;
+            T = p.T;
         }
         field.push_back(static_cast<double>(rho));
         field.push_back(static_cast<double>(u));

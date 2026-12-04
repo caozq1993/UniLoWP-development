@@ -123,16 +123,9 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         case PatchKind::slipWall:
         {
             out.isWall = true;
-            if (rg <= rhoFloorFlux || Tg <= 0)
+            if (!(rg > 0) || !(Tg > 0))
             {
-                const Real rhoSafe = std::max(rg, rhoFloorFlux);
-                const Real tSafe   = (Tg > 0)
-                    ? Tg : std::max(in.wallT, VSMALL_);
-                const Vec3 Ughost = Ug - 2.0*(Ug & e0)*e0;
-                ghost.rho  = rhoSafe;
-                ghost.rhoU = rhoSafe*localise(Ughost, in.e, nd);
-                ghost.rhoE = 0.5*rhoSafe
-                    *(magSqr(Ughost) + static_cast<Real>(in.nDOF)*Rgas*tSafe);
+                ghost = Cons();
                 break;
             }
             const Vec3 Ughost = Ug - 2.0*(Ug & e0)*e0;
@@ -146,16 +139,9 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         case PatchKind::isothermalWall:
         {
             out.isWall = true;
-            if (rg <= rhoFloorFlux || Tg <= 0)
+            if (!(rg > 0) || !(Tg > 0))
             {
-                const Vec3 UwL = localise(mp.U, in.e, nd);
-                const Real rhoSafe = std::max(rg, rhoFloorFlux);
-                const Real tSafe   = (in.wallT > 0)
-                    ? in.wallT : std::max(Tg, VSMALL_);
-                ghost.rho  = rhoSafe;
-                ghost.rhoU = rhoSafe*UwL;
-                ghost.rhoE = 0.5*rhoSafe
-                    *(magSqr(UwL) + static_cast<Real>(in.nDOF)*Rgas*tSafe);
+                ghost = Cons();
                 break;
             }
             const Vec3 UgL = localise(Ug, in.e, nd);
@@ -186,15 +172,9 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         case PatchKind::adiabaticWall:
         {
             out.isWall = true;
-            if (rg <= rhoFloorFlux || Tg <= 0)
+            if (!(rg > 0) || !(Tg > 0))
             {
-                const Real rhoSafe = std::max(rg, rhoFloorFlux);
-                const Real tSafe   = (Tg > 0)
-                    ? Tg : std::max(in.wallT, VSMALL_);
-                ghost.rho  = rhoSafe;
-                ghost.rhoU = Vec3(0, 0, 0);
-                ghost.rhoE = 0.5*rhoSafe
-                    *static_cast<Real>(in.nDOF)*Rgas*tSafe;
+                ghost = Cons();
                 break;
             }
             const Vec3 UgL = localise(Ug, in.e, nd);
@@ -220,7 +200,7 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
             );
             const Real MnInlet = -(mp.U & e0)/std::max(cExt, VSMALL_);
             const bool gateInlet = (MnInlet < 1.0);
-            if (gateInlet && rg > rhoFloorFlux && Tg > 0
+            if (gateInlet && rg > 0 && Tg > 0
                 && rg*Rgas*Tg >= mp.rho*Rgas*mp.T)
             {
                 const Vec3 UgL = localise(Ug, in.e, nd);
@@ -244,7 +224,7 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         case PatchKind::reservoir:
         {
             out.isWall = false;
-            if (rho_ <= rhoFloorFlux || T_ <= 0)
+            if (!(rho_ > 0) || !(T_ > 0))
             {
                 ghost = Cons();
                 break;

@@ -91,7 +91,7 @@ PetscErrorCode ParticleCloud::heatFlux
     );
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
-        if (tot[c].rho > VSMALL_)
+        if (tot[c].rho > 0)
         {
             u[c] = activeVector(tot[c].rhoU, mesh->dim)/tot[c].rho;
         }

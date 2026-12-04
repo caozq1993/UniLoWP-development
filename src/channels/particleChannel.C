@@ -62,9 +62,9 @@ PetscErrorCode ParticleChannel::advance
         PetscCall(cloud.refreshLiveMass());
     }
 
-    //- Keep the particle mass inside its only admissible bound, P <= U.  No
-    //- e^{-eta} share is re-imposed: P follows the particle equation, and a
-    //- per-step anchor would erase the horizon-shifted source of Eq.(67).
+    //- Keep the particle mass inside its only admissible bound, P <= U.  The
+    //- e^{-eta} target itself is anchored in sampleSource against the live
+    //- parcel mass; this reconcile only enforces the global mass bound.
     PetscCall(cloud.reconcileParticleMass(derived.parcelMassTarget));
 
     cloud.resetLedger();

@@ -163,7 +163,7 @@ PetscErrorCode StepDerived::computeKineticContext
     {
         const Cons& w = state.total[c];
         CellPrim p;
-        if (w.rho > VSMALL_)
+        if (w.rho > 0)
         {
             const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
             p.rho = w.rho;
@@ -186,7 +186,7 @@ PetscErrorCode StepDerived::computeKineticContext
         }
         prim[c] = p;
 
-        const bool live = w.rho > vacRho;
+        const bool live = isResolvable(w);
         const Vec3 Uc   = live ? p.U : Vec3(0, 0, 0);
         const Real ac   = live ? p.a : aRef;
 
@@ -298,7 +298,7 @@ PetscErrorCode StepDerived::computeHorizon(const ConservedState& state)
     {
         const CellPrim& p = prim[c];
         Real speed = 0;
-        if (p.rho > rhoFloorFlux)
+        if (p.rho > 0)
         {
             speed = mag(p.U) + p.a;
             if (std::isfinite(speed) && speed > VSMALL_) ++nActive;
@@ -444,7 +444,7 @@ Real StepDerived::nuOfState(const Cons& w) const
     //- Eq.(62): mu = muRef (T/Tref)^omega.  With tau = mu/p the collision
     //- rate is nu = p/mu.
     const Real rho = w.rho;
-    if (!(rho > VSMALL_)) return Real(0);
+    if (!(rho > 0)) return Real(0);
     const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/rho;
     if (!(eInt > 0)) return Real(0);
     const Real T = 2.0*eInt/(static_cast<Real>(gas.nDOF)*rho*gas.R);

@@ -448,18 +448,18 @@ PetscErrorCode WaveChannel::computeFlux
         //- kept in the CSV to expose its sign reversal at eta ~ O(1).
         if (liveOwner)
         {
-            const Real rhoO = std::max(cellOwner.rho, rhoFloorFlux);
-            const Real utCell  = cellOwner.rhoU[1]/rhoO;
-            const Real utGhost = consR.rhoU[1]/std::max(consR.rho, rhoFloorFlux);
+            const Real utCell = cellOwner.rhoU[1]/cellOwner.rho;
+            const Real utGhost = (consR.rho > 0)
+                               ? consR.rhoU[1]/consR.rho : Real(0);
             wallDutDnGhost[f] = (utGhost - utCell)*invDn;
             wallDTdnGhost[f]  = (wallTF[f] - pCell.T)*invDn;
             if (haveIn)
             {
                 Prim pIn;
                 consToPrim(cellIn, gas, pIn);
-                wallDutDnGas[f] =
-                    (utCell - cellIn.rhoU[1]/std::max(cellIn.rho, rhoFloorFlux))
-                    /lenPerp;
+                const Real utIn = (cellIn.rho > 0)
+                                ? cellIn.rhoU[1]/cellIn.rho : Real(0);
+                wallDutDnGas[f] = (utCell - utIn)/lenPerp;
                 wallDTdnGas[f] = (pCell.T - pIn.T)/lenPerp;
             }
             else

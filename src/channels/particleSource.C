@@ -904,7 +904,7 @@ PetscErrorCode ParticleCloud::injectInflow
             if (gateThisPatch)
             {
                 const Cons& wc = tot[c];
-                if (wc.rho > VSMALL_)
+                if (wc.rho > 0)
                 {
                     const Real gam = 1.0
                         + 2.0/static_cast<Real>(gas.nDOF);

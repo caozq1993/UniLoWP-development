@@ -144,16 +144,14 @@ PetscErrorCode Reconstruction::computePrimitiveValues
     {
         const Cons& w = tot[c];
         Real rho = 0, T = 0, u0 = 0, u1 = 0, u2 = 0;
-        if (w.rho > rhoFloorFlux)
+        Prim p;
+        if (consToPrim(w, gas, p))
         {
-            rho = w.rho;
-            u0 = w.rhoU.x/w.rho;
-            u1 = w.rhoU.y/w.rho;
-            u2 = w.rhoU.z/w.rho;
-            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
-            T = (eInt > 0)
-              ? 2.0*eInt/(static_cast<Real>(gas.nDOF)*w.rho*gas.R)
-              : Real(0);
+            rho = p.rho;
+            u0 = p.U.x;
+            u1 = p.U.y;
+            u2 = p.U.z;
+            T = p.T;
         }
         pRho[c] = rho;
         pT[c]   = T;
@@ -611,7 +609,8 @@ Cons Reconstruction::faceState
         return w0;
     };
 
-    if (!(tot[cell].rho > rhoFloorFlux)) return firstOrder();
+    Prim cellPrim;
+    if (!consToPrim(tot[cell], gas, cellPrim)) return firstOrder();
 
     const ConsInc& a = owner ? incOwner[face] : incNbr[face];
     Cons w;

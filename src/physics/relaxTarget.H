@@ -86,7 +86,7 @@ inline RelaxTarget makeRelaxTarget
 {
     RelaxTarget t;
     t.gas = gas;
-    if (!(rho > rhoFloorFlux) || !std::isfinite(rho)) return t;
+    if (!(rho > 0) || !std::isfinite(rho)) return t;
     if (!(T > 0) || !std::isfinite(T)) return t;
 
     t.rho = rho;
@@ -103,7 +103,7 @@ inline RelaxTarget makeRelaxTarget
     const Vec3&     qIn
 )
 {
-    if (!(w.rho > rhoFloorFlux) || !std::isfinite(w.rho))
+    if (!(w.rho > 0) || !std::isfinite(w.rho))
     {
         return makeRelaxTarget(Real(0), Vec3(0, 0, 0), Real(0), gas, qIn);
     }

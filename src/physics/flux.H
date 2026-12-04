@@ -179,17 +179,24 @@ inline GksState interfaceState
 )
 {
     Prim primitiveL, primitiveR;
-    consToPrim(consL, gas, primitiveL);
-    consToPrim(consR, gas, primitiveR);
+    const bool validL = consToPrim(consL, gas, primitiveL);
+    const bool validR = consToPrim(consR, gas, primitiveR);
 
     const Real sL = std::sqrt(gas.R*primitiveL.T);
     const Real sR = std::sqrt(gas.R*primitiveR.T);
 
-    Real AL, BL, CL, DL, AR, BR, CR, DR;
-    maxwellHalfMoments(primitiveL.rho, primitiveL.U[dir], sL, true,
-                       AL, BL, CL, DL);
-    maxwellHalfMoments(primitiveR.rho, primitiveR.U[dir], sR, false,
-                       AR, BR, CR, DR);
+    Real AL = 0, BL = 0, CL = 0, DL = 0;
+    Real AR = 0, BR = 0, CR = 0, DR = 0;
+    if (validL)
+    {
+        maxwellHalfMoments(primitiveL.rho, primitiveL.U[dir], sL, true,
+                           AL, BL, CL, DL);
+    }
+    if (validR)
+    {
+        maxwellHalfMoments(primitiveR.rho, primitiveR.U[dir], sR, false,
+                           AR, BR, CR, DR);
+    }
 
     Real stL = 0, stR = 0;
     for (int a = 0; a < nd; ++a)
@@ -204,7 +211,14 @@ inline GksState interfaceState
                    + 0.5*(CR + (stR + nTan*sR*sR)*AR);
 
     GksState st;
-    if (!(AL + AR > SMALL_)) return st;
+    //- No absolute density floor belongs here.  In particular, a projected
+    //- side may carry rho*A0 below any physical vacuum threshold while its
+    //- U and T remain well defined.  Only a genuinely empty or non-finite
+    //- interface has no equilibrium state.
+    if (!(AL + AR > 0) || !std::isfinite(AL + AR) || !std::isfinite(E_f))
+    {
+        return st;
+    }
 
     st.rho = AL + AR;
     for (int a = 0; a < nd; ++a)
@@ -239,7 +253,7 @@ inline void consGradToPrim
     FaceGrad&           g
 )
 {
-    if (!(rho > SMALL_))
+    if (!(rho > 0))
     {
         g.drho[dir] = 0;
         g.dT[dir]   = 0;
@@ -347,7 +361,7 @@ inline bool wallParticleNetFlux
     Real            F[NQMAX]  //- local-frame net flux, F[0] = 0
 )
 {
-    if (!(rho > VSMALL_) || !(T > 0) || !std::isfinite(T)) return false;
+    if (!(rho > 0) || !(T > 0) || !std::isfinite(T)) return false;
 
     const Vec3 Ul  = localise(U, e, nd);
     const Vec3 UwL = localise(Uw, e, nd);
@@ -488,7 +502,7 @@ inline void computeGksParts
         //- applies the group weight (A0Face in legacy mode, 1 in projection
         //- mode where the scaling already sits in the inputs).
         const GksState& st = *stE;
-        if (!(st.rho > SMALL_))
+        if (!(st.rho > 0))
         {
             for (int n = 0; n < nd + 2; ++n) parts.fluxEquil[n] = 0;
         }
@@ -539,12 +553,22 @@ inline void computeGksParts
         {
             //- The equilibrium-evolution half of b_t follows the projected
             //- state; the full-state moment is kept for the Chapman-Enskog
-            //- half.  Mdt is homogeneous of degree one in rho at fixed
-            //- (U, T, g), so on a uniform face MdtProj = A0_ij*Mdt and the
-            //- split reduces to the paper's single bt*Mdt form.
+            //- half.  The interface-equivalent wave share also scales the
+            //- density gradient, while the intensive U/T gradients stay
+            //- unchanged.  A0 is a face weight, not a differentiated field,
+            //- so no rho*grad(A0) term is introduced at a vacuum interface.
+            //-
+            //- On a uniform face A_Gamma = A0_ij, stE = (A0*rho, U, T), and
+            //- Mdt is homogeneous under (rho, drho) -> A0*(rho, drho) at
+            //- fixed (U, T, dU, dT).  Hence MdtProj = A0_ij*Mdt exactly and
+            //- the split reduces to the paper's single bt*Mdt form.
+            FaceGrad gProj = g;
+            const Real a0Gamma = (stF.rho > 0)
+                               ? stE->rho/stF.rho : Real(0);
+            for (int e = 0; e < nd; ++e) gProj.drho[e] *= a0Gamma;
             integralDtMoment
             (
-                dir, nd, stE->rho, stE->U, stE->T, gas, g,
+                dir, nd, stE->rho, stE->U, stE->T, gas, gProj,
                 parts.MdtProj, wallFace
             );
         }

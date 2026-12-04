@@ -70,9 +70,9 @@ public:
 
     PetscInt particleCount() const { return cloud.count(); }
 
-    //- B3 vacuum projection ledger: cells whose density fell below the
-    //- vacuum threshold are replaced by their particle moments, and the
-    //- discarded (negligible) mass/energy is accumulated here.
+    //- Empty/non-realizable state projection ledger: such cells are replaced
+    //- by their particle moments, and the discarded mass/energy is booked.
+    //- No density threshold participates in this classification.
     PetscInt vacuumProjections() const { return nVacuumProjection; }
     Real vacuumMassLedger() const { return vacLedgerMass; }
     Real vacuumEnergyLedger() const { return vacLedgerEnergy; }

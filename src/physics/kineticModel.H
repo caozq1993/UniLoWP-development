@@ -10,10 +10,6 @@
 namespace wpd
 {
 
-//- Vacuum floor used in every quotient of the conserved state.  rho -> 0
-//- makes T and |u| meaningless, so both are evaluated only above it.
-constexpr Real rhoFloorFlux = 1.0e-12;
-
 constexpr int VELDIM = 3;
 constexpr int NQMAX  = VELDIM + 2;
 
@@ -180,28 +176,43 @@ inline void maxwellHalfMoments
     }
 }
 
-//- Conserved -> primitive.  A cell below the vacuum floor reports a zero
-//- state instead of a quotient of two zeros.
-inline void consToPrim
+//- Conserved -> primitive, as a pure algebraic conversion of a realizable
+//- state.  Vacuum classification belongs to the caller (StepDerived's
+//- resolution mask), not to an absolute density floor: scaling a state by an
+//- arbitrarily small wave share must leave U and T unchanged.  A zero or
+//- non-realizable input reports a zero primitive state and returns false.
+inline bool consToPrim
 (
     const Cons&     W,
     const GasModel& gas,
     Prim&           prim
 )
 {
-    if (W.rho <= rhoFloorFlux)
+    prim.rho = 0;
+    prim.U   = Vec3(0, 0, 0);
+    prim.T   = 0;
+
+    if (!(W.rho > 0) || !std::isfinite(W.rho) || !std::isfinite(W.rhoE))
     {
-        prim.rho = 0;
-        prim.U   = Vec3(0, 0, 0);
-        prim.T   = 0;
-        return;
+        return false;
+    }
+
+    const Real eInt = W.rhoE - 0.5*magSqr(W.rhoU)/W.rho;
+    if (!(eInt > 0) || !std::isfinite(eInt)) return false;
+
+    const Real T = (gas.gamma() - 1.0)*eInt/(W.rho*gas.R);
+    if (!(T > 0) || !std::isfinite(T)) return false;
+
+    const Vec3 U = W.rhoU/W.rho;
+    if (!std::isfinite(U.x) || !std::isfinite(U.y) || !std::isfinite(U.z))
+    {
+        return false;
     }
 
     prim.rho = W.rho;
-    prim.U   = W.rhoU/W.rho;
-    const Real p = (gas.gamma() - 1.0)
-                 *(W.rhoE - 0.5*magSqr(W.rhoU)/W.rho);
-    prim.T = std::max(p/(W.rho*gas.R), Real(0));
+    prim.U   = U;
+    prim.T   = T;
+    return true;
 }
 
 inline Real fluxTowardsWall
