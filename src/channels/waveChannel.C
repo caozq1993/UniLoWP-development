@@ -36,6 +36,7 @@ WaveChannel::WaveChannel
     cloud(cloudIn),
     ledger(ledgerIn),
     nd(meshIn.dim),
+    auditEnabled(propsIn.auditBadCells != PETSC_FALSE),
     wallSolve(meshIn, propsIn, gasIn, bcsIn, reconIn, derivedIn, stateIn)
 {}
 
@@ -66,6 +67,12 @@ void WaveChannel::reserve(const PetscInt nFaces)
     buf.outPartMom.assign(mesh.nCells, Vec3(0, 0, 0));
     buf.cellTheta.assign(mesh.nCells, Real(1));
     buf.cellPos.assign(mesh.nCells, Real(1));
+    if (auditEnabled)
+    {
+        auditWaveSum.assign(mesh.nCells, Cons());
+        auditWallSum.assign(mesh.nCells, Cons());
+        auditPartSum.assign(mesh.nCells, Cons());
+    }
 }
 
 void WaveChannel::initializeWallDiagnostics()
@@ -891,6 +898,47 @@ PetscErrorCode WaveChannel::computeFlux
             state.increment[nb].rho  += fm[f]/Vn;
             state.increment[nb].rhoU += fpv[f]/Vn;
             state.increment[nb].rhoE += fe[f]/Vn;
+        }
+
+        //- Bad-cell audit only: the same increment split by channel.  The
+        //- per-face factor th is exactly the one applied above (mass channel;
+        //- momentum/energy wall corrections share it).  Pure bookkeeping: no
+        //- flux value is modified.
+        if (auditEnabled)
+        {
+            const Real thA = buf.faceTheta[f];
+            const Real sA  = dt*mesh.faceArea[f];
+
+            const Real mW  = thA*sA*faceMass[f];
+            const Real eW  = thA*sA*faceEnergy[f];
+            const Vec3 pW  = thA*sA*faceMom[f];
+            const Vec3 pC  = thA*sA*wallCorrMom[f];
+            const Real eC  = thA*sA*wallCorrEnergy[f];
+            const Real mP  = cloud.crossedMass[f];
+            const Real eP  = cloud.crossedEnergy[f];
+            const Vec3 pPc = cloud.crossedMomentum[f];
+
+            auditWaveSum[o].rho  -= mW/Vo;
+            auditWaveSum[o].rhoU -= pW/Vo;
+            auditWaveSum[o].rhoE -= eW/Vo;
+            auditWallSum[o].rhoU -= pC/Vo;
+            auditWallSum[o].rhoE -= eC/Vo;
+            auditPartSum[o].rho  -= mP/Vo;
+            auditPartSum[o].rhoU -= pPc/Vo;
+            auditPartSum[o].rhoE -= eP/Vo;
+
+            if (mesh.faceKind[f] == FaceKind::internal)
+            {
+                const Real Vn = mesh.cellVolume[nb];
+                auditWaveSum[nb].rho  += mW/Vn;
+                auditWaveSum[nb].rhoU += pW/Vn;
+                auditWaveSum[nb].rhoE += eW/Vn;
+                auditWallSum[nb].rhoU += pC/Vn;
+                auditWallSum[nb].rhoE += eC/Vn;
+                auditPartSum[nb].rho  += mP/Vn;
+                auditPartSum[nb].rhoU += pPc/Vn;
+                auditPartSum[nb].rhoE += eP/Vn;
+            }
         }
     }
 

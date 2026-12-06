@@ -62,6 +62,16 @@ public:
     PetscInt posCellSteps() const { return totPosCells; }
     PetscInt posFaceSteps() const { return totPosFaces; }
 
+    //- Bad-cell audit ledgers (auditBadCells): cumulative per-cell one-step
+    //- increments of Eq.(51) split by channel, same sign convention as
+    //- state.increment (dU per step).  Wave = the A0/A1 face flux; Wall = the
+    //- wall one-sided particle correction (momentum/energy only); Part = the
+    //- parcel face crossing (cloud.crossed*).  Printed by Solver when a cell
+    //- first crosses the audit thresholds.
+    std::vector<Cons> auditWaveSum;
+    std::vector<Cons> auditWallSum;
+    std::vector<Cons> auditPartSum;
+
 private:
 
     Mesh&                 mesh;
@@ -75,6 +85,8 @@ private:
     //- Cumulative per-patch mass leaving the domain, both channels.
     BoundaryLedger&       ledger;
     PetscInt              nd;
+    //- Bad-cell audit switch (auditBadCells).
+    bool                  auditEnabled = false;
 
     //- Ghost closure and one-sided particle correction of every boundary
     //- face (numerics/wallSolve.H).

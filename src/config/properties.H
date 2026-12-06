@@ -96,6 +96,12 @@ struct Props
     PetscBool wallAverage;
     Real      wallAvgStart;
 
+    //- Bad-cell audit (development diagnostics): per-channel cumulative
+    //- ledger printed when a cell first crosses auditRhoMax / auditPMax.
+    PetscBool auditBadCells;
+    Real      auditRhoMax;
+    Real      auditPMax;
+
     //- Output / debugging.
     std::string outputFile;
     //- HDF5 dataset precision: single (float32) | double.

@@ -131,15 +131,19 @@ PetscErrorCode HdfWriter::write
     double                              time,
     PetscBool                           useDouble,
     PetscInt                            deflate,
-    const std::vector<WallProps::Data>& wall
+    const std::vector<WallProps::Data>& wall,
+    const std::vector<Cons>*            waveSt,
+    const std::vector<Cons>*            partSt,
+    const std::vector<PetscInt>*        cellRank
 ) const
 {
     namespace fs = std::filesystem;
 
     const int rank   = static_cast<int>(PetscGlobalRank);
     const int nRanks = static_cast<int>(PetscGlobalSize);
-    const Real nDOF  = static_cast<Real>(gas.nDOF);
     const hid_t htype = useDouble ? H5T_NATIVE_DOUBLE : H5T_NATIVE_FLOAT;
+    const bool haveExtra = (waveSt != nullptr && partSt != nullptr
+                            && cellRank != nullptr);
 
     //- Owned cells: ordered vertices, VTK type, cell centroid and the six
     //- output fields.  The centroid makes the HDF5 self-sufficient for the
@@ -147,6 +151,9 @@ PetscErrorCode HdfWriter::write
     std::vector<std::vector<PetscInt>> cells;
     std::vector<double> centers;               // 3 values per cell
     std::vector<double> field;                 // 6 values per cell
+    std::vector<double> waveField;             // 5 values per cell (audit)
+    std::vector<double> partField;             // 5 values per cell (audit)
+    std::vector<PetscInt> rankField;           // 1 value per cell (audit)
     std::vector<PetscInt> uniq;                // mesh vertex ids, first seen
     std::unordered_map<PetscInt, int> v2u;
     PetscInt npe = -1;
@@ -201,6 +208,31 @@ PetscErrorCode HdfWriter::write
         field.push_back(static_cast<double>(ww));
         field.push_back(static_cast<double>(T));
         field.push_back(static_cast<double>(rho*gas.R*T));
+
+        //- Audit fields: the wave and particle moments of the same cell
+        //- (U_W = U - U_P; both are written as five primitives each) and the
+        //- owning rank.
+        if (haveExtra)
+        {
+            const auto put5 = [this](const Cons& st, std::vector<double>& out)
+            {
+                Prim q;
+                if (consToPrim(st, gas, q))
+                {
+                    out.push_back(static_cast<double>(q.rho));
+                    out.push_back(static_cast<double>(q.U.x));
+                    out.push_back(static_cast<double>(q.U.y));
+                    out.push_back(static_cast<double>(q.U.z));
+                    out.push_back(static_cast<double>(q.T));
+                }
+                else
+                {
+                    out.insert(out.end(), {0.0, 0.0, 0.0, 0.0, 0.0});
+                }
+            };            put5((*waveSt)[c], waveField);
+            put5((*partSt)[c], partField);
+            rankField.push_back((*cellRank)[c]);
+        }
     }
 
     const PetscInt nLocalCells = static_cast<PetscInt>(cells.size());
@@ -578,6 +610,86 @@ PetscErrorCode HdfWriter::write
             writeSlab(sets[f], htype, 1, tstart, tcount, ptr);
         }
 
+        //- Audit fields (auditBadCells runs): U_W, U_P primitives and the
+        //- owning rank of every cell.  Written with the same hyperslab
+        //- pattern as the six main fields.
+        if (haveExtra)
+        {
+            //- Slab writer for one per-cell double field; the dataset must
+            //- already be created (PetscCall cannot cross the lambda).
+            auto writeCellDoubles = [&](hid_t s,
+                                        const std::vector<double>& vals)
+            {
+                std::vector<double> fb(static_cast<std::size_t>(nLocalCells));
+                for (PetscInt i = 0; i < nLocalCells; ++i)
+                {
+                    fb[static_cast<std::size_t>(i)] =
+                        vals[static_cast<std::size_t>(i)];
+                }
+                std::vector<float> tmp;
+                const void* ptr = nullptr;
+                if (useDouble)
+                {
+                    ptr = static_cast<const void*>(fb.data());
+                }
+                else if (nLocalCells > 0)
+                {
+                    tmp.assign(fb.begin(), fb.end());
+                    ptr = static_cast<const void*>(tmp.data());
+                }
+                writeSlab(s, htype, 1, tstart, tcount, ptr);
+            };
+
+            const char* wnames[5] = {"rhoW", "uW", "vW", "wW", "TW"};
+            const char* pnames[5] = {"rhoP", "uP", "vP", "wP", "TP"};
+            for (int f = 0; f < 5; ++f)
+            {
+                //- waveField/partField hold 5 values per cell, already in
+                //- dataset order: strip the interleave into one field.
+                std::vector<double> col(static_cast<std::size_t>(nLocalCells));
+                for (PetscInt i = 0; i < nLocalCells; ++i)
+                {
+                    col[static_cast<std::size_t>(i)] =
+                        waveField[static_cast<std::size_t>(5*i + f)];
+                }
+                hid_t s = -1;
+                PetscCall(createSet
+                (
+                    (std::string("/Fields/") + wnames[f]).c_str(),
+                    htype, 1, tdims, tchunk, s
+                ));
+                writeCellDoubles(s, col);
+                H5Dclose(s);
+
+                for (PetscInt i = 0; i < nLocalCells; ++i)
+                {
+                    col[static_cast<std::size_t>(i)] =
+                        partField[static_cast<std::size_t>(5*i + f)];
+                }
+                PetscCall(createSet
+                (
+                    (std::string("/Fields/") + pnames[f]).c_str(),
+                    htype, 1, tdims, tchunk, s
+                ));
+                writeCellDoubles(s, col);
+                H5Dclose(s);
+            }
+
+            hid_t sRank = -1;
+            PetscCall(createSet
+            (
+                "/Fields/rank", H5T_NATIVE_INT32, 1, tdims, tchunk, sRank
+            ));
+            std::vector<int32_t> rb(static_cast<std::size_t>(nLocalCells));
+            for (PetscInt i = 0; i < nLocalCells; ++i)
+            {
+                rb[static_cast<std::size_t>(i)] = static_cast<int32_t>(
+                    rankField[static_cast<std::size_t>(i)]);
+            }
+            writeSlab(sRank, H5T_NATIVE_INT32, 1, tstart, tcount, rb.data());
+            H5Dclose(sRank);
+        }
+
         //- Cell centroids (N x 3), always float64: the Python post-processing
         //- matches these against mesh-derived centroids with tight tolerances
         //- (e.g. 5e-13 m in the axis/ring grouping), which float32 would break.
@@ -843,6 +955,30 @@ PetscErrorCode HdfWriter::write
                     << "\" NumberType=\"Float\" Precision=\"" << fprec
                     << "\" Format=\"HDF\">"
                     << r[5] << ":/Fields/" << n << "</DataItem>\n"
+                    << "        </Attribute>\n";
+            }
+            if (haveExtra)
+            {
+                const char* extra[10] =
+                {
+                    "rhoW", "uW", "vW", "wW", "TW",
+                    "rhoP", "uP", "vP", "wP", "TP"
+                };
+                for (const char* n : extra)
+                {
+                    xml << "        <Attribute Name=\"" << n
+                        << "\" AttributeType=\"Scalar\" Center=\"Cell\">\n"
+                        << "          <DataItem Dimensions=\"" << r[1]
+                        << "\" NumberType=\"Float\" Precision=\"" << fprec
+                        << "\" Format=\"HDF\">"
+                        << r[5] << ":/Fields/" << n << "</DataItem>\n"
+                        << "        </Attribute>\n";
+                }
+                xml << "        <Attribute Name=\"rank\" "
+                    << "AttributeType=\"Scalar\" Center=\"Cell\">\n"
+                    << "          <DataItem Dimensions=\"" << r[1]
+                    << "\" NumberType=\"Int\" Precision=\"4\" Format=\"HDF\">"
+                    << r[5] << ":/Fields/rank</DataItem>\n"
                     << "        </Attribute>\n";
             }
             xml << "      </Grid>\n";

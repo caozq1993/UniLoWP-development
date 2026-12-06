@@ -44,6 +44,7 @@ Props::Props()
     steadyAverage(PETSC_FALSE), steadyAverageStart(0.0), steadyAverageEnd(0.0),
     wallAccommodation(1.0), wallT(0.0), wallAverage(PETSC_TRUE),
     wallAvgStart(0.2),
+    auditBadCells(PETSC_FALSE), auditRhoMax(2.0e3), auditPMax(2.0e6),
     outputFile(""), outputDouble(PETSC_FALSE),
     outputCompression(4), debug(0),
     restartFile(""), restartWrite(PETSC_FALSE)
@@ -800,6 +801,23 @@ PetscErrorCode readProperties
         "wallAvgStart is the fraction of endTime where the averaging window "
         "opens and must be in [0,1) (got %g)",
         static_cast<double>(props.wallAvgStart)
+    );
+
+    //- Bad-cell audit (development diagnostics): when a cell first crosses
+    //- the thresholds below, its cumulative per-channel ledger (wave face
+    //- flux, particle crossing, wall correction, source sampling) is printed.
+    props.auditBadCells = static_cast<PetscBool>
+    (
+        getInt(d, "auditBadCells",
+               static_cast<PetscInt>(props.auditBadCells), comm)
+    );
+    props.auditRhoMax = getReal(d, "auditRhoMax", props.auditRhoMax);
+    props.auditPMax   = getReal(d, "auditPMax",   props.auditPMax);
+    PetscCheck
+    (
+        props.auditRhoMax > 0 && props.auditPMax > 0,
+        comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "auditRhoMax and auditPMax must be positive"
     );
 
     PetscCheck

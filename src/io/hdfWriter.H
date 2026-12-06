@@ -34,7 +34,14 @@ public:
         double                              time,
         PetscBool                           useDouble,
         PetscInt                            deflate,
-        const std::vector<WallProps::Data>& wall = {}
+        const std::vector<WallProps::Data>& wall = {},
+        //- Optional audit fields: the wave and particle moments (U_W, U_P)
+        //- and the owning rank of every cell (ghost cells carry -1).  When
+        //- given, /Fields/{rhoW,uW,vW,wW,TW,rhoP,uP,vP,wP,TP,rank} are
+        //- written and added to the XDMF collection.
+        const std::vector<Cons>*            waveSt = nullptr,
+        const std::vector<Cons>*            partSt = nullptr,
+        const std::vector<PetscInt>*        cellRank = nullptr
     ) const;
 
     //- True when the mesh has a single cell shape that XDMF can describe with

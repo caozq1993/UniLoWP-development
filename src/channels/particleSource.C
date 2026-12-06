@@ -75,6 +75,12 @@ PetscErrorCode ParticleCloud::sampleWPD
     const PetscInt nc = mesh->nCells;
     const char* mode = initial ? "seed" : "source";
 
+    //- Bad-cell audit ledger: cumulative dM per cell (sized once).
+    if (auditSourceMass.size() != static_cast<std::size_t>(nc))
+    {
+        auditSourceMass.assign(static_cast<std::size_t>(nc), Real(0));
+    }
+
     PetscCheck
     (
         dt > 0 && std::isfinite(dt), mesh->comm, PETSC_ERR_ARG_OUTOFRANGE,
@@ -249,6 +255,7 @@ PetscErrorCode ParticleCloud::sampleWPD
         }
         ++nRequestCells;
         requestedMass += dMstep;
+        auditSourceMass[static_cast<std::size_t>(c)] += dMstep;
         Real dM = dMtotal;
 
         if (!empty)

@@ -59,7 +59,10 @@ PetscErrorCode FieldWriter::writeSnapshot
     const std::string&                  filename,
     const std::vector<Cons>&            src,
     const std::vector<WallProps::Data>& wallDiag,
-    double                              time
+    double                              time,
+    const std::vector<Cons>*            waveSt,
+    const std::vector<Cons>*            partSt,
+    const std::vector<PetscInt>*        cellRank
 ) const
 {
     PetscCheck
@@ -70,7 +73,7 @@ PetscErrorCode FieldWriter::writeSnapshot
     PetscCall(hdf.write
     (
         withoutExtension(filename) + ".h5", src, time, useDouble, deflate,
-        wallDiag
+        wallDiag, waveSt, partSt, cellRank
     ));
     return PETSC_SUCCESS;
 }

@@ -529,7 +529,7 @@ inline void computeGksParts
     //- (1/Pr - 1) q_n.  It is part of the first-order group.
     const Real qShakhov = shakhovHeatFluxCorrection(gas, qn);
 
-    Real fluxFull[NQMAX];
+    Real fluxFull[NQMAX] = {};
     for (int n = 0; n < nd + 2; ++n) fluxFull[n] = fluxEqCenter[n];
     for (int a = 0; a < nd; ++a) fluxFull[1 + a] -= tn[a];
 

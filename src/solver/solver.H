@@ -188,6 +188,11 @@ private:
     Real     vacLedgerMass = 0;
     Real     vacLedgerEnergy = 0;
 
+    //- Bad-cell audit (auditBadCells): first-crossing flag per cell and the
+    //- count of ledger reports printed so far.
+    std::vector<unsigned char> auditReported;
+    PetscInt nAuditReports = 0;
+
     //- Optional steady monitor (not a time average): it compares the owned
     //- conserved state with the state `steadyWindow` steps earlier.
     PetscBool steadyFlag = PETSC_FALSE;

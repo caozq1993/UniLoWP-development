@@ -944,6 +944,60 @@ PetscErrorCode Solver::applyIncrement()
     //- projection see the same particle state that finishStep will store.
     PetscCall(updateParticleMoments());
 
+    //- Bad-cell audit (auditBadCells): when a cell first crosses the audit
+    //- thresholds or a projection fires, print its cumulative per-channel
+    //- ledger (wave face flux / wall correction / parcel crossing / source
+    //- refill), so the origin of an anomalous rho or p can be attributed.
+    const bool auditOn = (props.auditBadCells != PETSC_FALSE);
+    if (auditOn
+        && auditReported.size() != static_cast<std::size_t>(mesh.nCells))
+    {
+        auditReported.assign(static_cast<std::size_t>(mesh.nCells), 0);
+    }
+    PetscInt nAuditPrinted = 0;
+    auto auditCell = [&](const PetscInt c, const Cons& w, const char* event)
+    {
+        if (!auditOn) return;
+        bool bad = (event[0] != '\0') || (w.rho > props.auditRhoMax);
+        Real pV = 0, TV = 0;
+        Prim pr;
+        if (consToPrim(w, gas, pr))
+        {
+            TV = pr.T;
+            pV = pr.rho*gas.R*pr.T;
+            bad = bad || (pV > props.auditPMax);
+        }
+        if (!bad || auditReported[static_cast<std::size_t>(c)]) return;
+        auditReported[static_cast<std::size_t>(c)] = 1;
+        ++nAuditReports;
+        if (++nAuditPrinted > 40) return;   //- per-step print cap per rank
+        const Vec3& x = mesh.cellCenter[c];
+        const Cons& aw = wave.auditWaveSum[c];
+        const Cons& ac = wave.auditWallSum[c];
+        const Cons& ap = wave.auditPartSum[c];
+        //- LOG_ANY: the owning rank reports its own bad cells (LOG would
+        //- silence every rank but 0, where few wall-layer cells live).
+        LOG_ANY
+        (
+            0,
+            "[audit] step=%d t=%.4e rank=%d cell=%d xyz=(%.3e,%.3e,%.3e) "
+            "event=%s rho=%.4e p=%.4e T=%.3e | dRho wave=%.3e part=%.3e | "
+            "dE wave=%.3e wall=%.3e part=%.3e | srcMass=%.3e",
+            static_cast<int>(step), static_cast<double>(time),
+            static_cast<int>(PetscGlobalRank), static_cast<int>(c),
+            static_cast<double>(x.x), static_cast<double>(x.y),
+            static_cast<double>(x.z), event,
+            static_cast<double>(w.rho), static_cast<double>(pV),
+            static_cast<double>(TV),
+            static_cast<double>(aw.rho), static_cast<double>(ap.rho),
+            static_cast<double>(aw.rhoE), static_cast<double>(ac.rhoE),
+            static_cast<double>(ap.rhoE),
+            (cloud.auditSourceMass.size()
+             == static_cast<std::size_t>(mesh.nCells))
+                ? static_cast<double>(cloud.auditSourceMass[c]) : 0.0
+        );
+    };
+
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         if (!mesh.owned(c)) continue;
@@ -982,6 +1036,7 @@ PetscErrorCode Solver::applyIncrement()
             vacLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;
             vacLedgerEnergy += (w.rhoE - (okP ? P.rhoE : Real(0)))*V;
             w = okP ? P : Cons();
+            auditCell(c, w, "vacProj");
             ++nVacStep;
             continue;
         }
@@ -1014,10 +1069,13 @@ PetscErrorCode Solver::applyIncrement()
             vacLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;
             vacLedgerEnergy += (w.rhoE - (okP ? P.rhoE : Real(0)))*V;
             w = okP ? P : Cons();
+            auditCell(c, w, "posFallback");
             ++nVacStep;
             ++nPosFallback;
             continue;
         }
+
+        auditCell(c, w, "");
     }
     nVacuumProjection += nVacStep;
 
@@ -1259,7 +1317,24 @@ PetscErrorCode Solver::report(const char* tag)
 
 PetscErrorCode Solver::writeState(const std::string& filename)
 {
-    PetscCall(writer.writeSnapshot(filename, state.total, wave.wallDiag, time));
+    //- Audit fields: the decomposition U = U_W + U_P of the snapshot and the
+    //- owning rank of every cell (ghost cells carry -1).
+    std::vector<PetscInt> cellRank(mesh.nCells, -1);
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        if (mesh.owned(c))
+        {
+            cellRank[c] = static_cast<PetscInt>(PetscGlobalRank);
+        }
+    }
+    PetscCall
+    (
+        writer.writeSnapshot
+        (
+            filename, state.total, wave.wallDiag, time,
+            &state.wave, &state.particle, &cellRank
+        )
+    );
 
     if (props.steadyAverage && meanW > 0
         && time >= props.steadyAverageEnd*(1.0 - 1.0e-12))
