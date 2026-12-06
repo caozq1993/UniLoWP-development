@@ -104,11 +104,15 @@ void WaveChannel::initializeWallDiagnostics()
 PetscErrorCode WaveChannel::computeFlux
 (
     const Real     dt,
-    const PetscInt /*step*/,
+    const PetscInt step,
     const Real     time
 )
 {
     const PetscInt nf = mesh.nFaces;
+
+    nIfStep = 0;
+    nBaseBad = 0;
+    nWallMassRes = 0;
 
     const Vec3 planeNormal(0, 0, 1);
     //- Tangential derivatives come from the RECONSTRUCTED LSQ slopes
@@ -218,7 +222,7 @@ PetscErrorCode WaveChannel::computeFlux
                              + (cellNeighbor.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
             }
 
-            const GksState ifs = interfaceState(0, nd, gas, totL, totR);
+            const GksState ifs = interfaceState(0, nd, gas, totL, totR, &nIfStep);
             consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
             const FaceTanGrad& tg = recon.faceTangentialGrad(f);
             fillTangentialGrad(fgrad, tg, e, nd);
@@ -240,7 +244,7 @@ PetscErrorCode WaveChannel::computeFlux
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            fw, dt, fluxFace, false, &projL, &projR
+            fw, dt, fluxFace, false, &projL, &projR, &nIfStep
         );
         faceMass[f] = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
@@ -326,7 +330,7 @@ PetscErrorCode WaveChannel::computeFlux
                              + (cellR.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
             }
 
-            const GksState ifs = interfaceState(0, nd, gas, totL, totR);
+            const GksState ifs = interfaceState(0, nd, gas, totL, totR, &nIfStep);
             consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
             const FaceTanGrad& tg = recon.faceTangentialGrad(f);
             fillTangentialGrad(fgrad, tg, e, nd);
@@ -351,7 +355,7 @@ PetscErrorCode WaveChannel::computeFlux
         waveFlux
         (
             0, nd, gas, totL, totR, fgrad, false,
-            fw, dt, fluxFace, false, &projLRef, &projRRef
+            fw, dt, fluxFace, false, &projLRef, &projRRef, &nIfStep
         );
 
         //- Canonical F points from the lower-rank cell to the higher one; the
@@ -444,7 +448,7 @@ PetscErrorCode WaveChannel::computeFlux
         GksState ifs;
         if (liveOwner)
         {
-            ifs = interfaceState(0, nd, gas, totL, consR);
+            ifs = interfaceState(0, nd, gas, totL, consR, &nIfStep);
             consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
             const FaceTanGrad& tg = recon.faceTangentialGrad(f);
             fillTangentialGrad(fgrad, tg, e, nd);
@@ -520,7 +524,7 @@ PetscErrorCode WaveChannel::computeFlux
             waveFlux
             (
                 0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
-                fw, dt, fluxFace, wf.mirror
+                fw, dt, fluxFace, wf.mirror, nullptr, nullptr, &nIfStep
             );
             faceMass[f]   = fluxFace[0];
             faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
@@ -664,14 +668,56 @@ PetscErrorCode WaveChannel::computeFlux
         std::vector<Real>& outWM = buf.outWaveMass;
         std::vector<Real>& outWE = buf.outWaveEnergy;
         std::vector<Vec3>& outWV = buf.outWaveMom;
-        const std::vector<Real>& outPM = buf.outPartMass;
-        const std::vector<Real>& outPE = buf.outPartEnergy;
-        const std::vector<Vec3>& outPV = buf.outPartMom;
+        //- Written by the boundary completion below, hence not const.
+        std::vector<Real>& outPM = buf.outPartMass;
+        std::vector<Real>& outPE = buf.outPartEnergy;
+        std::vector<Vec3>& outPV = buf.outPartMom;
         std::vector<Real>& cpos = buf.cellPos;
         std::vector<Real>& fpos = buf.facePos;
 
         std::fill(cpos.begin(), cpos.end(), Real(1));
         std::fill(fpos.begin(), fpos.end(), Real(1));
+
+        //- Complete the parcel bookkeeping on single-sided boundary faces.
+        //- The B3 pass booked only the escape part (crossedMass > 0); the
+        //- wall impulses (crossedMass = 0 with nonzero momentum/energy) and
+        //- inflowing parcels were skipped.  The positivity base state must
+        //- see the full signed parcel flux.  Parcels themselves are never
+        //- scaled by the factor below: the base state is simply made exact.
+        for (PetscInt f = 0; f < nf; ++f)
+        {
+            if (mesh.faceKind[f] != FaceKind::boundary) continue;
+            const PetscInt o = mesh.faceOwner[f];
+            if (!mesh.owned(o)) continue;
+            const Real sb = dt*mesh.faceArea[f];
+            const Real pm = sb*cloud.crossedMass[f];
+            if (pm > 0) continue;   //- already booked by the B3 pass
+            outPM[o] += pm;
+            outPE[o] += sb*cloud.crossedEnergy[f];
+            outPV[o] += sb*cloud.crossedMomentum[f];
+        }
+
+        //- Vacuum-side exemption.  A cell emptied by the vacuum projection
+        //- has Ar <= 0 and therefore cellFactor 0; with the symmetric min
+        //- this bolts the shared face shut and blocks the continuum
+        //- neighbour from refilling it, which turns the interface into a
+        //- one-way valve: inflow from healthy donors keeps its full rate
+        //- while the accumulating neighbour cannot push mass back into the
+        //- vacuum cell (w22 wall-pressure audit).  A vacuum side has no
+        //- outflow of its own to protect, and receiving the wave flux can
+        //- only make it non-empty again (the interface state it receives is
+        //- realizable by construction), so for internal faces touching a
+        //- vacuum side the factor is the non-vacuum side's factor.
+        //- Processor faces keep the symmetric min: the remote rank's vacuum
+        //- state is not visible here.
+        std::vector<char> vacFlag(static_cast<std::size_t>(nc), 0);
+        for (PetscInt c = 0; c < nc; ++c)
+        {
+            if (!mesh.owned(c)) continue;
+            const Real Ar = state.total[c].rho*mesh.cellVolume[c]
+                          - buf.outPartMass[c];
+            if (!(Ar > 0)) vacFlag[c] = 1;
+        }
 
         //- Smallest factor of the two cells sharing the face; for a
         //- processor face the remote cell comes from the pack exchange.
@@ -682,7 +728,17 @@ PetscErrorCode WaveChannel::computeFlux
             Real ph = cfac[o];
             if (mesh.faceKind[f] == FaceKind::internal)
             {
-                ph = std::min(ph, cfac[mesh.faceNeighbor[f]]);
+                const PetscInt nb = mesh.faceNeighbor[f];
+                if (!vacFlag[o] && !vacFlag[nb])
+                {
+                    ph = std::min(ph, cfac[nb]);
+                }
+                else if (vacFlag[o] && !vacFlag[nb])
+                {
+                    ph = cfac[nb];
+                }
+                //- vacFlag[nb] only: ph stays cfac[o].
+                //- both vacuum: ph stays cfac[o] (= 0, nothing to move).
             }
             else if (mesh.faceKind[f] == FaceKind::processor)
             {
@@ -710,7 +766,19 @@ PetscErrorCode WaveChannel::computeFlux
                 const Real wm = ph*s*faceMass[f];
                 const Real we = ph*s*faceEnergy[f];
                 const Vec3 wv = ph*s*faceMom[f];
-                if (wm > 0)
+                if (mesh.faceKind[f] == FaceKind::boundary)
+                {
+                    //- Single-sided: the owner books the full signed flux,
+                    //- scaled by its own factor and including the wall
+                    //- particle correction (both share the applied th).  A
+                    //- wall face (wm = 0) still books its momentum/energy
+                    //- exchange, which the realizability quadratic below
+                    //- must see.
+                    outWM[o] += wm;
+                    outWE[o] += we + ph*s*wallCorrEnergy[f];
+                    outWV[o] += wv + ph*s*wallCorrMom[f];
+                }
+                else if (wm > 0)
                 {
                     outWM[o] += wm; outWE[o] += we; outWV[o] += wv;
                 }
@@ -733,13 +801,40 @@ PetscErrorCode WaveChannel::computeFlux
             const Vec3 Am = w.rhoU*V - outPV[c];
             if (!(Ar > 0)) return Real(0);
             const Real c0 = AE*Ar - 0.5*magSqr(Am);
-            if (!(c0 > 0)) return Real(0);
 
             const Real Br = -outWM[c];
             const Real BE = -outWE[c];
             const Vec3 Bm = -outWV[c];
             const Real bq = AE*Br + Ar*BE - (Am & Bm);
             const Real aq = BE*Br - 0.5*magSqr(Bm);
+
+            //- Broken base (c0 <= 0 with positive mass): the parcels and the
+            //- wall exchange have already left the base outside the
+            //- realizable set, so no beta can "preserve" it.  Returning 0
+            //- here cuts the cell's wave transport for the step while the
+            //- parcels keep arriving, which starves wall-adjacent cells into
+            //- a cold-dense drift (w22 thruster rerun).  The wave flux is
+            //- built from realizable interface states and typically repairs
+            //- such a base, so pick the beta in [0,1] that MAXIMIZES Q; what
+            //- remains broken after the full update is caught by the audited
+            //- posFallback of applyIncrement.
+            if (!(c0 > 0))
+            {
+                Real best  = 0.0;
+                Real qBest = c0;    //- Q(0)
+                const Real q1 = c0 + bq + aq;    //- Q(1)
+                if (q1 > qBest) { qBest = q1; best = 1.0; }
+                if (aq < 0)
+                {
+                    const Real bv = std::min
+                    (
+                        std::max(-0.5*bq/aq, Real(0)), Real(1)
+                    );
+                    const Real qv = c0 + bq*bv + aq*bv*bv;
+                    if (qv > qBest) { qBest = qv; best = bv; }
+                }
+                return best;
+            }
 
             Real beta = 1.0;
             if (Br < 0) beta = std::min(beta, Real(0.9)*Ar/(-Br));
@@ -773,9 +868,27 @@ PetscErrorCode WaveChannel::computeFlux
             return std::max(Real(0), std::min(Real(1), beta));
         };
 
+        //- Book the raw (factor-1) wave outflow once so the initial factors
+        //- see the COMPLETE fluxes: the B3 pass does not carry the wall
+        //- momentum/energy exchange or boundary inflows, and a cell whose
+        //- realizability is threatened only by those would otherwise keep
+        //- factor 1 and never enter the iteration below.
+        accumulate(cpos);   //- cpos is still all ones here
+
         for (PetscInt c = 0; c < nc; ++c)
         {
-            if (mesh.owned(c)) cpos[c] = cellFactor(c);
+            if (!mesh.owned(c)) continue;
+            //- Base-state defect diagnostic: positive remaining mass whose
+            //- energy/momentum combination is not realizable.  Scaling the
+            //- wave update cannot repair this (the defect is already in the
+            //- base), so count it; applyIncrement reports or repairs it
+            //- through its audited fallback paths.
+            const Real Vc = mesh.cellVolume[c];
+            const Real ArB = state.total[c].rho*Vc - outPM[c];
+            const Real AEB = state.total[c].rhoE*Vc - outPE[c];
+            const Vec3 AmB = state.total[c].rhoU*Vc - outPV[c];
+            if (ArB > 0 && !(AEB*ArB - 0.5*magSqr(AmB) > 0)) ++nBaseBad;
+            cpos[c] = cellFactor(c);
         }
 
         Real loLocal = 1.0;
@@ -954,6 +1067,13 @@ PetscErrorCode WaveChannel::computeFlux
         if (kind != PatchKind::isothermalWall
             && kind != PatchKind::adiabaticWall) continue;
 
+        //- Wall mass closure: both wall closures carry zero wave mass flux
+        //- by construction (the K0 incident/emitted balance for isothermal,
+        //- the zeroed equilibrium group of the wallFace path for the rest).
+        //- A nonzero residual is a closure defect: count it, do not modify
+        //- the flux.
+        if (faceMass[f] != 0) ++nWallMassRes;
+
         const Real s = dt*mesh.faceArea[f];
         if (!(s > VSMALL_)) continue;
 
@@ -1066,21 +1186,44 @@ PetscErrorCode WaveChannel::computeFlux
         ledger.addParticleEnergy(kind, cloud.crossedEnergy[f]);
     }
 
+    if (nIfStep > 0)
+    {
+        WARN
+        (
+            "[wpd] step %d: %d interfaceState fallbacks (single-side or "
+            "convex combination); check the reconstructed face states",
+            static_cast<int>(step), static_cast<int>(nIfStep)
+        );
+    }
+    if (nBaseBad > 0)
+    {
+        WARN
+        (
+            "[wpd] step %d: %d B4 base states (after parcels) have positive "
+            "mass but non-realizable energy; the wave factor cannot repair "
+            "these - see applyIncrement",
+            static_cast<int>(step), static_cast<int>(nBaseBad)
+        );
+    }
     LOG
     (
         2, "[wpd] wave flux Eq.(57): dt=%.6e faces=%d "
         "thetaCells=%d thetaFaces=%d backtrack=%d "
-        "posCells=%d posFaces=%d",
+        "posCells=%d posFaces=%d ifFallback=%d baseBad=%d wallMassRes=%d",
         static_cast<double>(dt), static_cast<int>(nf),
         static_cast<int>(nThetaLimited), static_cast<int>(nThetaFaces),
         static_cast<int>(nEnergyBacktrack),
-        static_cast<int>(nPosLimited), static_cast<int>(nPosFaces)
+        static_cast<int>(nPosLimited), static_cast<int>(nPosFaces),
+        static_cast<int>(nIfStep), static_cast<int>(nBaseBad),
+        static_cast<int>(nWallMassRes)
     );
     totThetaCells  += nThetaLimited;
     totThetaFaces  += nThetaFaces;
     totBacktrack   += nEnergyBacktrack;
     totPosCells    += nPosLimited;
     totPosFaces    += nPosFaces;
+    totIfFallback  += nIfStep;
+    totBaseBad     += nBaseBad;
     return PETSC_SUCCESS;
 }
 

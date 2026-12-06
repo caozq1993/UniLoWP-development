@@ -304,6 +304,21 @@ int main(int argc, char** argv)
             0, "[main] positivity fallback: events=%d",
             static_cast<int>(nPosFb)
         );
+        //- interfaceState fallbacks (must be zero in healthy runs) and B4
+        //- base states the factor cannot repair.
+        PetscInt ifb[2] =
+        {
+            solver.interfaceFallbacks(), solver.baseNonRealizable()
+        };
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, ifb, 2, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
+        ));
+        LOG
+        (
+            0, "[main] interface fallback: events=%d baseBad=%d",
+            static_cast<int>(ifb[0]), static_cast<int>(ifb[1])
+        );
         //- B4 envelope-clamp activity (cell visits).
         PetscInt cl[2] =
         {

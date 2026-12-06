@@ -103,6 +103,10 @@ public:
     PetscInt posLimitedCells() const { return wave.posCellSteps(); }
     PetscInt posLimitedFaces() const { return wave.posFaceSteps(); }
     PetscInt positivityFallbacks() const { return nPosFallback; }
+    //- interfaceState fallbacks (must stay zero in healthy runs) and B4
+    //- base states the factor cannot repair.
+    PetscInt interfaceFallbacks() const { return wave.interfaceFallbackSteps(); }
+    PetscInt baseNonRealizable() const { return wave.baseBadSteps(); }
 
     //- B4: diagnostic count of cell visits whose specific total energy
     //- exceeds the shock-free vacuum-expansion envelope, and the largest

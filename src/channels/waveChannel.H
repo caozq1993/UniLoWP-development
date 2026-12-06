@@ -61,6 +61,12 @@ public:
     PetscInt backtrackSteps() const { return totBacktrack; }
     PetscInt posCellSteps() const { return totPosCells; }
     PetscInt posFaceSteps() const { return totPosFaces; }
+    //- interfaceState fallbacks (single-side or convex combination): must
+    //- stay zero in healthy runs.
+    PetscInt interfaceFallbackSteps() const { return totIfFallback; }
+    //- B4 base states (after parcels) with positive mass but non-realizable
+    //- energy/momentum: a defect the factor cannot repair.
+    PetscInt baseBadSteps() const { return totBaseBad; }
 
     //- Bad-cell audit ledgers (auditBadCells): cumulative per-cell one-step
     //- increments of Eq.(51) split by channel, same sign convention as
@@ -136,6 +142,9 @@ private:
     PetscInt nThetaFaces = 0;     // faces whose flux was scaled
     PetscInt nPosLimited = 0;     // cells whose positivity factor < 1
     PetscInt nPosFaces = 0;       // faces scaled by the positivity factor
+    PetscInt nIfStep = 0;         // interfaceState fallbacks this step
+    PetscInt nBaseBad = 0;        // non-realizable B4 base states this step
+    PetscInt nWallMassRes = 0;    // wall faces with nonzero wave mass flux
 
     //- Cumulative equivalents, reduced by the driver.
     PetscInt totThetaCells = 0;
@@ -143,6 +152,8 @@ private:
     PetscInt totBacktrack = 0;
     PetscInt totPosCells = 0;
     PetscInt totPosFaces = 0;
+    PetscInt totIfFallback = 0;
+    PetscInt totBaseBad = 0;
 
     void reserve(const PetscInt nFaces);
 };

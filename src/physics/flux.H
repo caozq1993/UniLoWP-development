@@ -167,6 +167,11 @@ struct GksState
     Vec3 U{0, 0, 0};
     Real T   = 0;
     Real p   = 0;
+    //- Construction path: 0 = the half-space moment combination of both
+    //- usable sides, 1 = single-side fallback, 2 = convex-combination
+    //- fallback, -1 = empty (no usable input side).  Paths 1 and 2 are
+    //- numerical safety nets that must stay silent in healthy runs.
+    int status = -1;
 };
 
 inline GksState interfaceState
@@ -175,61 +180,175 @@ inline GksState interfaceState
     const int       nd,
     const GasModel& gas,
     const Cons&     consL,
-    const Cons&     consR
+    const Cons&     consR,
+    PetscInt*       nFallback = nullptr
 )
 {
     Prim primitiveL, primitiveR;
     const bool validL = consToPrim(consL, gas, primitiveL);
     const bool validR = consToPrim(consR, gas, primitiveR);
 
-    const Real sL = std::sqrt(gas.R*primitiveL.T);
-    const Real sR = std::sqrt(gas.R*primitiveR.T);
+    GksState st;
 
-    Real AL = 0, BL = 0, CL = 0, DL = 0;
-    Real AR = 0, BR = 0, CR = 0, DR = 0;
+    //- No usable input side at all: a genuinely empty interface.  Callers
+    //- treat this as vacuum (zero equilibrium group); this is the normal
+    //- path of a vacuum face, not a defect, and is not counted.
+    if (!validL && !validR) return st;
+
+    //- Per-side half-space moments.  An invalid side stays exactly zero and
+    //- its primitives are never read, so no NaN can enter the combination
+    //- through a 0*NaN product.  No density floor belongs on the INPUT
+    //- sides: a projected side may carry rho*A0 below any physical vacuum
+    //- threshold while its U and T remain well defined.  (The combined
+    //- state below is subject to a representability floor, see there.)
+    Real AL = 0, BL = 0, CL = 0, sL = 0;
+    Real AR = 0, BR = 0, CR = 0, sR = 0;
+    Real dMom;   //- discarded third normal moment (not needed here)
     if (validL)
     {
+        sL = std::sqrt(gas.R*primitiveL.T);
         maxwellHalfMoments(primitiveL.rho, primitiveL.U[dir], sL, true,
-                           AL, BL, CL, DL);
+                           AL, BL, CL, dMom);
     }
     if (validR)
     {
+        sR = std::sqrt(gas.R*primitiveR.T);
         maxwellHalfMoments(primitiveR.rho, primitiveR.U[dir], sR, false,
-                           AR, BR, CR, DR);
-    }
-
-    Real stL = 0, stR = 0;
-    for (int a = 0; a < nd; ++a)
-    {
-        if (a == dir) continue;
-        stL += primitiveL.U[a]*primitiveL.U[a];
-        stR += primitiveR.U[a]*primitiveR.U[a];
+                           AR, BR, CR, dMom);
     }
 
     const Real nTan = static_cast<Real>(gas.nDOF - 1);
-    const Real E_f = 0.5*(CL + (stL + nTan*sL*sL)*AL)
-                   + 0.5*(CR + (stR + nTan*sR*sR)*AR);
-
-    GksState st;
-    //- No absolute density floor belongs here.  In particular, a projected
-    //- side may carry rho*A0 below any physical vacuum threshold while its
-    //- U and T remain well defined.  Only a genuinely empty or non-finite
-    //- interface has no equilibrium state.
-    if (!(AL + AR > 0) || !std::isfinite(AL + AR) || !std::isfinite(E_f))
-    {
-        return st;
-    }
 
     st.rho = AL + AR;
     for (int a = 0; a < nd; ++a)
     {
-        st.U[a] = ((a == dir) ? (BL + BR) : (primitiveL.U[a]*AL
-                                           + primitiveR.U[a]*AR))/st.rho;
+        if (a == dir)
+        {
+            st.U[a] = (BL + BR)/st.rho;
+        }
+        else
+        {
+            const Real uL = validL ? primitiveL.U[a] : Real(0);
+            const Real uR = validR ? primitiveR.U[a] : Real(0);
+            st.U[a] = (uL*AL + uR*AR)/st.rho;
+        }
     }
-    const Real eint = E_f/st.rho - 0.5*magSqr(st.U);
-    st.T = std::max(eint*(gas.gamma() - 1.0)/gas.R, Real(0));
-    st.p = st.rho*gas.R*st.T;
-    return st;
+    //- Internal energy WITHOUT the bulk-thermal subtraction.  The direct
+    //- form E/rho - |U|^2/2 is a large-large difference: wherever the bulk
+    //- energy dominates (strong shocks, oblique layers), its leading digits
+    //- cancel and eint can lose its sign - the historical trigger of the
+    //- fallback.  The identical quantity rearranges exactly (Pythagoras
+    //- decomposition of the mixture of the two half-space distributions)
+    //- into a sum of non-negative terms:
+    //-   e = 1/2 [ wL^2 vL + wR^2 vR + wL wR (drn^2 + vL + vR) ]  normal
+    //-     + 1/2 sum_t [ wL (uL_t - U_t)^2 + wR (uR_t - U_t)^2 ]  tangential drift
+    //-     + 1/2 nTan (wL sL^2 + wR sR^2)                         tangential thermal
+    //- with w_s = A_s/rho, v_s = C_s/A_s - (B_s/A_s)^2 the conditional
+    //- normal variance of side s (>= 0 exactly) and drn the normal drift
+    //- difference of the two half-space means.  Every term is a variance or
+    //- a squared drift, so eint > 0 by construction whenever a usable side
+    //- contributes (its thermal term alone is positive).
+    Real vL = 0, vR = 0, m1L = 0, m1R = 0;
+    if (validL && AL > 0)
+    {
+        m1L = BL/AL;
+        vL  = std::max(CL/AL - m1L*m1L, Real(0));
+    }
+    if (validR && AR > 0)
+    {
+        m1R = BR/AR;
+        vR  = std::max(CR/AR - m1R*m1R, Real(0));
+    }
+    const Real wL  = AL/st.rho;
+    const Real wR  = AR/st.rho;
+    const Real drn = m1L - m1R;
+
+    Real eint = 0.5*(wL*wL*vL + wR*wR*vR + wL*wR*(drn*drn + vL + vR));
+    for (int a = 0; a < nd; ++a)
+    {
+        if (a == dir) continue;
+        if (validL)
+        {
+            const Real dL = primitiveL.U[a] - st.U[a];
+            eint += 0.5*wL*dL*dL;
+        }
+        if (validR)
+        {
+            const Real dR = primitiveR.U[a] - st.U[a];
+            eint += 0.5*wR*dR*dR;
+        }
+    }
+    eint += 0.5*nTan*(wL*sL*sL + wR*sR*sR);
+    const Real T = eint*(gas.gamma() - 1.0)/gas.R;
+
+    //- The combination above is a sum of non-negative terms, hence
+    //- realizable whenever the inputs are: rho > 0 and eint > 0 hold by
+    //- construction.  Reaching the fallback below therefore means a
+    //- non-finite input has leaked through, never physics.  A failed
+    //- combination must NOT be silently clamped to T = 0: that state is
+    //- not the moment of any distribution and feeds a bogus pressure into
+    //- the flux groups.
+    //- Representability floor: the interface state feeds divisions by rho
+    //- downstream (the Chapman-Enskog time moment divides by the interface
+    //- density), so a combined mass in the denormal range cannot be a
+    //- usable equilibrium state.  This is NOT a physical vacuum threshold:
+    //- it sits ~200 orders below any flow density and far below the
+    //- projected wave shares, and the erfc-based half-space moments can
+    //- produce such denormal slivers only where BOTH half spaces are
+    //- exponentially thin tails (a free-molecular density minimum) - the
+    //- same faces for which the combination carries no measurable state.
+    //- The fallback ladder below handles them; for projected inputs the
+    //- scale invariance of consToPrim returns the correctly A0-scaled
+    //- state there, so the projection scaling is preserved.
+    constexpr Real ifaceRhoFloor = 1.0e-250;
+    if (st.rho > ifaceRhoFloor && std::isfinite(st.rho) && eint > 0
+        && std::isfinite(T) && std::isfinite(magSqr(st.U)))
+    {
+        st.T = T;
+        st.p = st.rho*gas.R*T;
+        st.status = 0;
+        return st;
+    }
+
+    if (nFallback != nullptr) ++*nFallback;
+
+    //- Exactly one usable side: fall back to that side's own conserved
+    //- state, which consToPrim already accepted as realizable.
+    if (validL != validR)
+    {
+        Prim p;
+        if (consToPrim(validL ? consL : consR, gas, p))
+        {
+            st.rho = p.rho;
+            st.U   = p.U;
+            st.T   = p.T;
+            st.p   = p.rho*gas.R*p.T;
+            st.status = 1;
+            return st;
+        }
+        return GksState();   //- unreachable for a side consToPrim accepted
+    }
+
+    //- Two usable sides: the realizable set G = {rho > 0, eInt > 0} is
+    //- convex (Zhang & Shu, JCP 229 (2010), Lemma 2.1), so the 50/50 mix of
+    //- the two projected conserved states is realizable whenever both are.
+    {
+        Cons mix;
+        mix.rho  = 0.5*(consL.rho  + consR.rho);
+        mix.rhoU = 0.5*(consL.rhoU + consR.rhoU);
+        mix.rhoE = 0.5*(consL.rhoE + consR.rhoE);
+        Prim p;
+        if (consToPrim(mix, gas, p))
+        {
+            st.rho = p.rho;
+            st.U   = p.U;
+            st.T   = p.T;
+            st.p   = p.rho*gas.R*p.T;
+            st.status = 2;
+            return st;
+        }
+    }
+    return GksState();
 }
 
 //- Conservative face-normal derivative, used by the A1 group (Eq.54).
@@ -437,7 +556,8 @@ inline void computeGksParts
     const bool      wantDt,
     GksParts&       parts,
     const Cons*     projL = nullptr,
-    const Cons*     projR = nullptr
+    const Cons*     projR = nullptr,
+    PetscInt*       nIfFallback = nullptr
 )
 {
     for (int n = 0; n < NQMAX; ++n)
@@ -453,7 +573,10 @@ inline void computeGksParts
     //- FULL-state interface state: it carries the transport coefficients
     //- (mu = p/nu) and the Chapman-Enskog time moment.  Transport properties
     //- are gas properties and do not scale with the wave share.
-    const GksState stF = interfaceState(dir, nd, gas, conservedL, conservedR);
+    const GksState stF = interfaceState
+    (
+        dir, nd, gas, conservedL, conservedR, nIfFallback
+    );
     const GksState* stE = &stF;
     GksState stProj;
     if (projL != nullptr && projR != nullptr)
@@ -466,7 +589,7 @@ inline void computeGksParts
         //- recovered exactly.  On a dense-vacuum interface the vacuum side
         //- enters only at O(A0_vacuum), which removes the noise path that
         //- the face-mean eta closure left open.
-        stProj = interfaceState(dir, nd, gas, *projL, *projR);
+        stProj = interfaceState(dir, nd, gas, *projL, *projR, nIfFallback);
         stE = &stProj;
     }
     const Real rho = stF.rho;
@@ -632,7 +755,8 @@ inline void waveFlux
     Real               F[NQMAX],
     const bool         mirrorFace = false,
     const Cons*        projL = nullptr,
-    const Cons*        projR = nullptr
+    const Cons*        projR = nullptr,
+    PetscInt*          nIfFallback = nullptr
 )
 {
     //- Eq.(43) of WPD-I and Eq.(45)-(46) of WPD-II: the wave flux is the
@@ -667,7 +791,7 @@ inline void waveFlux
     (
         dir, nd, gas, consL, consR, w.nuFace, g,
         wallFace, includeDt, p,
-        proj ? projL : nullptr, proj ? projR : nullptr
+        proj ? projL : nullptr, proj ? projR : nullptr, nIfFallback
     );
 
     if (proj)

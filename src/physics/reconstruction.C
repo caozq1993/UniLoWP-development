@@ -221,6 +221,12 @@ PetscErrorCode Reconstruction::computeCellGradients()
         {
             const PetscInt nb = mesh.otherCell(c, mesh.faceAt(c, j));
             if (nb < 0) continue;
+            //- A vacuum-projected (empty) neighbour carries no smooth-field
+            //- information: its all-zero state is a single-point outlier that
+            //- tilts the whole LSQ plane and turns the reconstructed face
+            //- states of the adjacent continuum cells into spurious beams
+            //- whose half-space emission collapses (w22 wall-pressure audit).
+            if (!(pRho[nb] > 0)) continue;
 
             const Vec3 d = mesh.cellCenter[nb] - mesh.cellCenter[c];
             const Real dx[3] = {d.x, d.y, (nd >= 3) ? d.z : Real(0)};
@@ -374,12 +380,25 @@ PetscErrorCode Reconstruction::computeFaceIncrements
             {
                 const Real bJump = comp(tot[nb], k) - comp(tot[o], k);
                 const Real aO = gConsDot(o, k, dO);
-                incOwner[f][k] = 0.5*limitedSlope(limiter, aO, bJump);
+                Real incO = 0.5*limitedSlope(limiter, aO, bJump);
+                //- The face value must stay between the two cell states.  The
+                //- LSQ stencil can contain a vacuum-projected (empty) cell
+                //- whose all-zero state tilts the gradient far beyond the
+                //- cell-pair range; van Leer alone then lets the reconstructed
+                //- face state become a spurious beam (normal velocity opposite
+                //- to the cell average), whose half-space emission collapses
+                //- and kills the pressure feedback (w22 wall-pressure audit).
+                const Real loO = std::min(Real(0), bJump);
+                const Real hiO = std::max(Real(0), bJump);
+                incOwner[f][k] = std::min(std::max(incO, loO), hiO);
 
                 if (internalOwned)
                 {
                     const Real aN = gConsDot(nb, k, dN);
-                    incNbr[f][k] = 0.5*limitedSlope(limiter, aN, -bJump);
+                    Real incN = 0.5*limitedSlope(limiter, aN, -bJump);
+                    const Real loN = std::min(Real(0), -bJump);
+                    const Real hiN = std::max(Real(0), -bJump);
+                    incNbr[f][k] = std::min(std::max(incN, loN), hiN);
                 }
             }
             ++nInternal;
@@ -430,6 +449,8 @@ Reconstruction::DirStencil Reconstruction::dirStencil
     {
         const PetscInt nb = mesh.otherCell(cell, mesh.faceAt(cell, j));
         if (nb < 0) continue;
+        //- Skip vacuum neighbours: they carry no continuum slope information.
+        if (!(pRho[nb] > 0)) continue;
         const Vec3 dx = mesh.cellCenter[nb] - mesh.cellCenter[cell];
         const Real L = mag(dx);
         if (!(L > VSMALL_)) continue;

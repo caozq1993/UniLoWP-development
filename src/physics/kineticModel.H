@@ -155,7 +155,15 @@ inline void maxwellHalfMoments
 
     const Real a   = Un/sig;
     const Real phi = 0.39894228040143267794*std::exp(-0.5*a*a);
-    const Real Phi = 0.5*(1.0 + std::erf(a*0.70710678118654752440));
+
+    //- Half-space probabilities via erfc, never 1 - Phi: for |a| > ~11.5
+    //- the complementary mass 1 - Phi(a) falls below the double-precision
+    //- spacing of Phi ~ 1 and silently rounds to zero, dropping the side's
+    //- moments entirely.  erfc carries full relative precision down to the
+    //- denormal range, so the exponentially thin tail of an adverse-drift
+    //- half space keeps its true (tiny) moments.
+    const Real Phi = 0.5*std::erfc(-a*0.70710678118654752440);
+    const Real Pm  = 0.5*std::erfc( a*0.70710678118654752440);
 
     if (positive)
     {
@@ -167,7 +175,6 @@ inline void maxwellHalfMoments
     }
     else
     {
-        const Real Pm = 1.0 - Phi;
         A = rho*Pm;
         B = rho*sig    *(a*Pm - phi);
         C = rho*sig*sig*((a*a + 1.0)*Pm - a*phi);
