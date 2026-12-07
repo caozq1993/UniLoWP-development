@@ -167,11 +167,6 @@ struct GksState
     Vec3 U{0, 0, 0};
     Real T   = 0;
     Real p   = 0;
-    //- Construction path: 0 = the half-space moment combination of both
-    //- usable sides, 1 = single-side fallback, 2 = convex-combination
-    //- fallback, -1 = empty (no usable input side).  Paths 1 and 2 are
-    //- numerical safety nets that must stay silent in healthy runs.
-    int status = -1;
 };
 
 inline GksState interfaceState
@@ -306,7 +301,6 @@ inline GksState interfaceState
     {
         st.T = T;
         st.p = st.rho*gas.R*T;
-        st.status = 0;
         return st;
     }
 
@@ -323,7 +317,6 @@ inline GksState interfaceState
             st.U   = p.U;
             st.T   = p.T;
             st.p   = p.rho*gas.R*p.T;
-            st.status = 1;
             return st;
         }
         return GksState();   //- unreachable for a side consToPrim accepted
@@ -344,7 +337,6 @@ inline GksState interfaceState
             st.U   = p.U;
             st.T   = p.T;
             st.p   = p.rho*gas.R*p.T;
-            st.status = 2;
             return st;
         }
     }
@@ -397,8 +389,6 @@ inline void consGradToPrim
 struct GksParts
 {
     Real fluxEquil[NQMAX];    //- b0 group, sum of both half spaces
-    Real fluxEquilPos[NQMAX]; //- b0 group, owner half space (xi_n > 0)
-    Real fluxEquilNeg[NQMAX]; //- b0 group, neighbour half space (xi_n < 0)
     Real fluxVisc[NQMAX];     //- b_a term: NS stress + Fourier heat (+Shakhov)
     Real Mdt[NQMAX];          //- b_t term: time-derivative moment, FULL state
     Real MdtProj[NQMAX];      //- b_t term: time-derivative moment, projected
@@ -563,8 +553,6 @@ inline void computeGksParts
     for (int n = 0; n < NQMAX; ++n)
     {
         parts.fluxEquil[n]    = 0;
-        parts.fluxEquilPos[n] = 0;
-        parts.fluxEquilNeg[n] = 0;
         parts.fluxVisc[n]     = 0;
         parts.Mdt[n]          = 0;
         parts.MdtProj[n]      = 0;

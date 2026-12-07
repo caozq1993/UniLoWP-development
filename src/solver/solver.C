@@ -142,7 +142,7 @@ PetscErrorCode Solver::initialize()
             rhoRef = rhoMax;
             TRef   = Tmax;
         }
-        derived.setReference(rhoRef, TRef);
+        derived.setReference(rhoRef);
 
         const Real lambdaRef = props.meanFreePath(rhoRef);
         LOG

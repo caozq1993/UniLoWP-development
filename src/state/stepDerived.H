@@ -83,10 +83,9 @@ public:
         return horizon.A0Cell(static_cast<int>(c)) >= Real(1.0e-3);
     }
 
-    void setReference(const Real rhoIn, const Real TIn)
+    void setReference(const Real rhoIn)
     {
         refRho = rhoIn;
-        refT   = TIn;
     }
 
     //- Physical envelope of the case (boundary/initial data).  Only the
@@ -171,7 +170,6 @@ public:
 
     //- Reference density of the case (inlet state, or the densest cell of the
     //- initial field).  Read-only: it is a reporting scale, not a threshold.
-    Real refDensity() const { return refRho; }
 
 private:
 
@@ -182,7 +180,6 @@ private:
     PetscBool primRateValid = PETSC_FALSE;
 
     Real refRho = 0;
-    Real refT   = 0;
 
     //- Physical primitive envelope (see setEnvelope).  Vacuum is classified
     //- only by realizability and the WPD weights, never by a density floor.
