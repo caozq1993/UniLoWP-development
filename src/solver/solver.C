@@ -944,10 +944,8 @@ PetscErrorCode Solver::applyIncrement()
     //- projection see the same particle state that finishStep will store.
     PetscCall(updateParticleMoments());
 
-    //- Bad-cell audit (auditBadCells): when a cell first crosses the audit
-    //- thresholds or a projection fires, print its cumulative per-channel
-    //- ledger (wave face flux / wall correction / parcel crossing / source
-    //- refill), so the origin of an anomalous rho or p can be attributed.
+    //- Bad-cell audit (auditBadCells): attribute anomalous rho/p to a
+    //- per-channel ledger (wave flux / wall / parcel / source refill).
     const bool auditOn = (props.auditBadCells != PETSC_FALSE);
     if (auditOn
         && auditReported.size() != static_cast<std::size_t>(mesh.nCells))
@@ -975,8 +973,8 @@ PetscErrorCode Solver::applyIncrement()
         const Cons& aw = wave.auditWaveSum[c];
         const Cons& ac = wave.auditWallSum[c];
         const Cons& ap = wave.auditPartSum[c];
-        //- LOG_ANY: the owning rank reports its own bad cells (LOG would
-        //- silence every rank but 0, where few wall-layer cells live).
+        //- LOG_ANY: every rank reports its own cells (LOG silences
+        //- non-zero ranks, where wall-layer cells mostly live).
         LOG_ANY
         (
             0,
