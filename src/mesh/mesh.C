@@ -9,6 +9,24 @@
 namespace wpd
 {
 
+//- Deterministic mesh partitioning.  The default PETSc partitioner runs
+//- PT-Scotch on the whole communicator; its parallel fold/refinement is
+//- scheduler dependent, so every run at fixed np produced a different
+//- cell-to-rank map (measured: 1042-3536 differing cells out of 58608
+//- between otherwise identical runs).  Since processor-face placement
+//- shifts the trajectory in the transition sector, forensic comparisons
+//- require a reproducible partition.
+//
+//- The fix orders cells by their Morton key (a space-filling curve over
+//- the cell centroids) and hands contiguous blocks of that order to the
+//- SHELL partitioner with exact per-rank sizes: spatially compact, load
+//- balanced, and a fixed function of the mesh alone.
+//
+//- DMPlexPermute takes a permutation of ALL points and the direction of
+//- the mapping ("new i is old perm[i]" vs "old i becomes new perm[i]")
+//- is not verifiable from the header; the permuted DM is therefore
+//- verified against three known centroids and the inverse permutation is
+//- retried if the first mapping did not place the Morton-ordered cells.
 Mesh::Mesh()
 :
     comm(PETSC_COMM_WORLD), dm(nullptr), dim(2),

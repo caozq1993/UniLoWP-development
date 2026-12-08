@@ -23,26 +23,6 @@ public:
         Real     p = 0, pWave = 0, pPart = 0;
         Vec3     tau{0, 0, 0}, tauWave{0, 0, 0}, tauPart{0, 0, 0};
         Real     q = 0, qWave = 0, qPart = 0;
-        //- Clean decomposition of q_w.  The legacy qWave above is the
-        //- UNTHROTTLED wave flux, so qPart is a residual that mixes the
-        //- limiter, the wall correction and the parcel crossing:
-        //-   q = qWaveThr + qCorr + qCross,
-        //-   qWave = qWaveThr + qThrottle,
-        //-   qPart = qCorr + qCross - qThrottle.
-        //- Each new term is per unit area and per unit time.
-        Real     qWaveThr = 0, qCorr = 0, qCross = 0, qThrottle = 0;
-        //- Wall-normal derivatives the A1 group can see: ghost-based (the
-        //- imposed BC state) vs one-sided gas-side reconstruction.  dut is
-        //- the tangential velocity (e[1]); the normal component is pinned by
-        //- the no-penetration closure and carries no shear information.
-        Real     dutDnGhost = 0, dutDnGas = 0;
-        Real     dTdnGhost = 0, dTdnGas = 0;
-        //- Normal momentum carried by the analytic particle-face correction
-        //- alone; zero when the wall normal slope vanishes.
-        Real     pCorr = 0;
-        //- Live parcel mass of the owner cell over rho*V: the realised
-        //- particle-channel share, to be compared with 1 - a0.
-        Real     mpFrac = 0;
         Real     Tw = 0;
         Real     Tghost = 0, rhoGhost = 0;
         Real     eta = 0, a0 = 0;

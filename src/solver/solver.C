@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace wpd
 {
@@ -191,6 +192,14 @@ PetscErrorCode Solver::initialize()
 
 PetscErrorCode Solver::setInitialState()
 {
+    //- Hot start from an h5 snapshot: the region file path is skipped.
+    if (!props.initFieldsH5.empty())
+    {
+        PetscCall(setInitialStateH5());
+        PetscCall(writeFields());
+        return PETSC_SUCCESS;
+    }
+
     const Real Rgas = gas.R;
     const Real nDOF = static_cast<Real>(gas.nDOF);
 
@@ -303,6 +312,79 @@ PetscErrorCode Solver::setInitialState()
     return PETSC_SUCCESS;
 }
 
+PetscErrorCode Solver::setInitialStateH5()
+{
+    std::vector<H5SnapshotCell> snap;
+    PetscCall(readInitFieldsH5(mesh.comm, props.initFieldsH5, snap));
+
+    //- Cells are matched by centroid: HdfWriter stores float64 centroids
+    //- (bit-identical to mesh.cellCenter for the same mesh), so the match is
+    //- exact and independent of the MPI partitioning of either run.
+    const Real matchTol2 = 1.0e-12;               // (1e-6 m)^2
+    const Real nDOF = static_cast<Real>(gas.nDOF);
+
+    PetscInt nOwned = 0;
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        const Vec3& xc = mesh.cellCenter[c];
+        PetscInt best = -1;
+        Real bestD2 = std::numeric_limits<Real>::max();
+        for (std::size_t k = 0; k < snap.size(); ++k)
+        {
+            const Real d2 = magSqr(xc - snap[k].center);
+            if (d2 < bestD2)
+            {
+                bestD2 = d2;
+                best = static_cast<PetscInt>(k);
+            }
+        }
+        PetscCheck
+        (
+            best >= 0 && bestD2 < matchTol2, mesh.comm,
+            PETSC_ERR_ARG_WRONG,
+            "h5 hot start: local cell %d centroid (%g, %g, %g) has no "
+            "snapshot match within 1e-6 m (closest %g m); the snapshot must "
+            "come from the same mesh",
+            static_cast<int>(c), static_cast<double>(xc.x),
+            static_cast<double>(xc.y), static_cast<double>(xc.z),
+            static_cast<double>(std::sqrt(bestD2))
+        );
+
+        const H5SnapshotCell& s = snap[static_cast<std::size_t>(best)];
+        Cons& wc = state.total[c];
+        wc.rho  = s.rho;
+        wc.rhoU = s.rho*s.U;
+        wc.rhoE = 0.5*s.rho*(magSqr(s.U) + nDOF*gas.R*s.T);
+        state.wave[c] = wc;
+        if (mesh.owned(c)) ++nOwned;
+    }
+
+    PetscInt nOwnedGlobal = 0;
+    PetscCallMPI(MPI_Allreduce
+    (
+        &nOwned, &nOwnedGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
+    ));
+    LOG
+    (
+        0, "[solver] h5 hot start from '%s': %d cells matched (%d in the "
+        "snapshot); the particle cloud is reseeded from the rebuilt field",
+        props.initFieldsH5.c_str(), static_cast<int>(nOwnedGlobal),
+        static_cast<int>(snap.size())
+    );
+    PetscCheck
+    (
+        nOwnedGlobal == static_cast<PetscInt>(snap.size()), mesh.comm,
+        PETSC_ERR_ARG_WRONG,
+        "h5 hot start: %d snapshot cells were not referenced by an owned "
+        "cell; the snapshot must come from the same mesh",
+        static_cast<int>(snap.size()) - static_cast<int>(nOwnedGlobal)
+    );
+
+    PetscCall(writeFields());
+
+    return PETSC_SUCCESS;
+}
+
 PetscErrorCode Solver::updateParticleMoments()
 {
     //- Eq.(72): U_P is read off the transported parcel book.  It feeds the
@@ -320,12 +402,6 @@ PetscErrorCode Solver::updateParticleMoments()
 PetscErrorCode Solver::updateTotalState()
 {
     PetscInt nZero = 0;
-
-    //- Physical total-enthalpy bound of an admissible state of this case:
-    //- 2 enthalpyTotalMax for a shock, and
-    //- 2 enthalpyTotalMax/(gamma-1) for a rarefaction into vacuum
-    //- (u_vac = 2 c0/(gamma-1)).
-    const Real enthalpyTotalStateBound = derived.enthalpyBound();
 
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
@@ -396,33 +472,6 @@ PetscErrorCode Solver::updateTotalState()
                 static_cast<double>(w.rhoE),
                 static_cast<double>(w.rhoE - 0.5*magSqr(w.rhoU)/w.rho)
             );
-        }
-
-        //- Shock-free vacuum-expansion envelope, energyTotal = rhoE/rho.
-        //- A rarefaction into vacuum converts internal energy into directed
-        //- motion up to u_vac = 2 c0/(gamma-1), so the specific total energy
-        //- of a gas that started at the boundary stagnation enthalpy is at
-        //- most 2/(gamma-1) h_t,max.
-        //
-        //- This is NOT an admissibility condition.  The bound assumes the gas
-        //- is only ever expanded isentropically from the boundary data.  A
-        //- shock that MOVES into the ambient does work on it, so the total
-        //- enthalpy behind it is not bounded by the reservoir value: for this
-        //- case's initial jump (6700 Pa against 0.96 Pa) the exact Riemann
-        //- solution reaches 3.9 h_t,max, above the 3 h_t,max envelope.  The
-        //- startup of any case initialised with a pressure discontinuity is
-        //- therefore a moving blast, and a hard cap on it rejects admissible
-        //- states.  Real, runaway energy creation is caught exactly by the
-        //- B4 conservation audit (boundary-metered), so this is kept as a
-        //- diagnostic counter only.
-        {
-            const Real energyTotal = w.rhoE/w.rho;
-            if (derived.continuumResolved(c))
-            {
-                const Real ratio = energyTotal/enthalpyTotalStateBound;
-                if (ratio > 1.0) ++nEnvelopeOver;
-                envRatioMax = std::max(envRatioMax, ratio);
-            }
         }
     }
 
@@ -944,58 +993,6 @@ PetscErrorCode Solver::applyIncrement()
     //- projection see the same particle state that finishStep will store.
     PetscCall(updateParticleMoments());
 
-    //- Bad-cell audit (auditBadCells): attribute anomalous rho/p to a
-    //- per-channel ledger (wave flux / wall / parcel / source refill).
-    const bool auditOn = (props.auditBadCells != PETSC_FALSE);
-    if (auditOn
-        && auditReported.size() != static_cast<std::size_t>(mesh.nCells))
-    {
-        auditReported.assign(static_cast<std::size_t>(mesh.nCells), 0);
-    }
-    PetscInt nAuditPrinted = 0;
-    auto auditCell = [&](const PetscInt c, const Cons& w, const char* event)
-    {
-        if (!auditOn) return;
-        bool bad = (event[0] != '\0') || (w.rho > props.auditRhoMax);
-        Real pV = 0, TV = 0;
-        Prim pr;
-        if (consToPrim(w, gas, pr))
-        {
-            TV = pr.T;
-            pV = pr.rho*gas.R*pr.T;
-            bad = bad || (pV > props.auditPMax);
-        }
-        if (!bad || auditReported[static_cast<std::size_t>(c)]) return;
-        auditReported[static_cast<std::size_t>(c)] = 1;
-        ++nAuditReports;
-        if (++nAuditPrinted > 40) return;   //- per-step print cap per rank
-        const Vec3& x = mesh.cellCenter[c];
-        const Cons& aw = wave.auditWaveSum[c];
-        const Cons& ac = wave.auditWallSum[c];
-        const Cons& ap = wave.auditPartSum[c];
-        //- LOG_ANY: every rank reports its own cells (LOG silences
-        //- non-zero ranks, where wall-layer cells mostly live).
-        LOG_ANY
-        (
-            0,
-            "[audit] step=%d t=%.4e rank=%d cell=%d xyz=(%.3e,%.3e,%.3e) "
-            "event=%s rho=%.4e p=%.4e T=%.3e | dRho wave=%.3e part=%.3e | "
-            "dE wave=%.3e wall=%.3e part=%.3e | srcMass=%.3e",
-            static_cast<int>(step), static_cast<double>(time),
-            static_cast<int>(PetscGlobalRank), static_cast<int>(c),
-            static_cast<double>(x.x), static_cast<double>(x.y),
-            static_cast<double>(x.z), event,
-            static_cast<double>(w.rho), static_cast<double>(pV),
-            static_cast<double>(TV),
-            static_cast<double>(aw.rho), static_cast<double>(ap.rho),
-            static_cast<double>(aw.rhoE), static_cast<double>(ac.rhoE),
-            static_cast<double>(ap.rhoE),
-            (cloud.auditSourceMass.size()
-             == static_cast<std::size_t>(mesh.nCells))
-                ? static_cast<double>(cloud.auditSourceMass[c]) : 0.0
-        );
-    };
-
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         if (!mesh.owned(c)) continue;
@@ -1034,7 +1031,6 @@ PetscErrorCode Solver::applyIncrement()
             vacLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;
             vacLedgerEnergy += (w.rhoE - (okP ? P.rhoE : Real(0)))*V;
             w = okP ? P : Cons();
-            auditCell(c, w, "vacProj");
             ++nVacStep;
             continue;
         }
@@ -1067,13 +1063,11 @@ PetscErrorCode Solver::applyIncrement()
             vacLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;
             vacLedgerEnergy += (w.rhoE - (okP ? P.rhoE : Real(0)))*V;
             w = okP ? P : Cons();
-            auditCell(c, w, "posFallback");
             ++nVacStep;
             ++nPosFallback;
             continue;
         }
 
-        auditCell(c, w, "");
     }
     nVacuumProjection += nVacStep;
 

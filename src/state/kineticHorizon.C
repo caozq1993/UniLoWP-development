@@ -46,8 +46,9 @@ void KineticHorizon::update
         chi_[c] = T_[c]*nuC;
 
         horizonWeights(chi_[c], a0_[c], a1_[c]);
-        beta_[c] = (chi_[c] >= 0 && chi_[c] < kEtaBetaCut)
-                 ? std::exp(-chi_[c]) : Real(0);
+        Real b = (chi_[c] >= 0 && chi_[c] < kEtaBetaCut)
+               ? std::exp(-chi_[c]) : Real(0);
+        beta_[c] = b;
     }
 }
 

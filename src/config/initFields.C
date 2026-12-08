@@ -2,6 +2,8 @@
 
 #include "core/logging.H"
 
+#include <hdf5.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -458,6 +460,154 @@ PetscErrorCode readInitFields
     );
     LOG(0, "[initFields] %d region(s) loaded from '%s'",
               static_cast<int>(regions.size()), file.c_str());
+
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode readInitFieldsH5
+(
+    MPI_Comm                     comm,
+    const std::string&           file,
+    std::vector<H5SnapshotCell>& cells
+)
+{
+    cells.clear();
+
+    const hid_t fid = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    PetscCheck
+    (
+        fid >= 0, comm, PETSC_ERR_FILE_OPEN,
+        "cannot open the h5 hot-start snapshot '%s'", file.c_str()
+    );
+
+    //- H5Dread converts the stored type (float or double) to double, so both
+    //- output precisions of HdfWriter are accepted.
+    auto read1d = [&](const char* name, std::vector<double>& out)
+        -> PetscErrorCode
+    {
+        const hid_t set = H5Dopen2(fid, name, H5P_DEFAULT);
+        PetscCheck
+        (
+            set >= 0, comm, PETSC_ERR_FILE_OPEN,
+            "h5 snapshot '%s': missing dataset '%s'", file.c_str(), name
+        );
+        const hid_t space = H5Dget_space(set);
+        const int ndims = H5Sget_simple_extent_ndims(space);
+        PetscCheck
+        (
+            ndims == 1, comm, PETSC_ERR_FILE_UNEXPECTED,
+            "h5 snapshot '%s': dataset '%s' has rank %d, expected 1",
+            file.c_str(), name, ndims
+        );
+        hsize_t dims[1] = {0};
+        H5Sget_simple_extent_dims(space, dims, nullptr);
+        out.assign(dims[0], 0.0);
+        const herr_t err = H5Dread
+        (
+            set, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+            out.data()
+        );
+        H5Sclose(space);
+        H5Dclose(set);
+        PetscCheck
+        (
+            err >= 0, comm, PETSC_ERR_FILE_UNEXPECTED,
+            "h5 snapshot '%s': cannot read dataset '%s'", file.c_str(), name
+        );
+        return PETSC_SUCCESS;
+    };
+
+    std::vector<double> rho, u, v, w, T;
+    PetscCall(read1d("/Fields/rho", rho));
+    PetscCall(read1d("/Fields/u", u));
+    PetscCall(read1d("/Fields/v", v));
+    PetscCall(read1d("/Fields/w", w));
+    PetscCall(read1d("/Fields/T", T));
+
+    //- Centroids: (N x 3) float64, read flat.
+    std::vector<double> centers;
+    {
+        const hid_t set = H5Dopen2(fid, "/Cells/Centers", H5P_DEFAULT);
+        PetscCheck
+        (
+            set >= 0, comm, PETSC_ERR_FILE_OPEN,
+            "h5 snapshot '%s': missing dataset '/Cells/Centers'", file.c_str()
+        );
+        const hid_t space = H5Dget_space(set);
+        const int ndims = H5Sget_simple_extent_ndims(space);
+        hsize_t dims[2] = {0, 0};
+        PetscCheck
+        (
+            ndims == 2, comm, PETSC_ERR_FILE_UNEXPECTED,
+            "h5 snapshot '%s': /Cells/Centers has rank %d, expected 2",
+            file.c_str(), ndims
+        );
+        H5Sget_simple_extent_dims(space, dims, nullptr);
+        PetscCheck
+        (
+            dims[1] == 3, comm, PETSC_ERR_FILE_UNEXPECTED,
+            "h5 snapshot '%s': /Cells/Centers has %llu columns, expected 3",
+            file.c_str(), static_cast<unsigned long long>(dims[1])
+        );
+        centers.assign(dims[0]*3, 0.0);
+        const herr_t err = H5Dread
+        (
+            set, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+            centers.data()
+        );
+        H5Sclose(space);
+        H5Dclose(set);
+        PetscCheck
+        (
+            err >= 0, comm, PETSC_ERR_FILE_UNEXPECTED,
+            "h5 snapshot '%s': cannot read dataset '/Cells/Centers'",
+            file.c_str()
+        );
+    }
+    H5Fclose(fid);
+
+    const std::size_t n = rho.size();
+    PetscCheck
+    (
+        n > 0 && u.size() == n && v.size() == n && w.size() == n
+        && T.size() == n && centers.size() == 3*n,
+        comm, PETSC_ERR_FILE_UNEXPECTED,
+        "h5 snapshot '%s': field sizes disagree (rho %d, u %d, v %d, w %d, "
+        "T %d, centers %d)",
+        file.c_str(), static_cast<int>(n), static_cast<int>(u.size()),
+        static_cast<int>(v.size()), static_cast<int>(w.size()),
+        static_cast<int>(T.size()),
+        static_cast<int>(centers.size()/3)
+    );
+
+    cells.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        H5SnapshotCell& s = cells[i];
+        s.center = Vec3
+        (
+            centers[3*i + 0], centers[3*i + 1], centers[3*i + 2]
+        );
+        s.rho = rho[i];
+        s.U   = Vec3(u[i], v[i], w[i]);
+        s.T   = T[i];
+        PetscCheck
+        (
+            s.rho > 0 && s.T > 0 && std::isfinite(s.rho)
+            && std::isfinite(s.T) && std::isfinite(s.U.x)
+            && std::isfinite(s.U.y) && std::isfinite(s.U.z),
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "h5 snapshot '%s': cell %d has non-physical primitives "
+            "(rho=%g T=%g)", file.c_str(), static_cast<int>(i),
+            static_cast<double>(s.rho), static_cast<double>(s.T)
+        );
+    }
+
+    LOG
+    (
+        0, "[initFields] h5 snapshot '%s': %d cells",
+        file.c_str(), static_cast<int>(n)
+    );
 
     return PETSC_SUCCESS;
 }

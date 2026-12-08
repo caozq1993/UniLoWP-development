@@ -68,16 +68,6 @@ public:
     //- energy/momentum: a defect the factor cannot repair.
     PetscInt baseBadSteps() const { return totBaseBad; }
 
-    //- Bad-cell audit ledgers (auditBadCells): cumulative per-cell one-step
-    //- increments of Eq.(51) split by channel, same sign convention as
-    //- state.increment (dU per step).  Wave = the A0/A1 face flux; Wall = the
-    //- wall one-sided particle correction (momentum/energy only); Part = the
-    //- parcel face crossing (cloud.crossed*).  Printed by Solver when a cell
-    //- first crosses the audit thresholds.
-    std::vector<Cons> auditWaveSum;
-    std::vector<Cons> auditWallSum;
-    std::vector<Cons> auditPartSum;
-
 private:
 
     Mesh&                 mesh;
@@ -91,8 +81,6 @@ private:
     //- Cumulative per-patch mass leaving the domain, both channels.
     BoundaryLedger&       ledger;
     PetscInt              nd;
-    //- Bad-cell audit switch (auditBadCells).
-    bool                  auditEnabled = false;
 
     //- Ghost closure and one-sided particle correction of every boundary
     //- face (numerics/wallSolve.H).
@@ -108,13 +96,6 @@ private:
         std::vector<Real> wallCorrEnergy;
         std::vector<Real> wallRhoF;
         std::vector<Real> wallTF;
-        //- Tier 0 wall diagnostics: tangential-velocity and temperature
-        //- normal derivatives built from the imposed ghost and from the
-        //- one-sided gas-side face state.
-        std::vector<Real> wallDutDnGhost;
-        std::vector<Real> wallDutDnGas;
-        std::vector<Real> wallDTdnGhost;
-        std::vector<Real> wallDTdnGas;
         //- Flux bookkeeping of the wave pass.
         std::vector<Real> fm;
         std::vector<Real> fe;

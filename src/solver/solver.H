@@ -108,13 +108,6 @@ public:
     PetscInt interfaceFallbacks() const { return wave.interfaceFallbackSteps(); }
     PetscInt baseNonRealizable() const { return wave.baseBadSteps(); }
 
-    //- B4: diagnostic count of cell visits whose specific total energy
-    //- exceeds the shock-free vacuum-expansion envelope, and the largest
-    //- ratio seen.  Not an admissibility test: a moving shock does work and
-    //- is allowed to exceed it.
-    PetscInt envelopeExceeded() const { return nEnvelopeOver; }
-    Real envelopeMaxRatio() const { return envRatioMax; }
-
     bool isResolvable(const PetscInt c) const
     {
         return derived.isResolvable(state, c);
@@ -187,15 +180,8 @@ private:
     //- Cells whose Eq.(51) update stayed non-realizable even after the B4
     //- positivity limiter and were replaced by their particle moments.
     PetscInt nPosFallback = 0;
-    PetscInt nEnvelopeOver = 0;
-    Real     envRatioMax = 0;
     Real     vacLedgerMass = 0;
     Real     vacLedgerEnergy = 0;
-
-    //- Bad-cell audit (auditBadCells): first-crossing flag per cell and the
-    //- count of ledger reports printed so far.
-    std::vector<unsigned char> auditReported;
-    PetscInt nAuditReports = 0;
 
     //- Optional steady monitor (not a time average): it compares the owned
     //- conserved state with the state `steadyWindow` steps earlier.
@@ -223,6 +209,10 @@ private:
     PetscErrorCode applyIncrement();
 
     PetscErrorCode setInitialState();
+
+    //- initFields.h5 hot start: rebuild the total state from an h5 snapshot
+    //- written by HdfWriter on the same mesh.
+    PetscErrorCode setInitialStateH5();
 };
 
 }

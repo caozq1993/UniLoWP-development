@@ -336,34 +336,6 @@ int main(int argc, char** argv)
             0, "[main] envelope clamps: T=%d |U|=%d (cell visits)",
             static_cast<int>(cl[0]), static_cast<int>(cl[1])
         );
-        //- Diagnostic only: the vacuum-expansion envelope assumes a shock-free
-        //- isentropic expansion, so a moving shock (startup blast) legitimately
-        //- exceeds it.  Runaway energy creation is measured by the audit below.
-        PetscInt envN = solver.envelopeExceeded();
-        Real envMax = solver.envelopeMaxRatio();
-        PetscCallMPI
-        (
-            MPI_Allreduce
-            (
-                MPI_IN_PLACE, &envN, 1, MPIU_INT, MPI_SUM,
-                PETSC_COMM_WORLD
-            )
-        );
-        PetscCallMPI
-        (
-            MPI_Allreduce
-            (
-                MPI_IN_PLACE, &envMax, 1, MPIU_REAL, MPI_MAX,
-                PETSC_COMM_WORLD
-            )
-        );
-        LOG
-        (
-            0, "[main] energy envelope: %d cell visits above the shock-free "
-            "vacuum-expansion bound (max ratio %.3f); a moving shock exceeds "
-            "it and is not an error",
-            static_cast<int>(envN), static_cast<double>(envMax)
-        );
         //- B4 conservation audit.  Both channels are metered at the
         //- boundary (wave + parcel mass and energy) as is the vacuum
         //- projection, so the residual is a genuine defect of the discrete

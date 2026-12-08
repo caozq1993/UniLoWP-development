@@ -29,7 +29,7 @@ Props::Props()
     nDOF(3),
     //- The initial field is CASE DATA: it is read from the required region
     //- file (initFieldsFile) and has no built-in or default state.
-    initFieldsFile(""),
+    initFieldsFile(""), initFieldsH5(""),
     refParcelsPerCell(100), moleculeMass(0.0), seed(12345),
     CFL_l(1.0),
     defectTol(1.0e-8),
@@ -44,7 +44,6 @@ Props::Props()
     steadyAverage(PETSC_FALSE), steadyAverageStart(0.0), steadyAverageEnd(0.0),
     wallAccommodation(1.0), wallT(0.0), wallAverage(PETSC_TRUE),
     wallAvgStart(0.2),
-    auditBadCells(PETSC_FALSE), auditRhoMax(2.0e3), auditPMax(2.0e6),
     outputFile(""), outputDouble(PETSC_FALSE),
     outputCompression(4), debug(0),
     restartFile(""), restartWrite(PETSC_FALSE)
@@ -445,18 +444,8 @@ PetscErrorCode readProperties
     );
     PetscCall(requireKeys(comm, d, filename, {"seed"}));
     props.seed = getInt(d, "seed", 0, comm);
-    //- Eq.(50): CFL_l is the local-horizon CFL number.  'C_ell' was the
-    //- former key name and is still accepted as a deprecated alias.
+    //- Eq.(50): CFL_l is the local-horizon CFL number.
     props.CFL_l = getReal(d, "CFL_l", props.CFL_l);
-    if (has(d, "C_ell"))
-    {
-        LOG
-        (
-            0, "[props] input key 'C_ell' is deprecated: use 'CFL_l' "
-            "(local-horizon CFL number, Eq.(50))"
-        );
-        props.CFL_l = getReal(d, "C_ell", props.CFL_l);
-    }
     PetscCheck
     (
         props.CFL_l >= 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
@@ -676,14 +665,28 @@ PetscErrorCode readProperties
     );
     props.debug      = getInt(d, "debug", props.debug, comm);
     props.restartFile = getStr(d, "restart.file", props.restartFile);
-    PetscCall(requireKeys(comm, d, filename, {"initFieldsFile"}));
-    props.initFieldsFile = getStr
+    //- The field state comes either from the h5 hot-start snapshot or from
+    //- the required region file.
+    props.initFieldsH5 = getStr(d, "initFields.h5", props.initFieldsH5);
+    PetscCheck
     (
-        d, "initFieldsFile", props.initFieldsFile
+        props.initFieldsH5.empty() || !has(d, "initFieldsFile"),
+        comm, PETSC_ERR_ARG_WRONG,
+        "'%s': 'initFields.h5' and 'initFieldsFile' are mutually exclusive",
+        filename
     );
+    if (props.initFieldsH5.empty())
+    {
+        PetscCall(requireKeys(comm, d, filename, {"initFieldsFile"}));
+        props.initFieldsFile = getStr
+        (
+            d, "initFieldsFile", props.initFieldsFile
+        );
+    }
     resolvePath(props.outputFile);
     resolvePath(props.restartFile);
     resolvePath(props.initFieldsFile);
+    resolvePath(props.initFieldsH5);
     props.restartWrite = static_cast<PetscBool>
     (
         getInt(d, "restart.write", static_cast<PetscInt>(props.restartWrite),
@@ -801,23 +804,6 @@ PetscErrorCode readProperties
         "wallAvgStart is the fraction of endTime where the averaging window "
         "opens and must be in [0,1) (got %g)",
         static_cast<double>(props.wallAvgStart)
-    );
-
-    //- Bad-cell audit (development diagnostics): when a cell first crosses
-    //- the thresholds below, its cumulative per-channel ledger (wave face
-    //- flux, particle crossing, wall correction, source sampling) is printed.
-    props.auditBadCells = static_cast<PetscBool>
-    (
-        getInt(d, "auditBadCells",
-               static_cast<PetscInt>(props.auditBadCells), comm)
-    );
-    props.auditRhoMax = getReal(d, "auditRhoMax", props.auditRhoMax);
-    props.auditPMax   = getReal(d, "auditPMax",   props.auditPMax);
-    PetscCheck
-    (
-        props.auditRhoMax > 0 && props.auditPMax > 0,
-        comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "auditRhoMax and auditPMax must be positive"
     );
 
     PetscCheck

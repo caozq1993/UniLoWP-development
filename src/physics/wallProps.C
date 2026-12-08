@@ -50,12 +50,6 @@ void WallProps::accumulate(Data& a, const Data& d, Real w)
     a.tauPart += w*d.tauPart;
     a.q     += w*d.q;        a.qWave     += w*d.qWave;
     a.qPart += w*d.qPart;
-    a.qWaveThr += w*d.qWaveThr;   a.qCorr   += w*d.qCorr;
-    a.qCross   += w*d.qCross;     a.qThrottle += w*d.qThrottle;
-    a.dutDnGhost += w*d.dutDnGhost; a.dutDnGas += w*d.dutDnGas;
-    a.dTdnGhost += w*d.dTdnGhost; a.dTdnGas += w*d.dTdnGas;
-    a.pCorr += w*d.pCorr;
-    a.mpFrac += w*d.mpFrac;
     a.Tw    += w*d.Tw;
     a.Tghost += w*d.Tghost;  a.rhoGhost  += w*d.rhoGhost;
     a.eta    += w*d.eta;     a.a0        += w*d.a0;
@@ -72,12 +66,6 @@ void WallProps::mean(Data& out, const Data& a, Real wAcc)
     out.tauPart = a.tauPart*inv;
     out.q       = a.q*inv;        out.qWave     = a.qWave*inv;
     out.qPart   = a.qPart*inv;
-    out.qWaveThr = a.qWaveThr*inv;   out.qCorr = a.qCorr*inv;
-    out.qCross   = a.qCross*inv;     out.qThrottle = a.qThrottle*inv;
-    out.dutDnGhost = a.dutDnGhost*inv; out.dutDnGas = a.dutDnGas*inv;
-    out.dTdnGhost = a.dTdnGhost*inv; out.dTdnGas = a.dTdnGas*inv;
-    out.pCorr = a.pCorr*inv;
-    out.mpFrac = a.mpFrac*inv;
     out.Tw      = a.Tw*inv;
     out.Tghost  = a.Tghost*inv;   out.rhoGhost  = a.rhoGhost*inv;
     out.eta     = a.eta*inv;      out.a0       = a.a0*inv;
@@ -169,7 +157,7 @@ PetscErrorCode WallProps::write
 {
     namespace fs = std::filesystem;
 
-    constexpr PetscInt nCols = 39;
+    constexpr PetscInt nCols = 29;
     std::vector<double> local;
     local.reserve(static_cast<std::size_t>(diag.size()*nCols));
     for (const Data& d : diag)
@@ -199,18 +187,6 @@ PetscErrorCode WallProps::write
         local.push_back(d.rhoGhost);
         local.push_back(d.eta);
         local.push_back(d.a0);
-        //- Appended block: clean heat-flux split and the two A1 gradient
-        //- inputs.  Kept last so existing column indices never move.
-        local.push_back(d.qWaveThr);
-        local.push_back(d.qCorr);
-        local.push_back(d.qCross);
-        local.push_back(d.qThrottle);
-        local.push_back(d.dutDnGhost);
-        local.push_back(d.dutDnGas);
-        local.push_back(d.dTdnGhost);
-        local.push_back(d.dTdnGas);
-        local.push_back(d.pCorr);
-        local.push_back(d.mpFrac);
         local.push_back(d.hNorm);
         local.push_back(d.aspect);
         local.push_back(d.lambdaWall);

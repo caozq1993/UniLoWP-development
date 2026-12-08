@@ -569,15 +569,20 @@ inline void computeGksParts
     GksState stProj;
     if (projL != nullptr && projR != nullptr)
     {
-        //- Wave-projected interface state for the equilibrium group.  The
-        //- half-space moments are linear in rho at fixed (U_n, sqrt(RT)), so
-        //- on a uniform face (A0_L = A0_R) this state is the full one scaled
-        //- by A0_ij in density with unchanged U and T, and its Euler flux
-        //- equals A0_ij times the full Euler flux: the paper's b0*F_eq is
-        //- recovered exactly.  On a dense-vacuum interface the vacuum side
-        //- enters only at O(A0_vacuum), which removes the noise path that
-        //- the face-mean eta closure left open.
-        stProj = interfaceState(dir, nd, gas, *projL, *projR, nIfFallback);
+        //- Wave-projected interface state.  Plan F: the b0 group no longer
+        //- reads this state (it sums the projected states' half-space fluxes
+        //- directly, see below); the interface state remains only as the
+        //- carrier of the equilibrium-evolution half of the time moment,
+        //- where a single (rho, U, T) triple is required.  The kinetic
+        //- compatibility construction is kept unmodified: the former E1'
+        //- conservative-mixture relaxation was removed together with its
+        //- consumer, and its interface-pressure-drive purpose is now served
+        //- by the half-space b0 itself (the dense side keeps its own
+        //- emission strength, the vacuum side enters only at O(A0)).
+        stProj = interfaceState
+        (
+            dir, nd, gas, *projL, *projR, nIfFallback
+        );
         stE = &stProj;
     }
     const Real rho = stF.rho;
@@ -605,13 +610,59 @@ inline void computeGksParts
         }
         parts.fluxEquil[1 + nd] = 0;
     }
+    else if (stE != &stF)
+    {
+        //- Plan F: the b0 group is the direct sum of the two half-space
+        //- Maxwellian fluxes of the projected states - the free-flight share
+        //- each side brings to the interface, evaluated on its OWN state.
+        //-
+        //- Exact limits:
+        //- * uniform face (identical states): the two half-space moments
+        //-   add to the full moments, so b0 equals the exact Euler flux of
+        //-   the state - the paper's b0*F_eq is reproduced bit-for-bit.
+        //- * rest contact discontinuity (u = 0, p equal): mass flux is
+        //-   exactly zero (contact preservation) and the momentum flux is
+        //-   p/2 + p/2 = p, identical to the central Euler form.
+        //- * static pressure jump (u = 0, p_L > p_R): each side emits its
+        //-   thermal effusion rho_s*Phi(0)*c_s/sqrt(2pi) OUTWARD on both
+        //-   faces, so a confined over-pressure relaxes instead of being
+        //-   flux-locked; the former interface state mixed the dense
+        //-   density with the momentum-weighted drift and let a noisy
+        //-   drift pump mass through BOTH faces of a dense pocket.
+        //-
+        //- Away from these limits the difference to the Euler flux of the
+        //- compatibility state is the kinetic upwinding of the two-beam
+        //- mixture (directional second moments instead of the isotropic
+        //- pressure of the averaged state) - second order on smooth faces,
+        //- first-order Riemann response across genuine discontinuities.
+        //-
+        //- An invalid side contributes nothing (rho = 0 makes halfSpaceFlux
+        //- return zeros before any primitive is read), which is the natural
+        //- per-side form of the vacuum face.
+        Prim primL, primR;
+        const bool okL = consToPrim(*projL, gas, primL);
+        const bool okR = consToPrim(*projR, gas, primR);
+        Real fHalf[NQMAX];
+        halfSpaceFlux
+        (
+            dir, nd, gas, okL ? primL.rho : Real(0), primL.U,
+            (okL && primL.T > 0) ? std::sqrt(gas.R*primL.T) : Real(0),
+            true, fHalf
+        );
+        for (int n = 0; n < nd + 2; ++n) parts.fluxEquil[n] = fHalf[n];
+        halfSpaceFlux
+        (
+            dir, nd, gas, okR ? primR.rho : Real(0), primR.U,
+            (okR && primR.T > 0) ? std::sqrt(gas.R*primR.T) : Real(0),
+            false, fHalf
+        );
+        for (int n = 0; n < nd + 2; ++n) parts.fluxEquil[n] += fHalf[n];
+    }
     else
     {
         //- The equilibrium (b0) group is the Euler flux of the interface
-        //- state: the FULL state in legacy (boundary) mode, the wave-projected
-        //- state when the caller supplies projection inputs.  The caller
-        //- applies the group weight (A0Face in legacy mode, 1 in projection
-        //- mode where the scaling already sits in the inputs).
+        //- state: the FULL state in legacy (boundary) mode.  The caller
+        //- applies the group weight (A0Face in legacy mode).
         const GksState& st = *stE;
         if (!(st.rho > 0))
         {
@@ -757,12 +808,14 @@ inline void waveFlux
     //- 1. Wave-projection mode (projL/projR given, internal and processor
     //-    faces): each side's wave share A0_k scales its own reconstructed
     //-    state (rho, rhoU, rhoE together; U and T are intensives), and the
-    //-    equilibrium group enters with weight 1.  By linearity of the
-    //-    half-space moments in rho this reproduces the paper's b0*F_eq
-    //-    exactly on a uniform face, realises the trajectory-honest per-side
-    //-    split on a dense-vacuum face (the continuum side keeps its full
-    //-    emission strength, the vacuum side contributes only at O(A0)), and
-    //-    removes the parcel-noise path that fed cold-beam interface states.
+    //-    equilibrium group enters with weight 1.  Plan F: the b0 group is
+    //-    the direct sum of the two projected states' half-space Maxwellian
+    //-    fluxes.  On a uniform face the two half spaces add to the full
+    //-    moments, so b0 is the exact Euler flux of the state - the paper's
+    //-    b0*F_eq is reproduced exactly.  On a dense-vacuum face the vacuum
+    //-    side enters only at O(A0), and a static pressure jump relaxes by
+    //-    each side's own thermal effusion instead of being flux-locked by
+    //-    the momentum-weighted mixture the previous interface state built.
     //-    The NS group keeps the FULL-state transport coefficients with the
     //-    face weight A1_ij, and the time moment splits into the projected
     //-    equilibrium-evolution half (dt/2) and the full-state Chapman-Enskog

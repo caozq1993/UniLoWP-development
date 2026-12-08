@@ -1,0 +1,127 @@
+<?xml version="1.0"?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="sod_sync" GridType="Collection" CollectionType="Temporal">
+      <Grid Name="t0.14999999999999999" GridType="Uniform">
+        <Time Value="0.14999999999999999"/>
+        <Topology TopologyType="Triangle" NumberOfElements="400">
+          <DataItem Dimensions="400 3" NumberType="Int" Precision="4" Format="HDF">sod_sync_000653.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="402 3" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/p</DataItem>
+        </Attribute>
+        <Attribute Name="rhoW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/rhoW</DataItem>
+        </Attribute>
+        <Attribute Name="uW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/uW</DataItem>
+        </Attribute>
+        <Attribute Name="vW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/vW</DataItem>
+        </Attribute>
+        <Attribute Name="wW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/wW</DataItem>
+        </Attribute>
+        <Attribute Name="TW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/TW</DataItem>
+        </Attribute>
+        <Attribute Name="rhoP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/rhoP</DataItem>
+        </Attribute>
+        <Attribute Name="uP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/uP</DataItem>
+        </Attribute>
+        <Attribute Name="vP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/vP</DataItem>
+        </Attribute>
+        <Attribute Name="wP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/wP</DataItem>
+        </Attribute>
+        <Attribute Name="TP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/TP</DataItem>
+        </Attribute>
+        <Attribute Name="rank" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Int" Precision="4" Format="HDF">sod_sync_000653.h5:/Fields/rank</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t0.050000000000000003" GridType="Uniform">
+        <Time Value="0.050000000000000003"/>
+        <Topology TopologyType="Triangle" NumberOfElements="400">
+          <DataItem Dimensions="400 3" NumberType="Int" Precision="4" Format="HDF">sod_sync.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="402 3" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/p</DataItem>
+        </Attribute>
+        <Attribute Name="rhoW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/rhoW</DataItem>
+        </Attribute>
+        <Attribute Name="uW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/uW</DataItem>
+        </Attribute>
+        <Attribute Name="vW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/vW</DataItem>
+        </Attribute>
+        <Attribute Name="wW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/wW</DataItem>
+        </Attribute>
+        <Attribute Name="TW" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/TW</DataItem>
+        </Attribute>
+        <Attribute Name="rhoP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/rhoP</DataItem>
+        </Attribute>
+        <Attribute Name="uP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/uP</DataItem>
+        </Attribute>
+        <Attribute Name="vP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/vP</DataItem>
+        </Attribute>
+        <Attribute Name="wP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/wP</DataItem>
+        </Attribute>
+        <Attribute Name="TP" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Float" Precision="4" Format="HDF">sod_sync.h5:/Fields/TP</DataItem>
+        </Attribute>
+        <Attribute Name="rank" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="400" NumberType="Int" Precision="4" Format="HDF">sod_sync.h5:/Fields/rank</DataItem>
+        </Attribute>
+      </Grid>
+    </Grid>
+  </Domain>
+</Xdmf>

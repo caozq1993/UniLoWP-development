@@ -54,12 +54,6 @@ public:
     std::vector<Real> massScale;
     PetscInt nScale = 0;
 
-    //- Bad-cell audit (auditBadCells): cumulative source-sampling mass per
-    //- cell.  dM converts W->P representation only and never changes U; it
-    //- is recorded to separate the representation refill from the flux
-    //- channels in the Solver's bad-cell report.
-    std::vector<Real> auditSourceMass;
-
     //- Per-cell moments cached by reweight() while it builds its linked
     //- list, so applyIncrement() copies the result instead of sweeping the
     //- population a second time.  Invalidated at the start of every advance.

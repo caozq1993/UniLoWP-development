@@ -59,6 +59,25 @@ PetscErrorCode readInitFields
     std::vector<InitRegion>& regions
 );
 
+//- One cell's primitive state, read from an h5 snapshot (hot start).
+struct H5SnapshotCell
+{
+    Vec3 center;                       // /Cells/Centers row (float64 exact)
+    Real rho = 0.0;                    // /Fields/rho
+    Vec3 U   = Vec3(0, 0, 0);          // /Fields/u, v, w
+    Real T   = 0.0;                    // /Fields/T
+};
+
+//- Read the cell centroids and primitive fields of an h5 snapshot written by
+//- HdfWriter (Fields/rho, u, v, w, T).  Every rank reads the file
+//- independently; the dataset is small (a few MB).
+PetscErrorCode readInitFieldsH5
+(
+    MPI_Comm                  comm,
+    const std::string&        file,
+    std::vector<H5SnapshotCell>& cells
+);
+
 //- Point-in-region test using the first `dim` Cartesian components.
 bool regionContains
 (

@@ -53,6 +53,11 @@ struct Props
 
     std::string initFieldsFile;
 
+    //- Optional h5 snapshot for a hot start: when set, the field state is
+    //- read from the snapshot's Fields (rho, u, v, w, T) with per-cell
+    //- centroid matching, and initFieldsFile is not required.
+    std::string initFieldsH5;
+
     PetscInt refParcelsPerCell;  // N_r: reference parcels per cell
     Real moleculeMass;         // input: molecule mass [kg]; R = k_B/m follows
     PetscInt seed;             // RNG seed
@@ -95,12 +100,6 @@ struct Props
 
     PetscBool wallAverage;
     Real      wallAvgStart;
-
-    //- Bad-cell audit (development diagnostics): per-channel cumulative
-    //- ledger printed when a cell first crosses auditRhoMax / auditPMax.
-    PetscBool auditBadCells;
-    Real      auditRhoMax;
-    Real      auditPMax;
 
     //- Output / debugging.
     std::string outputFile;

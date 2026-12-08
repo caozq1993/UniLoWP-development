@@ -750,13 +750,13 @@ PetscErrorCode HdfWriter::write
         for (int f = 0; f < 6; ++f) H5Dclose(sets[f]);
     }
 
-    //- Wall-face diagnostics as /Wall/data (Nwall x 33).  Each rank writes its
-    //- own wall faces directly (no gather, no sort); the 33 columns follow the
+    //- Wall-face diagnostics as /Wall/data (Nwall x 29).  Each rank writes its
+    //- own wall faces directly (no gather, no sort); the 29 columns follow the
     //- old *_wall.csv order and are named in tools/wpd_io.py.  The group is
     //- created only when some wall face exists, a decision every rank shares
     //- through the Allreduce below.
     {
-        constexpr int nWallCols = 39;
+        constexpr int nWallCols = 29;
         PetscCall(WallProps::checkAdmission(mesh.comm, PetscGlobalRank, wall));
         std::vector<double> wlocal;
         wlocal.reserve(wall.size()*nWallCols);
@@ -787,16 +787,6 @@ PetscErrorCode HdfWriter::write
             wlocal.push_back(d.rhoGhost);
             wlocal.push_back(d.eta);
             wlocal.push_back(d.a0);
-            wlocal.push_back(d.qWaveThr);
-            wlocal.push_back(d.qCorr);
-            wlocal.push_back(d.qCross);
-            wlocal.push_back(d.qThrottle);
-            wlocal.push_back(d.dutDnGhost);
-            wlocal.push_back(d.dutDnGas);
-            wlocal.push_back(d.dTdnGhost);
-            wlocal.push_back(d.dTdnGas);
-            wlocal.push_back(d.pCorr);
-            wlocal.push_back(d.mpFrac);
             wlocal.push_back(d.hNorm);
             wlocal.push_back(d.aspect);
             wlocal.push_back(d.lambdaWall);

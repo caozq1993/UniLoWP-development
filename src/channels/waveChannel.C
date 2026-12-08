@@ -13,6 +13,7 @@
 namespace wpd
 {
 
+
 WaveChannel::WaveChannel
 (
     Mesh&                 meshIn,
@@ -36,7 +37,6 @@ WaveChannel::WaveChannel
     cloud(cloudIn),
     ledger(ledgerIn),
     nd(meshIn.dim),
-    auditEnabled(propsIn.auditBadCells != PETSC_FALSE),
     wallSolve(meshIn, propsIn, gasIn, bcsIn, reconIn, derivedIn, stateIn)
 {}
 
@@ -50,10 +50,6 @@ void WaveChannel::reserve(const PetscInt nFaces)
     buf.wallCorrEnergy.assign(nFaces, Real(0));
     buf.wallRhoF.assign(nFaces, Real(0));
     buf.wallTF.assign(nFaces, Real(0));
-    buf.wallDutDnGhost.assign(nFaces, Real(0));
-    buf.wallDutDnGas.assign(nFaces, Real(0));
-    buf.wallDTdnGhost.assign(nFaces, Real(0));
-    buf.wallDTdnGas.assign(nFaces, Real(0));
     buf.fm.assign(nFaces, Real(0));
     buf.fe.assign(nFaces, Real(0));
     buf.fpv.assign(nFaces, Vec3(0, 0, 0));
@@ -67,12 +63,6 @@ void WaveChannel::reserve(const PetscInt nFaces)
     buf.outPartMom.assign(mesh.nCells, Vec3(0, 0, 0));
     buf.cellTheta.assign(mesh.nCells, Real(1));
     buf.cellPos.assign(mesh.nCells, Real(1));
-    if (auditEnabled)
-    {
-        auditWaveSum.assign(mesh.nCells, Cons());
-        auditWallSum.assign(mesh.nCells, Cons());
-        auditPartSum.assign(mesh.nCells, Cons());
-    }
 }
 
 void WaveChannel::initializeWallDiagnostics()
@@ -121,6 +111,8 @@ PetscErrorCode WaveChannel::computeFlux
     for (Cons& w : state.increment) w = Cons();
 
     reserve(nf);
+
+
     //- F_W of every face, kept for the positivity factor below.
     std::vector<Real>& faceMass   = buf.faceMass;
     std::vector<Real>& faceEnergy = buf.faceEnergy;
@@ -130,10 +122,6 @@ PetscErrorCode WaveChannel::computeFlux
     //- Ghost (imposed) wall state, recorded for the wall diagnostics.
     std::vector<Real>& wallRhoF = buf.wallRhoF;
     std::vector<Real>& wallTF   = buf.wallTF;
-    std::vector<Real>& wallDutDnGhost = buf.wallDutDnGhost;
-    std::vector<Real>& wallDutDnGas   = buf.wallDutDnGas;
-    std::vector<Real>& wallDTdnGhost = buf.wallDTdnGhost;
-    std::vector<Real>& wallDTdnGas   = buf.wallDTdnGas;
 
     std::fill(faceMass.begin(), faceMass.end(), Real(0));
     std::fill(faceEnergy.begin(), faceEnergy.end(), Real(0));
@@ -142,10 +130,6 @@ PetscErrorCode WaveChannel::computeFlux
     std::fill(wallCorrEnergy.begin(), wallCorrEnergy.end(), Real(0));
     std::fill(wallRhoF.begin(), wallRhoF.end(), Real(0));
     std::fill(wallTF.begin(), wallTF.end(), Real(0));
-    std::fill(wallDutDnGhost.begin(), wallDutDnGhost.end(), Real(0));
-    std::fill(wallDutDnGas.begin(), wallDutDnGas.end(), Real(0));
-    std::fill(wallDTdnGhost.begin(), wallDTdnGhost.end(), Real(0));
-    std::fill(wallDTdnGas.begin(), wallDTdnGas.end(), Real(0));
 
     //- Face states come from the reconstructor, which degrades to first order
     //- when a linear reconstruction is not realizable; no floor is applied
@@ -249,6 +233,7 @@ PetscErrorCode WaveChannel::computeFlux
         faceMass[f] = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
         faceEnergy[f] = fluxFace[1 + nd];
+
     }
 
     //-------------------------------------------------- processor faces
@@ -454,31 +439,6 @@ PetscErrorCode WaveChannel::computeFlux
             fillTangentialGrad(fgrad, tg, e, nd);
         }
 
-        //- Tier 0: record both A1 gradient inputs.  Ghost is the one used
-        //- by the closure above; gas is the one-sided inner-neighbour slope,
-        //- kept in the CSV to expose its sign reversal at eta ~ O(1).
-        if (liveOwner)
-        {
-            const Real utCell = cellOwner.rhoU[1]/cellOwner.rho;
-            const Real utGhost = (consR.rho > 0)
-                               ? consR.rhoU[1]/consR.rho : Real(0);
-            wallDutDnGhost[f] = (utGhost - utCell)*invDn;
-            wallDTdnGhost[f]  = (wallTF[f] - pCell.T)*invDn;
-            if (haveIn)
-            {
-                Prim pIn;
-                consToPrim(cellIn, gas, pIn);
-                const Real utIn = (cellIn.rho > 0)
-                                ? cellIn.rhoU[1]/cellIn.rho : Real(0);
-                wallDutDnGas[f] = (utCell - utIn)/lenPerp;
-                wallDTdnGas[f] = (pCell.T - pIn.T)/lenPerp;
-            }
-            else
-            {
-                wallDutDnGas[f] = wallDutDnGhost[f];
-                wallDTdnGas[f]  = wallDTdnGhost[f];
-            }
-        }
         //- Wall rule: no exterior fluid cell exists, so the owner cell
         //- supplies eta and nu of the face.
         const FaceWeights fw = liveOwner
@@ -987,6 +947,7 @@ PetscErrorCode WaveChannel::computeFlux
                + cloud.crossedMomentum[f];
         fe[f]  = th*(s*faceEnergy[f] + s*wallCorrEnergy[f])
                + cloud.crossedEnergy[f];
+
     }
 
     //- Eq.(51): every face applies its wave flux F_W (the parcel part is
@@ -1011,47 +972,6 @@ PetscErrorCode WaveChannel::computeFlux
             state.increment[nb].rho  += fm[f]/Vn;
             state.increment[nb].rhoU += fpv[f]/Vn;
             state.increment[nb].rhoE += fe[f]/Vn;
-        }
-
-        //- Bad-cell audit only: the same increment split by channel.  The
-        //- per-face factor th is exactly the one applied above (mass channel;
-        //- momentum/energy wall corrections share it).  Pure bookkeeping: no
-        //- flux value is modified.
-        if (auditEnabled)
-        {
-            const Real thA = buf.faceTheta[f];
-            const Real sA  = dt*mesh.faceArea[f];
-
-            const Real mW  = thA*sA*faceMass[f];
-            const Real eW  = thA*sA*faceEnergy[f];
-            const Vec3 pW  = thA*sA*faceMom[f];
-            const Vec3 pC  = thA*sA*wallCorrMom[f];
-            const Real eC  = thA*sA*wallCorrEnergy[f];
-            const Real mP  = cloud.crossedMass[f];
-            const Real eP  = cloud.crossedEnergy[f];
-            const Vec3 pPc = cloud.crossedMomentum[f];
-
-            auditWaveSum[o].rho  -= mW/Vo;
-            auditWaveSum[o].rhoU -= pW/Vo;
-            auditWaveSum[o].rhoE -= eW/Vo;
-            auditWallSum[o].rhoU -= pC/Vo;
-            auditWallSum[o].rhoE -= eC/Vo;
-            auditPartSum[o].rho  -= mP/Vo;
-            auditPartSum[o].rhoU -= pPc/Vo;
-            auditPartSum[o].rhoE -= eP/Vo;
-
-            if (mesh.faceKind[f] == FaceKind::internal)
-            {
-                const Real Vn = mesh.cellVolume[nb];
-                auditWaveSum[nb].rho  += mW/Vn;
-                auditWaveSum[nb].rhoU += pW/Vn;
-                auditWaveSum[nb].rhoE += eW/Vn;
-                auditWallSum[nb].rhoU += pC/Vn;
-                auditWallSum[nb].rhoE += eC/Vn;
-                auditPartSum[nb].rho  += mP/Vn;
-                auditPartSum[nb].rhoU += pPc/Vn;
-                auditPartSum[nb].rhoE += eP/Vn;
-            }
         }
     }
 
@@ -1112,30 +1032,6 @@ PetscErrorCode WaveChannel::computeFlux
         }
         WallProps::evaluate(Fm, faceMom[f], Fe, faceEnergy[f],
                            n, Uw, d);
-        //- Tier 0: clean split on the throttled fluxes.  qRawWave is the
-        //- legacy q_w_wave; qThrottle is what the positivity limiter removed.
-        {
-            const Real th = buf.faceTheta[f];
-            const Real qRawWave = faceEnergy[f] - (Uw & faceMom[f]);
-            const Real qRawCorr = wallCorrEnergy[f] - (Uw & wallCorrMom[f]);
-            const Vec3 FmCross = cloud.crossedMomentum[f]/s;
-            const Real qRawCross = cloud.crossedEnergy[f]/s - (Uw & FmCross);
-            d.qWaveThr  = th*qRawWave;
-            d.qCorr     = th*qRawCorr;
-            d.qCross    = qRawCross;
-            d.qThrottle = (1.0 - th)*qRawWave;
-            d.pCorr = th*(wallCorrMom[f] & n);
-            {
-                const Real rhoO = state.total[o].rho;
-                const Real vol  = mesh.cellVolume[o];
-                d.mpFrac = (rhoO > VSMALL_ && vol > VSMALL_)
-                    ? cloud.cellMass[o]/(rhoO*vol) : Real(0);
-            }
-            d.dutDnGhost = wallDutDnGhost[f];
-            d.dutDnGas   = wallDutDnGas[f];
-            d.dTdnGhost = wallDTdnGhost[f];
-            d.dTdnGas   = wallDTdnGas[f];
-        }
         //- Tw is the IMPOSED wall temperature; the ghost state the face sees
         //- is reported separately as Tghost/rhoGhost.
         d.Tghost   = wallTF[f];
