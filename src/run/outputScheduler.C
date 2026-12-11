@@ -1,0 +1,49 @@
+#include "run/outputScheduler.H"
+
+#include <cstdio>
+#include <string>
+
+namespace wpd
+{
+
+std::string OutputScheduler::stamped
+(
+    const std::string& f,
+    const PetscInt     step
+) const
+{
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "_%06d", static_cast<int>(step));
+    const std::size_t dot = f.rfind('.');
+    const std::size_t slash = f.find_last_of('/');
+    if (dot == std::string::npos
+        || (slash != std::string::npos && dot < slash))
+    {
+        return f + buf;
+    }
+    return f.substr(0, dot) + buf + f.substr(dot);
+}
+
+bool OutputScheduler::due(const PetscInt step, const Real time)
+{
+    if (props.writeEverySteps > 0)
+    {
+        if (step % props.writeEverySteps == 0)
+        {
+            lastWritten = time;
+            return true;
+        }
+        return false;
+    }
+
+    if (time >= nextWrite - 1.0e-14)
+    {
+        lastWritten = time;
+        nextWrite += (props.writeInterval > 0)
+                   ? props.writeInterval : GREAT_;
+        return true;
+    }
+    return false;
+}
+
+}

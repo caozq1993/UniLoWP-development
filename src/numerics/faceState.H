@@ -3,8 +3,8 @@
 
 #include <cmath>
 
-#include "physics/kineticModel.H"
-#include "physics/reconstruction.H"
+#include "numerics/kineticModel.H"
+#include "numerics/reconstruction.H"
 
 namespace wpd
 {

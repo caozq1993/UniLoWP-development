@@ -1,0 +1,770 @@
+#include "step/kinetics.H"
+
+#include "numerics/kineticModel.H"
+#include "core/logging.H"
+
+#include <algorithm>
+#include <cmath>
+
+namespace wpd
+{
+
+PetscErrorCode Kinetics::setEnvelope(const Envelope& env)
+{
+    //- An unsteady rarefaction into vacuum converts internal energy into
+    //- directed motion up to u_vac = 2 c0/(gamma-1), so the admissible
+    //- total enthalpy is bounded by
+    //- 2 enthalpyTotalMax/(gamma-1), not by 2 enthalpyTotalMax.
+    //- The factor 2 margin is therefore applied to that physical bound.
+    const Real gm1 = gas.gamma() - 1.0;
+    const Real enthalpyTotalVacuum = (gm1 > 0)
+        ? Real(2.0)*env.enthalpyTotalMax/gm1 : Real(2.0)*env.enthalpyTotalMax;
+    const Real enthalpyTotalBound = std::max
+    (
+        Real(2.0)*env.enthalpyTotalMax, enthalpyTotalVacuum
+    );
+    enthalpyTotalBoundEnv = (enthalpyTotalBound > 0
+                             && std::isfinite(enthalpyTotalBound))
+        ? enthalpyTotalBound : Real(1.0e300);
+    temperatureMaxEnv =
+        (enthalpyTotalBound > 0 && std::isfinite(enthalpyTotalBound))
+        ? enthalpyTotalBound/gas.cp() : Real(1.0e300);
+    uMaxEnv = (enthalpyTotalVacuum > 0
+               && std::isfinite(enthalpyTotalVacuum))
+        ? std::max(Real(1.5)*env.uMax,
+                   std::sqrt(2.0*enthalpyTotalVacuum)) : Real(1.0e300);
+
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode Kinetics::initialize()
+{
+    PetscCall(computeHomogeneousAxes());
+    horizonTimePrev.assign(static_cast<std::size_t>(mesh.nCells), Real(0));
+    nuEta.assign(static_cast<std::size_t>(mesh.nCells), Real(0));
+    prevDt = 0;
+    return PETSC_SUCCESS;
+}
+
+//- Ported from StepDerived::computeHomogeneousAxes.
+PetscErrorCode Kinetics::computeHomogeneousAxes()
+{
+    //- A direction is homogeneous when no interior face (cell-cell or
+    //- processor) separates two cell layers along it.  The count must be
+    //- global: in a one-cell-thick slab a rank may own a single layer, so a
+    //- local bounding-box test flags every direction homogeneous and
+    //- silently empties the wave channel (eta=0).
+    PetscInt local[3] = {0, 0, 0};
+    for (PetscInt f = 0; f < mesh.nFaces; ++f)
+    {
+        if (mesh.faceKind[f] == FaceKind::boundary
+            || mesh.faceKind[f] == FaceKind::unused)
+        {
+            continue;
+        }
+        for (int d = 0; d < 3; ++d)
+        {
+            if (std::fabs(mesh.faceNormal[f][d]) > 0.5) ++local[d];
+        }
+    }
+    PetscInt global[3] = {0, 0, 0};
+    MPI_Allreduce
+    (
+        local, global, 3, MPIU_INT, MPI_SUM, mesh.comm
+    );
+    for (int d = 0; d < 3; ++d)
+    {
+        homogeneous[d] = static_cast<PetscBool>(global[d] == 0);
+    }
+
+    LOG
+    (
+        1, "[wpd] homogeneous directions: x=%d y=%d z=%d",
+        static_cast<int>(homogeneous[0]), static_cast<int>(homogeneous[1]),
+        static_cast<int>(homogeneous[2])
+    );
+    return PETSC_SUCCESS;
+}
+
+PetscBool Kinetics::homogeneousFace(const PetscInt face) const
+{
+    const Vec3& n = mesh.faceNormal[face];
+    for (int d = 0; d < 3; ++d)
+    {
+        if (homogeneous[d] && std::fabs(n[d]) > 0.999) return PETSC_TRUE;
+    }
+    return PETSC_FALSE;
+}
+
+//- Ported from StepDerived::updateStepContext.
+PetscErrorCode Kinetics::updateStepContext
+(
+    const std::vector<Cons>& total,
+    const PetscInt           step,
+    const Real               time
+)
+{
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        const Cons& w = total[c];
+        PetscCheck
+        (
+            finiteConserved(w), mesh.comm, PETSC_ERR_FP,
+            "[solver] updateStepContext: non-finite state at step %d "
+            "time %.6e cell %d centre (%.6e,%.6e,%.6e): "
+            "rho=%.6e rhoU=(%.6e,%.6e,%.6e) rhoE=%.6e",
+            static_cast<int>(step), static_cast<double>(time),
+            static_cast<int>(c),
+            static_cast<double>(mesh.cellCenter[c].x),
+            static_cast<double>(mesh.cellCenter[c].y),
+            static_cast<double>(mesh.cellCenter[c].z),
+            static_cast<double>(w.rho), static_cast<double>(w.rhoU.x),
+            static_cast<double>(w.rhoU.y), static_cast<double>(w.rhoU.z),
+            static_cast<double>(w.rhoE)
+        );
+    }
+
+    LOG
+    (
+        2, "[solver] step context: rhoRef=%.6e",
+        static_cast<double>(refRho)
+    );
+    return PETSC_SUCCESS;
+}
+
+//- Ported from StepDerived::computeKineticContext (cache flag removed: runs
+//- unconditionally on every step).
+PetscErrorCode Kinetics::computeKineticContext
+(
+    KineticFrame&            kf,
+    const std::vector<Cons>& total
+)
+{
+    const Real gammaC = gas.gamma();
+    const Real Rgas   = gas.R;
+    const Real ndof   = static_cast<Real>(gas.nDOF);
+
+    //- Reference acoustic speed of under-resolved cells: it keeps the horizon
+    //- and eta non-zero (A0 > 0) without any density floor.
+    const Real aRef = std::sqrt(gammaC*Rgas*std::max(props.Tref, Real(1)));
+
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        const Cons& w = total[c];
+        CellPrim p;
+        if (w.rho > 0)
+        {
+            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+            p.rho = w.rho;
+            p.U   = w.rhoU/w.rho;
+            p.T   = (eInt > 0) ? 2.0*eInt/(ndof*w.rho*Rgas) : Real(0);
+            //- The primitives below feed CFL, nu, horizon, the relaxation
+            //- target and the source sampling.  A near-vacuum cell can carry
+            //- a noisy T ~ 1/rho; bounding it here prevents a single cell
+            //- from collapsing dt or injecting a high-energy source.  The
+            //- conserved state is not modified.
+            if (p.T > temperatureMaxEnv) ++nClampT;
+            p.T = std::min(p.T, temperatureMaxEnv);
+            const Real um = mag(p.U);
+            if (um > uMaxEnv && um > VSMALL_)
+            {
+                p.U = p.U*(uMaxEnv/um);
+                ++nClampU;
+            }
+            p.a   = std::sqrt(gammaC*Rgas*std::max(p.T, Real(0)));
+        }
+        kf.prim[c] = p;
+
+        const bool live = isResolvable(w);
+        const Vec3 Uc   = live ? p.U : Vec3(0, 0, 0);
+        const Real ac   = live ? p.a : aRef;
+
+        Real rate = 0;
+        const PetscInt nf = mesh.faceCount(c);
+        for (PetscInt k = 0; k < nf; ++k)
+        {
+            const PetscInt fk = mesh.faceAt(c, k);
+            if (homogeneousFace(fk)) continue;
+            rate += (std::fabs(Uc & mesh.outwardNormal(c, fk)) + ac)
+                  *mesh.faceArea[fk];
+        }
+        kf.cellRate[c] = rate;
+    }
+
+    return PETSC_SUCCESS;
+}
+
+//- Ported from StepDerived::updateNu.
+PetscErrorCode Kinetics::updateNu
+(
+    KineticFrame&            kf,
+    const std::vector<Cons>& total
+)
+{
+    const Real muRef = props.muRef;
+    const Real Tref  = props.Tref;
+    const Real omega = props.omega;
+
+    PetscInt nEmpty = 0;
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        if (!mesh.owned(c)) { kf.nu[c] = 0; continue; }
+        const Cons& w = total[c];
+        const Real T = kf.prim[c].T;
+
+        if (!isResolvable(w) || !(T > SMALL_) || !(muRef > 0))
+        {
+            kf.nu[c] = 0;
+            ++nEmpty;
+        }
+        else
+        {
+            const Real mu = muRef*std::pow(T/Tref, omega);
+            kf.nu[c] = w.rho*gas.R*T/mu;
+        }
+
+        PetscCheck
+        (
+            std::isfinite(kf.nu[c]) && kf.nu[c] >= 0, mesh.comm, PETSC_ERR_FP,
+            "non-finite collision frequency at cell %d",
+            static_cast<int>(c)
+        );
+    }
+
+    LOG
+    (
+        2, "[solver] updateNu: EMPTY/T<=0 cells=%d", static_cast<int>(nEmpty)
+    );
+
+    if (debugLevel() >= 2)
+    {
+        Real lo = GREAT_, hi = 0;
+        for (const Real v : kf.nu)
+        {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        LOG(2, "[solver] nu range [%.6e, %.6e]",
+                  static_cast<double>(lo), static_cast<double>(hi));
+    }
+
+    return PETSC_SUCCESS;
+}
+
+//- Ported from StepDerived::computeHorizon.
+PetscErrorCode Kinetics::computeHorizon
+(
+    KineticFrame&            kf,
+    const std::vector<Cons>& total
+)
+{
+    const Real gammaC = gas.gamma();
+    const Real Rgas   = gas.R;
+    const Real aRef   = std::sqrt(gammaC*Rgas*std::max(props.Tref, Real(1)));
+
+    Real etaLo = GREAT_, etaHi = 0;
+    Real horLo = GREAT_, horHi = 0;
+    PetscInt nActive = 0;
+
+    //- updateNu() leaves nu = 0 on ghost cells, but their horizon is still
+    //- needed by the wall diagnostics.  The fallback is applied here, once,
+    //- and nowhere else.
+    const std::size_t n = static_cast<std::size_t>(mesh.nCells);
+    PetscCheck
+    (
+        nuEta.size() == n && kf.cellRate.size() == n,
+        mesh.comm, PETSC_ERR_PLIB,
+        "computeHorizon: scratch not sized (%d/%d vs %d)",
+        static_cast<int>(nuEta.size()), static_cast<int>(kf.cellRate.size()),
+        static_cast<int>(mesh.nCells)
+    );
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        nuEta[static_cast<std::size_t>(c)] =
+            mesh.owned(c) ? kf.nu[c] : nuOfState(total[c]);
+    }
+
+    //- Eq.(50),(60),(81): the single production point of T_c, eta_c and the
+    //- cell weights A0/A1.
+    kf.horizon.update(kf.cellRate, mesh.cellVolume, nuEta, props.CFL_l);
+
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        const CellPrim& p = kf.prim[c];
+        Real speed = 0;
+        if (p.rho > 0)
+        {
+            speed = mag(p.U) + p.a;
+            if (std::isfinite(speed) && speed > VSMALL_) ++nActive;
+        }
+        else
+        {
+            speed = aRef;
+        }
+
+        if (isResolvable(total[c]) && speed > 0)
+        {
+            const int ci = static_cast<int>(c);
+            etaLo = std::min(etaLo, kf.horizon.etaCell(ci));
+            etaHi = std::max(etaHi, kf.horizon.etaCell(ci));
+            horLo = std::min(horLo, kf.horizon.horizonTime(ci));
+            horHi = std::max(horHi, kf.horizon.horizonTime(ci));
+        }
+    }
+
+    if (debugLevel() >= 2)
+    {
+        Real etaMin = etaLo, etaMax = (etaHi > 0) ? etaHi : etaLo;
+        Real horizonTimeMin = horLo;
+        Real horizonTimeMax = (horHi > 0) ? horHi : horLo;
+        if (!(etaLo < GREAT_)) { etaMin = etaMax = 0; }
+        if (!(horLo < GREAT_)) { horizonTimeMin = horizonTimeMax = 0; }
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &etaMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &etaMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &horizonTimeMin, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &horizonTimeMax, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
+
+        LOG
+        (
+            2, "[wpd] horizon Eq.(50),(60): T=[%.6e, %.6e] s "
+            "eta=[%.6e, %.6e] active=%d CFL_l=%.3f",
+            static_cast<double>(horizonTimeMin),
+            static_cast<double>(horizonTimeMax),
+            static_cast<double>(etaMin), static_cast<double>(etaMax),
+            static_cast<int>(nActive), static_cast<double>(props.CFL_l)
+        );
+    }
+    return PETSC_SUCCESS;
+}
+
+//- Ported from Solver::updateTotalState (realizability audit of the state the
+//- kinetic context was built on; a failure is a defect, never repaired).
+PetscErrorCode Kinetics::updateTotalState
+(
+    const std::vector<Cons>& total,
+    const PetscInt           step,
+    const Real               time
+)
+{
+    PetscInt nZero = 0;
+
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        const Cons& w = total[c];
+
+        if (!finiteConserved(w))
+        {
+            std::fprintf
+            (
+                stderr,
+                "[us-fail] rank=%d step=%d cell=%d tag=finite rho=%.9e "
+                "rhoU=(%.9e,%.9e,%.9e) rhoE=%.9e\n",
+                static_cast<int>(PetscGlobalRank), static_cast<int>(step),
+                static_cast<int>(c), static_cast<double>(w.rho),
+                static_cast<double>(w.rhoU.x), static_cast<double>(w.rhoU.y),
+                static_cast<double>(w.rhoU.z), static_cast<double>(w.rhoE)
+            );
+            std::fflush(stderr);
+        }
+        PetscCheck
+        (
+            finiteConserved(w), mesh.comm, PETSC_ERR_FP,
+            "[solver] updateTotalState: non-finite state at step %d cell %d: "
+            "rho=%.6e rhoU=(%.6e,%.6e,%.6e) rhoE=%.6e",
+            static_cast<int>(step), static_cast<int>(c),
+            static_cast<double>(w.rho), static_cast<double>(w.rhoU.x),
+            static_cast<double>(w.rhoU.y), static_cast<double>(w.rhoU.z),
+            static_cast<double>(w.rhoE)
+        );
+        if (!mesh.owned(c)) continue;
+
+        PetscCheck
+        (
+            w.rho >= 0, mesh.comm, PETSC_ERR_FP,
+            "[solver] updateTotalState: negative density at step %d time %.6e "
+            "cell %d centre (%.6e,%.6e,%.6e): rho=%.6e "
+            "rhoU=(%.6e,%.6e,%.6e) rhoE=%.6e",
+            static_cast<int>(step), static_cast<double>(time),
+            static_cast<int>(c),
+            static_cast<double>(mesh.cellCenter[c].x),
+            static_cast<double>(mesh.cellCenter[c].y),
+            static_cast<double>(mesh.cellCenter[c].z),
+            static_cast<double>(w.rho), static_cast<double>(w.rhoU.x),
+            static_cast<double>(w.rhoU.y), static_cast<double>(w.rhoU.z),
+            static_cast<double>(w.rhoE)
+        );
+
+        if (!(w.rho > 0))
+        {
+            //- A strictly empty cell has no primitive temperature to check.
+            //- Positive but non-realizable states are defects, not vacuum.
+            ++nZero;
+            continue;
+        }
+
+        //- Eq.(51) must leave a realizable temperature in every finite
+        //- density cell.  A failure here is a defect of the wave update,
+        //- not a near-vacuum signal, so it is reported instead of repaired.
+        if (!temperatureResolvable(w))
+        {
+            PetscCheck
+            (
+                false, mesh.comm, PETSC_ERR_FP,
+                "[solver] updateTotalState: step %d cell %d is resolvable but "
+                "rho=%.6e rhoE=%.6e eInt=%.6e leaves no resolvable temperature",
+                static_cast<int>(step), static_cast<int>(c),
+                static_cast<double>(w.rho),
+                static_cast<double>(w.rhoE),
+                static_cast<double>(w.rhoE - 0.5*magSqr(w.rhoU)/w.rho)
+            );
+        }
+    }
+
+    PetscInt red = nZero;
+    PetscCallMPI
+    (
+        MPI_Allreduce(MPI_IN_PLACE, &red, 1, MPIU_INT, MPI_SUM, mesh.comm)
+    );
+    if (red > 0)
+    {
+        LOG
+        (
+            2, "[state] step=%d vacuumOrZeroRho=%d",
+            static_cast<int>(step), static_cast<int>(red)
+        );
+    }
+
+    return PETSC_SUCCESS;
+}
+
+//- Ported from Solver::computeDeltaT's context block: validate, then build
+//- the kinetic context of THIS state, then nu, then the horizon, then the
+//- realizability audit.
+PetscErrorCode Kinetics::build
+(
+    KineticFrame&            kf,
+    const std::vector<Cons>& total,
+    const PetscInt           step,
+    const Real               time
+)
+{
+    PetscCall(updateStepContext(total, step, time));
+    //- The cell-level wave share A0 = 1 - exp(-eta) used by the envelope
+    //- check must belong to the state being checked.  Build primitives,
+    //- nu and eta/A0 on the current total state BEFORE the admissibility
+    //- test, so the test cannot run on the previous step's A0.
+    PetscCall(computeKineticContext(kf, total));
+    PetscCall(updateNu(kf, total));
+    PetscCall(computeHorizon(kf, total));
+    PetscCall(updateTotalState(total, step, time));
+    return PETSC_SUCCESS;
+}
+
+//- Ported from StepDerived::computeParcelResolution.
+PetscErrorCode Kinetics::computeParcelResolution
+(
+    StepWorkspace&           ws,
+    const KineticFrame&      kf,
+    const std::vector<Cons>& total
+)
+{
+    const PetscInt nRef = props.refParcelsPerCell;
+
+    Real mMin = GREAT_, mMax = 0, nMin = GREAT_, nMax = 0, nSum = 0;
+    PetscInt nOwned = 0;
+
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        ws.parcelMassCell[c] = total[c].rho
+                              *mesh.cellVolume[c]/static_cast<Real>(nRef);
+
+        //- Parcel-count cap of the reweighting pass: a memory bound only, the
+        //- mass itself is carried by the parcels (P is not re-anchored).
+        //- The particle share beta_c = exp(-eta_c) is produced by the horizon.
+        ws.parcelCountTarget[c] =
+            kf.horizon.betaCell(static_cast<int>(c))
+            *static_cast<Real>(nRef);
+
+        //- Hard bound P <= U for the particle-mass projection.  P is defined
+        //- by the particle equation, not by an e^{-eta} share of U, so no
+        //- e^{-eta} anchor is imposed here.
+        ws.parcelMassTarget[c] = total[c].rho*mesh.cellVolume[c];
+
+        if (!mesh.owned(c) || !(total[c].rho > 0)) continue;
+        mMin = std::min(mMin, ws.parcelMassCell[c]);
+        mMax = std::max(mMax, ws.parcelMassCell[c]);
+        nMin = std::min(nMin, ws.parcelCountTarget[c]);
+        nMax = std::max(nMax, ws.parcelCountTarget[c]);
+        nSum += ws.parcelCountTarget[c];
+        ++nOwned;
+    }
+
+    PetscCheck
+    (
+        mMax > 0 && std::isfinite(mMax) && mMin > 0,
+        mesh.comm, PETSC_ERR_FP,
+        "computeParcelResolution: invalid per-cell parcel mass "
+        "min=%.6e max=%.6e",
+        static_cast<double>(mMin), static_cast<double>(mMax)
+    );
+
+    if (debugLevel() >= 2)
+    {
+        Real g[4] = {mMin, mMax, nMin, nMax};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, g, 2, MPIU_REAL, MPI_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, g + 2, 2, MPIU_REAL, MPI_MAX, mesh.comm
+        ));
+        Real sum[2] = {nSum, static_cast<Real>(nOwned)};
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, sum, 2, MPIU_REAL, MPI_SUM, mesh.comm
+        ));
+
+        LOG
+        (
+            2, "[particles] resolution N_r=%d/cell: "
+            "live target min=%.2f mean=%.2f max=%.2f, m_p in [%.3e, %.3e] kg",
+            static_cast<int>(nRef),
+            static_cast<double>(g[2]),
+            static_cast<double>(sum[0]/std::max(sum[1], Real(1))),
+            static_cast<double>(g[3]),
+            static_cast<double>(g[0]), static_cast<double>(g[1])
+        );
+    }
+    return PETSC_SUCCESS;
+}
+
+//- Ported from Solver::updateSourceFactor (Eq.(66)).
+PetscErrorCode Kinetics::updateSourceFactor
+(
+    StepWorkspace&           ws,
+    const KineticFrame&      kf,
+    const std::vector<Cons>& total,
+    Reconstruction&          recon,
+    const Real               dt
+)
+{
+    const PetscInt nc = mesh.nCells;
+
+    Real aLo = GREAT_, aHi = -GREAT_;
+    PetscInt nLive = 0;
+    for (PetscInt c = 0; c < nc; ++c)
+    {
+        Real alpha = 0;
+        const Real horizonTime = kf.horizon.horizonTime(c);
+
+        if (mesh.owned(c) && isResolvable(total[c])
+            && horizonTime > VSMALL_)
+        {
+            const Vec3 u = kf.prim[c].U;
+            const Real um = mag(u);
+            const Real horizonTimeRate = (prevDt > VSMALL_)
+                ? (horizonTime - horizonTimePrev[c])/prevDt
+                : Real(0);
+            const Real advect = (um > VSMALL_)
+                ? recon.directionalSlope
+                  (
+                      kf.horizon.horizonTimeField(), c, u/um
+                  )*um : Real(0);
+            Real a = 1.0 - horizonTimeRate - advect;
+            if (!(a > 0) || !std::isfinite(a)) a = 0;
+            alpha = a;
+            //- grad T_i from the same limited slopes (Eq.64), one direction
+            //- per active coordinate.
+            const std::vector<Real>& horizonField =
+                kf.horizon.horizonTimeField();
+            Vec3 horizonTimeGrad(0, 0, 0);
+            horizonTimeGrad.x =
+                recon.directionalSlope(horizonField, c, Vec3(1, 0, 0));
+            if (mesh.dim > 1)
+            {
+                horizonTimeGrad.y =
+                    recon.directionalSlope(horizonField, c, Vec3(0, 1, 0));
+            }
+            if (mesh.dim > 2)
+            {
+                horizonTimeGrad.z =
+                    recon.directionalSlope(horizonField, c, Vec3(0, 0, 1));
+            }
+            ws.horizonTimeGrad[c] = horizonTimeGrad;
+            ws.horizonTimeRate[c] = horizonTimeRate;
+            ++nLive;
+        }
+        else
+        {
+            ws.horizonTimeGrad[c] = Vec3(0, 0, 0);
+            ws.horizonTimeRate[c] = 0;
+        }
+        ws.alphaSrc[c] = alpha;
+        aLo = std::min(aLo, alpha);
+        aHi = std::max(aHi, alpha);
+        horizonTimePrev[c] = horizonTime;
+    }
+    prevDt = dt;
+
+    if (debugLevel() >= 2)
+    {
+        if (!(aLo < GREAT_)) { aLo = aHi = 0; }
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &aLo, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &aHi, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
+
+        LOG
+        (
+            2, "[wpd] particle source alpha Eq.(66): range [%.6e, %.6e] "
+            "live cells=%d", static_cast<double>(aLo), static_cast<double>(aHi),
+            static_cast<int>(nLive)
+        );
+    }
+    return PETSC_SUCCESS;
+}
+
+//- Ported from Solver::computeRelaxationTarget (Eq.(4)).
+PetscErrorCode Kinetics::computeRelaxationTarget
+(
+    StepWorkspace&           ws,
+    const KineticFrame&      kf,
+    const std::vector<Cons>& total,
+    ParticlePopulation&      pop,
+    Reconstruction&          recon
+)
+{
+    const PetscInt nc = mesh.nCells;
+    const Real cp = gas.cp();
+    const Real Pr = std::max(gas.Pr, SMALL_);
+
+    std::vector<Vec3> qP;//- heat flux from particle, Eq.(6)
+    PetscCall(particleHeatFlux(pop, mesh, total, qP));
+
+    PetscInt nWithQ = 0;
+    Real qLo = GREAT_, qHi = 0;
+    for (PetscInt c = 0; c < nc; ++c)
+    {
+        ws.cgrad[c] = recon.cellGradient(c);
+
+        RelaxTarget t = makeRelaxTarget
+        (
+            kf.prim[c].rho, kf.prim[c].U, kf.prim[c].T,
+            gas, Vec3(0, 0, 0)
+        );
+        if (t.valid() && mesh.owned(c) && kf.nu[c] > VSMALL_)
+        {
+            const Real mu = t.p()/kf.nu[c];
+            const Real kappa = cp*mu/Pr;
+            const Vec3 qNS = -(kappa)*ws.cgrad[c].T;
+
+            t.q = kf.horizon.A1Cell(static_cast<int>(c))*qNS + qP[c];
+
+            const Real qm = mag(t.q);
+            if (std::isfinite(qm) && qm > VSMALL_)
+            {
+                ++nWithQ;
+                qLo = std::min(qLo, qm);
+                qHi = std::max(qHi, qm);
+            }
+            else
+            {
+                t.q = Vec3(0, 0, 0);
+            }
+        }
+        ws.target[c] = t;
+    }
+
+    if (debugLevel() >= 2)
+    {
+        if (!(qLo < GREAT_)) qLo = qHi = 0;
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &qLo, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+        ));
+        PetscCallMPI(MPI_Allreduce
+        (
+            MPI_IN_PLACE, &qHi, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+        ));
+        PetscInt nQGlobal = 0;
+        PetscCallMPI(MPI_Allreduce
+        (
+            &nWithQ, &nQGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
+        ));
+
+        LOG
+        (
+            2, "[wpd] relaxation target G Eq.(4): cells with q=%d, "
+            "|q| range [%.3e, %.3e], Pr=%.3f",
+            static_cast<int>(nQGlobal), static_cast<double>(qLo),
+            static_cast<double>(qHi), static_cast<double>(gas.Pr)
+        );
+    }
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode Kinetics::prepare
+(
+    StepWorkspace&      ws,
+    const KineticFrame& kf,
+    RunState&           st,
+    ParticlePopulation& pop,
+    Reconstruction&     recon,
+    const Real          dt
+)
+{
+    PetscCall(computeParcelResolution(ws, kf, st.total));
+
+    //- Eq.(64): the van Leer face increments and the tangential slopes that
+    //- feed the NS part of the wave flux.
+    PetscCall
+    (
+        recon.update
+        (
+            st.total, &kf.horizon.etaCellField(), &kf.nu,
+            &kf.horizon.horizonTimeField(), &kf.horizon.a0CellField()
+        )
+    );
+
+    //- Eq.(66): alpha_i = max(0, 1 - D_t T_i) for the source state.
+    PetscCall(updateSourceFactor(ws, kf, st.total, recon, dt));
+
+    //- Eq.(4): the single relaxation target G (rho, U, T, q) of every cell.
+    PetscCall(computeRelaxationTarget(ws, kf, st.total, pop, recon));
+
+    return PETSC_SUCCESS;
+}
+
+//- Ported from StepDerived::nuOfState (Eq.(62)).
+Real Kinetics::nuOfState(const Cons& w) const
+{
+    const Real rho = w.rho;
+    if (!(rho > 0)) return Real(0);
+    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/rho;
+    if (!(eInt > 0)) return Real(0);
+    const Real T = 2.0*eInt/(static_cast<Real>(gas.nDOF)*rho*gas.R);
+    if (!(T > 0)) return Real(0);
+    const Real mu = props.muRef*std::pow(T/props.Tref, props.omega);
+    if (!(mu > VSMALL_)) return Real(0);
+    const Real p = rho*gas.R*T;
+    return p/mu;
+}
+
+}

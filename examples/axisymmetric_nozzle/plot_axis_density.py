@@ -4,9 +4,15 @@ The REF/n-n0.txt second column IS the linear n/n0; the "log(y)" header is
 the extractor's mislabel and must NOT be decoded with 10**(y-1) (that would
 double-log the curve and inflate the x/dp > 3 tail from 0.052 to 0.113).
 
-Read:  output_ax25/nf_h8_16_100_ax25_025391_mean.h5, REF/n-n0.txt
+Axis data come from the raw solver h5 (time-averaged mean field) read
+through wpd_io.paraview_line, which reproduces the ParaView plot-over-line
+pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
+y=z=0 ray) - the exact pipeline the reference figures use.
+
+Read:  output/<stem>_mean.h5 (latest), REF/n-n0.txt
 Write: figures/bykov_axis_profiles_ax25_density.png
 """
+import glob
 import os
 import sys
 
@@ -23,28 +29,12 @@ import wpd_io  # noqa: E402
 DP = 1.0e-3
 RHO0 = 0.104011046284
 
-#- read: mean fields and the reference n/n0 table (linear values as-is)
-d = wpd_io.load_fields(os.path.join(HERE,
-    "output_ax25/nf_h8_16_100_ax25_025391_mean.h5"))
+#- read: the latest time-averaged mean field and the reference n/n0 table
+MEAN = sorted(glob.glob(os.path.join(HERE, "output", "*_mean.h5")))[-1]
 ref = np.loadtxt(os.path.join(HERE, "REF/n-n0.txt"), skiprows=1)
-
-#- process: near-axis area-weighted average along the first radial cell row
-x = d["x"] / DP
-r = np.hypot(d["y"], d["z"]) / DP
-xs, ns = [], []
-for x0 in np.arange(-2.0, 7.5001, 0.05):
-    sel = np.abs(x - x0) <= 0.025
-    if not np.any(sel):
-        continue
-    sel = sel & (r <= 1.05 * r[sel].min())
-    if not np.any(sel):
-        continue
-    wt = r[sel]
-    ws = wt.sum()
-    xs.append(x0)
-    ns.append(np.sum(wt * d["rho"][sel]) / ws / RHO0)
-xs = np.asarray(xs)
-ns = np.asarray(ns)
+line = wpd_io.paraview_line(MEAN, -2.0e-3, 7.5e-3, y=0.0, n=1001)
+xs = line["x"] / DP
+ns = line["rho"] / RHO0
 
 #- plot
 fig, ax = plt.subplots(figsize=(8, 8))

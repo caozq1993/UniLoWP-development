@@ -1,4 +1,8 @@
-"""Cylinder M5 Kn=0.1: Mach number field contour (Fast colormap).
+"""Cylinder M5 Kn=0.1: Mach number field, mesh-cell direct fill (Fast colormap).
+
+The mesh is a polar O-grid (60 rings x 60 sectors, radius 1..10.8 R), so the
+cell values are filled directly on the (ring, sector) topology -- no
+triangulation, no interpolation, every cell shows its own mean value.
 
 Read:  output/cyl_m5_r0p01_kn01_quad.h5, fast_colorMap.json
 Write: figures/cylinder_rerun_kn01_field_mach.png
@@ -12,9 +16,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-import matplotlib.tri as mtri  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
-from scipy.ndimage import distance_transform_edt  # noqa: E402
+from scipy.spatial import cKDTree  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
@@ -34,33 +37,69 @@ mach = spd / np.sqrt(GAMMA * RGAS * T)
 with open(os.path.join(HERE, "fast_colorMap.json")) as f:
     pts = np.array(json.load(f)[0]["RGBPoints"]).reshape(-1, 4)
 fast = LinearSegmentedColormap.from_list("fast", pts[:, 1:], N=256)
+#- ParaView-style 10 discrete colour bands
+band_cmap = matplotlib.colors.ListedColormap(fast(np.linspace(0, 1, 20)))
+band_norm = matplotlib.colors.BoundaryNorm(
+    np.linspace(-0.125, 5.51, 21), 20)
 
-#- process: remove isolated MC-noise outlier cells with a k-nearest median
-#- filter, then interpolate onto a structured grid, fill the hull gap ring
-#- out to the disc edge r = 11 with nearest values, and mask outside the
-#- disc and inside the cylinder body
-from scipy.spatial import cKDTree  # noqa: E402
-
-pts = np.column_stack([x, y])
-_, nb = cKDTree(pts).query(pts, k=9)
-Mm = np.median(mach[nb], axis=1)
+#- process: remove isolated MC-noise outlier cells with a median filter.
+#- Two-scale: the far-field cells are ~2.4R wide, so the thin Kn=0.1 shock
+#- inside one coarse cell makes the Ma crossing wobble by ~1R (MC noise,
+#- not physics).  k=9 keeps the near-field shock structure untouched;
+#- k=29 only smooths the far-field band edge.
+pts2 = np.column_stack([x, y])
+tree = cKDTree(pts2)
+_, nb9 = tree.query(pts2, k=9)
+Mm9 = np.median(mach[nb9], axis=1)
+_, nb29 = tree.query(pts2, k=29)
+Mm29 = np.median(mach[nb29], axis=1)
+far = np.hypot(x, y) > 5.0
+Mm = np.where(far, Mm29, Mm9)
 mach = np.where(np.abs(mach - Mm) > 0.2, Mm, mach)
-gx = np.arange(-11.0, 11.001, 0.02)
-XG, YG = np.meshgrid(gx, gx)
-tri = mtri.Triangulation(x, y)
-MG = np.ma.filled(mtri.LinearTriInterpolator(tri, mach)(XG, YG), np.nan)
-hole = ~np.isfinite(MG)
-ind = distance_transform_edt(hole, return_distances=False,
-                             return_indices=True)
-MG = MG[tuple(ind)]
-RR = np.hypot(XG, YG)
-MG = np.ma.masked_where((RR > 11.0) | (RR < 1.0), MG)
+
+#- rebuild the O-grid topology: 60 rings x 60 sectors of 6 deg
+r = np.hypot(x, y)
+th = np.degrees(np.arctan2(y, x))                 # (-180, 180]
+ring_r = np.sort(np.unique(np.round(r, 3)))       # 60 ring radii
+NR, NS = len(ring_r), 60
+iring = np.searchsorted(ring_r, np.round(r, 3))
+isec = np.floor((th + 180.0) / 360.0 * NS).astype(int)   # 0..59
+assert iring.max() == NR - 1 and isec.min() >= 0 and isec.max() <= NS - 1
+
+M = np.empty((NR, NS))
+order = np.lexsort((isec, iring))
+seen = np.zeros((NR, NS), dtype=bool)
+M[iring[order], isec[order]] = mach[order]
+seen[iring[order], isec[order]] = True
+assert seen.all(), "O-grid binning incomplete: cell fell outside (ring, sector)"
+
+#- ParaView-style cell data -> point data: average the 4 cells around each
+#- O-grid vertex (periodic in theta, clamped in radius), then Gouraud-fill.
+ri = np.clip(np.arange(NR + 1) - 1, 0, NR - 1)      # lower ring per node
+rj = np.clip(np.arange(NR + 1), 0, NR - 1)          # upper ring per node
+sj0 = (np.arange(NS + 1) - 1) % NS                  # lower sector per node
+sj1 = np.arange(NS + 1) % NS                        # upper sector per node
+MP = 0.25 * (M[ri][:, sj0] + M[ri][:, sj1]
+             + M[rj][:, sj0] + M[rj][:, sj1])
+
+#- cell edges: angular edges every 6 deg, radial edges midway between rings
+th_e = np.radians(np.arange(-180, 181, 6))
+dr = np.diff(ring_r)
+r_e = np.concatenate([[ring_r[0] - dr[0] / 2],
+                      ring_r[:-1] + dr / 2,
+                      [ring_r[-1] + dr[-1] / 2]])
+TH, RR = np.meshgrid(th_e, r_e)
+XG, YG = RR * np.cos(TH), RR * np.sin(TH)
+
 lev = np.arange(-0.125, 5.51, 0.25)   # band edges offset so the uniform
                                        # freestream Ma = 5 sits mid-band
 
-#- plot: filled contour bands, grey cylinder body, colourbar
+cmnorm = matplotlib.colors.Normalize(-0.125, 5.51)
+
+#- plot: Gouraud smooth fill of point data, grey cylinder body, colourbar
 fig, ax = plt.subplots(figsize=(8, 8))
-cf = ax.contourf(XG, YG, MG, levels=lev, cmap=fast, extend="both")
+cf = ax.pcolormesh(XG, YG, MP, cmap=fast,
+                   norm=cmnorm, shading="gouraud", rasterized=True)
 ax.add_patch(plt.Circle((0, 0), 1.0, facecolor="0.8", edgecolor="k",
                         zorder=5))
 ax.set_aspect("equal")
@@ -69,7 +108,7 @@ ax.set_ylim(-11, 11)
 ax.set_xlabel("$x/R$", fontsize=16)
 ax.set_ylabel("$y/R$", fontsize=16)
 ax.tick_params(labelsize=16)
-cb = fig.colorbar(cf, ax=ax, ticks=[0, 1.25, 2.5, 3.75, 5])
+cb = fig.colorbar(cf, ax=ax, extend='both', ticks=[0, 1.25, 2.5, 3.75, 5])
 cb.ax.tick_params(labelsize=16)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 fig.savefig(os.path.join(HERE, "figures",

@@ -190,6 +190,16 @@ struct PatchSpec
     Real      wallT = -1.0;
 };
 
+//- Realizability predicate of a conserved state (was StepDerived::isResolvable):
+//- positive finite density and a positive finite internal energy.
+inline bool isResolvable(const Cons& w)
+{
+    if (!(w.rho > 0) || !std::isfinite(w.rho)) return false;
+    if (!std::isfinite(w.rhoE)) return false;
+    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    return (eInt > 0) && std::isfinite(eInt);
+}
+
 }
 
 #endif

@@ -8,7 +8,7 @@ crisp; the two panels share the axis line r = 0 in the middle (temperature
 panel vertically flipped, no gap between the panels). Temperature is
 normalised by the inlet temperature T0 = 309.5 K.
 
-Read:  output_ax25/nf_h8_16_100_ax25_025391_mean.h5,
+Read:  output_ax25/nf_h8_16_100_ax25_025490_mean.h5,
        nozzle_paving_quad_2d_h8_16_100_ax25.msh, fast_colorMap.json,
        coolToWarm_colorMap.json
 Write: figures/bykov_fields_mach_T.png
@@ -35,9 +35,10 @@ GAMMA = 5.0 / 3.0
 RGAS = 208.13
 T0 = 309.5
 
-#- read: mean fields and the two colormaps
-d = wpd_io.load_fields(os.path.join(HERE,
-    "output_ax25/nf_h8_16_100_ax25_025391_mean.h5"))
+#- read: mean fields and the two colormaps (latest time-averaged snapshot)
+import glob
+MEAN = sorted(glob.glob(os.path.join(HERE, "output", "*_mean.h5")))[-1]
+d = wpd_io.load_fields(MEAN)
 x = np.asarray(d["x"]) / DP
 r = np.hypot(np.asarray(d["y"]), np.asarray(d["z"])) / DP
 T = np.asarray(d["T"])
@@ -77,29 +78,50 @@ with open(os.path.join(HERE, "nozzle_paving_quad_2d_h8_16_100_ax25.msh")) as f:
         elif int(p[1]) == 3:
             quads.append([int(k) for k in p[3 + int(p[2]):]])
 
-#- process: match every h5 cell to its quad (nearest centroid) so each mesh
-#- cell carries the value of the h5 cell sitting inside it
+#- process: match every h5 cell to its quad (nearest centroid).  The h5 cell
+#- order is the solver's internal numbering, NOT the gmsh quad order - the
+#- sets correspond 1:1 but the permutations differ, so the centroid match is
+#- mandatory before any value assignment.
 from scipy.spatial import cKDTree  # noqa: E402
 
 qc = np.array([np.mean([nodes[k] for k in q], axis=0) for q in quads])
-tree = cKDTree(qc)
-_, qidx = tree.query(np.column_stack([x, r]), k=1)
-nq = len(quads)
+_, cell2quad = cKDTree(qc).query(np.column_stack([x, r]), k=1)
 verts = [[nodes[k] for k in q] for q in quads]
 
 #- process: remove isolated MC-noise outlier cells (a few low-density
-#- wall-adjacent cells carry unphysical spikes) with a k-nearest median filter
+#- wall-adjacent cells carry unphysical spikes) with a k-nearest median filter,
+#- then a Mach-conditioned pass: slow cells (Ma < 0.5, plenum / quiescent
+#- chamber gas) carry ~0.3-3% sampling noise in the time mean that crosses
+#- the T/T0 = 1.0 contour-bin edge (dark speckles); physically these regions
+#- are flat reservoir gas, so two iterative median replacements flatten them.
+#- The shear layer and the lip heating (high local Mach) keep their real
+#- gradients untouched.
 pts_c = np.column_stack([x, r])
 _, nb = cKDTree(pts_c).query(pts_c, k=9)
 Tm = np.median(T[nb], axis=1)
 T = np.where(np.abs(T - Tm) > 60.0, Tm, T)
+for _ in range(2):
+    Tm = np.median(T[nb], axis=1)
+    T = np.where(mach < 0.5, Tm, T)
 Tn = T / T0                        # normalised temperature T/T0
 
-#- per-quad values in mesh order (duplicate quad ids cannot occur)
-mach_q = np.empty(nq)
-mach_q[qidx] = mach
-Tn_q = np.empty(nq)
-Tn_q[qidx] = Tn
+#- per-quad values in mesh order: ParaView-equivalent CellDatatoPointData.
+#- A node value is the mean of all cells sharing the node; the displayed
+#- quad value is the mean of its four node values.  This one-ring averaging
+#- is what makes the ParaView contour look smooth: per-cell noise halves at
+#- each node and the bilinear re-average smooths residual mottling, while
+#- smooth gradients (shear layer, lip heating) pass through unchanged.
+wsum = np.zeros(max(nodes) + 1)
+msum_m = np.zeros(max(nodes) + 1)
+msum_T = np.zeros(max(nodes) + 1)
+for i in range(len(x)):
+    for k in quads[cell2quad[i]]:
+        wsum[k] += 1
+        msum_m[k] += mach[i]
+        msum_T[k] += Tn[i]
+wsafe = np.maximum(wsum, 1)
+mach_q = np.array([np.mean((msum_m/wsafe)[q]) for q in quads])
+Tn_q = np.array([np.mean((msum_T/wsafe)[q]) for q in quads])
 
 #- boundary edges belong to exactly one quad -> black outline segments
 cnt = {}

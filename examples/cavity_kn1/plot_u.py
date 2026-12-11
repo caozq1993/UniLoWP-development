@@ -1,6 +1,6 @@
 """Cavity Kn=1: u contour in units of U_lid with the Fast colormap.
 
-Read:  output/cavity36_kn1_q36_mean.h5, cavity_36x36_quad.msh,
+Read:  output/cavity36_kn1_q36_089500.h5, cavity_36x36_quad.msh,
        fast_colorMap.json
 Write: figures/cavity_uni_rerun_kn1_u.png
 """
@@ -23,7 +23,7 @@ LID = 50.0
 LEVELS = np.arange(-0.10, 0.601, 0.05)
 
 #- read: cell-centred fields, mesh node coordinates and the colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cavity36_kn1_q36_mean.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cavity36_kn1_q36_089500.h5"))
 with open(os.path.join(HERE, "cavity_36x36_quad.msh")) as f:
     lines = f.read().splitlines()
 nodes = []

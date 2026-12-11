@@ -27,7 +27,12 @@ SRC     := $(shell find src -name '*.C' | sort)
 OBJ     := $(SRC:src/%.C=build/%.o)
 
 ASAN_FLAGS  := -O1 -g -std=c++17 -Wall -Wextra -MMD -MP -Isrc \
+               $(shell pkg-config --cflags $(PETSC_PC)) \
+               $(shell pkg-config --cflags hdf5-openmpi) \
                -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_LDLIBS := $(shell pkg-config --libs $(PETSC_PC)) \
+               $(shell pkg-config --libs hdf5-openmpi) \
+               -fsanitize=address,undefined -Wl,-rpath,$(PETSC_RPATH)
 ASAN_OBJ    := $(SRC:src/%.C=build/asan/%.o)
 
 .PHONY: all clean asan
@@ -45,13 +50,13 @@ build/%.o: src/%.C
 -include $(OBJ:.o=.d)
 
 unilowp_asan: $(ASAN_OBJ)
-	$(CXX) $(ASAN_OBJ) -o $@ $(LDLIBS) -fsanitize=address,undefined
+	$(CXX) $(ASAN_OBJ) -o $@ $(ASAN_LDLIBS)
 
 asan: unilowp_asan
 
 build/asan/%.o: src/%.C
 	@mkdir -p $(dir $@)
-	$(CXX) $(ASAN_FLAGS) $(shell pkg-config --cflags $(PETSC_PC)) -c $< -o $@
+	$(CXX) $(ASAN_FLAGS) -c $< -o $@
 
 -include $(ASAN_OBJ:.o=.d)
 

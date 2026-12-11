@@ -1,8 +1,8 @@
 #include "numerics/wallSolve.H"
 
-#include "physics/flux.H"
-#include "physics/kineticModel.H"
-#include "physics/reconstruction.H"
+#include "numerics/flux.H"
+#include "numerics/kineticModel.H"
+#include "numerics/reconstruction.H"
 #include "numerics/faceState.H"
 
 #include <algorithm>
@@ -72,8 +72,9 @@ WallSolve::WallSolve
     const GasModel&       gasIn,
     const BcSet&          bcsIn,
     const Reconstruction& reconIn,
-    const StepDerived&    derivedIn,
-    const ConservedState& stateIn
+    const RunState&       stIn,
+    StepWorkspace&        wsIn,
+    BoundaryRuntime&      brIn
 )
 :
     mesh(meshIn),
@@ -81,8 +82,12 @@ WallSolve::WallSolve
     gas(gasIn),
     bcs(bcsIn),
     recon(reconIn),
-    derived(derivedIn),
-    state(stateIn)
+    total(stIn.total),
+    particleBook(wsIn.particleMoments),
+    cgrad(wsIn.cgrad),
+    nu(wsIn.kinetic.nu),
+    horizon(wsIn.kinetic.horizon),
+    boundary(brIn)
 {}
 
 
@@ -141,6 +146,7 @@ PetscErrorCode WallSolve::solve
 
     GhostOut go;
     bc.ghost(gi, go);
+    if (go.solvedTw > 0) boundary.setTwSolved(pk, go.solvedTw);
     out.ghost = go.state;
     out.bcIsWall = static_cast<PetscBool>(go.isWall);
 
@@ -151,21 +157,22 @@ PetscErrorCode WallSolve::solve
     {
         out.rhoGhost = primR.rho;
         out.Tghost   = primR.T;
+        out.Ughost   = delocalise(primR.U, e, nd);   //- global frame
 
         Prim pP;
-        consToPrim(state.particle[o], gas, pP);
+        consToPrim(particleBook[o], gas, pP);
         const Vec3 nW = e[0];
         const Vec3 dUdn
         (
-            derived.cgrad[o].u0 & nW,
-            derived.cgrad[o].u1 & nW,
-            derived.cgrad[o].u2 & nW
+            cgrad[o].u0 & nW,
+            cgrad[o].u1 & nW,
+            cgrad[o].u2 & nW
         );
-        const Real dTdn = derived.cgrad[o].T & nW;
+        const Real dTdn = cgrad[o].T & nW;
         //- Adiabatic walls carry the temperature the ghost solved for.
         const Real Tw = (mp.kind == PatchKind::isothermalWall)
             ? ((mp.wallT > 0) ? mp.wallT : props.wallT)
-            : ((mp.TwSolved > 0) ? mp.TwSolved : primR.T);
+            : ((boundary.twSolved(pk) > 0) ? boundary.twSolved(pk) : primR.T);
         Vec3 dm(0, 0, 0);
         Real de = 0;
         //- Same normal span as the A1 group: the parcel mean is a
@@ -208,8 +215,8 @@ PetscErrorCode WallSolve::characteristicWaveFlux
     const PetscInt nd = mesh.dim;
     const Real R  = gas.R;
     const Real Tw = (mp.wallT > 0) ? mp.wallT : props.wallT;
-    const Real nu = derived.nu[o];
-    const Real Th = derived.horizon.horizonTime(o);
+    const Real nu = this->nu[o];
+    const Real Th = horizon.horizonTime(o);
     if (!(Tw > 0) || !std::isfinite(Tw)
         || !(nu > 0) || !std::isfinite(nu)
         || !(Th > 0) || !std::isfinite(Th))
@@ -256,7 +263,7 @@ PetscErrorCode WallSolve::characteristicWaveFlux
     else
     {
         Prim pc;
-        consToPrim(state.total[o], gas, pc);
+        consToPrim(total[o], gas, pc);
         Tgas = pc.T;
         Ug   = pc.U;
     }
@@ -327,7 +334,7 @@ PetscErrorCode WallSolve::characteristicWaveFlux
                        Real& G) -> bool
     {
         Prim p;
-        consToPrim(state.total[c], gas, p);
+        consToPrim(total[c], gas, p);
         if (!(p.rho > 0) || !(p.T > 0)
             || !std::isfinite(p.rho) || !std::isfinite(p.T))
         {
@@ -361,7 +368,7 @@ PetscErrorCode WallSolve::characteristicWaveFlux
     //- exhausts the step cap is completed by holding its last sampled target
     //- (counted in rayFallback); unusable samples are counted in rayInvalid.
     //- This is the spatial K0 integral of the equilibrium target, with G_t = 0
-    //- on the rays.  WaveChannel::computeFlux adds the wall time-derivative
+    //- on the rays.  WaveOperator::computeFlux adds the wall time-derivative
     //- moment and the Shakhov heat-flux correction separately; K1 of
     //- segmentK0K1 is therefore not part of this spatial integral.
     constexpr PetscInt maxSteps = 200;

@@ -3,12 +3,13 @@
 
 #include <petsc.h>
 
-#include "physics/boundary.H"
+#include "numerics/boundaryClosure.H"
 #include "config/gasModel.H"
-#include "mesh/mesh.H"
-#include "config/properties.H"
-#include "state/conservedState.H"
-#include "state/stepDerived.H"
+#include "infra/mesh.H"
+#include "config/caseConfig.H"
+#include "state/runState.H"
+#include "step/stepWorkspace.H"
+#include "state/boundaryRuntime.H"
 
 namespace wpd
 {
@@ -21,6 +22,7 @@ struct WallFace
     Cons  ghost;                        //- imposed ghost state (sanitised)
     Real  rhoGhost = 0;                 //- recorded only on wall faces
     Real  Tghost   = 0;
+    Vec3  Ughost   = Vec3(0, 0, 0);     //- wall ghost velocity (slip), GLOBAL
     Real  dn       = 0;                 //- |(x_c - x_f).n| span of d/dn
     PetscBool bcIsWall = PETSC_FALSE;   //- the BC solved a wall state
     PetscBool isWall   = PETSC_FALSE;   //- isothermalWall / adiabaticWall
@@ -51,8 +53,9 @@ public:
         const GasModel&       gasIn,
         const BcSet&          bcsIn,
         const Reconstruction& reconIn,
-        const StepDerived&    derivedIn,
-        const ConservedState& stateIn
+        const RunState&       stIn,
+        StepWorkspace&        wsIn,
+        BoundaryRuntime&      brIn
     );
 
     //- `face` is a boundary face of an owned cell; `primL` is the interior
@@ -81,13 +84,20 @@ public:
 
 private:
 
-    const Mesh&           mesh;
-    const Props&          props;
-    const GasModel&       gas;
-    const BcSet&          bcs;
-    const Reconstruction& recon;
-    const StepDerived&    derived;
-    const ConservedState& state;
+    const Mesh&                  mesh;
+    const Props&                 props;
+    const GasModel&              gas;
+    const BcSet&                 bcs;
+    const Reconstruction&        recon;
+    //- Owned conserved book U and the particle moments U_P of this step.
+    const std::vector<Cons>&     total;
+    const std::vector<Cons>&     particleBook;
+    //- Frozen per-step arrays of StepWorkspace.
+    const std::vector<CellGrad>& cgrad;
+    const std::vector<Real>&     nu;
+    const KineticHorizon&        horizon;
+    //- Per-step mutable boundary state (the solved wall temperatures).
+    BoundaryRuntime&             boundary;
 };
 
 }

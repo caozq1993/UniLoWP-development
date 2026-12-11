@@ -1,8 +1,14 @@
 """Nozzle: near-axis Mach profile vs the digitised Bykov 2023 DSMC data.
 
-Read:  output_ax25/nf_h8_16_100_ax25_025391_mean.h5, REF/Ma.txt
+Axis data come from the raw solver h5 (time-averaged mean field) read
+through wpd_io.paraview_line, which reproduces the ParaView plot-over-line
+pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
+y=z=0 ray) - the exact pipeline the reference figures use.
+
+Read:  output/<stem>_mean.h5 (latest), REF/Ma.txt
 Write: figures/bykov_axis_profiles_ax25_mach.png
 """
+import glob
 import os
 import sys
 
@@ -20,35 +26,13 @@ DP = 1.0e-3
 GAMMA = 5.0 / 3.0
 RGAS = 208.13
 
-#- read: mean fields and the reference Mach table
-d = wpd_io.load_fields(os.path.join(HERE,
-    "output_ax25/nf_h8_16_100_ax25_025391_mean.h5"))
+#- read: the latest time-averaged mean field and the reference Mach table
+MEAN = sorted(glob.glob(os.path.join(HERE, "output", "*_mean.h5")))[-1]
 ref = np.loadtxt(os.path.join(HERE, "REF/Ma.txt"), skiprows=1)
-
-#- process: near-axis area-weighted average along the first radial cell row
-#- (the wedge mesh starts at r = 12.5 um; a fixed band is unsafe because the
-#- radial spacing grows with x, so adapt to the local first radial row)
-x = d["x"] / DP
-r = np.hypot(d["y"], d["z"]) / DP
-xs, ms = [], []
-for x0 in np.arange(-2.0, 7.5001, 0.05):
-    sel = np.abs(x - x0) <= 0.025
-    if not np.any(sel):
-        continue
-    sel = sel & (r <= 1.05 * r[sel].min())
-    if not np.any(sel):
-        continue
-    wt = r[sel]
-    ws = wt.sum()
-    um = np.sum(wt * d["u"][sel]) / ws
-    vm = np.sum(wt * d["v"][sel]) / ws
-    wm = np.sum(wt * d["w"][sel]) / ws
-    Tm = np.sum(wt * d["T"][sel]) / ws
-    xs.append(x0)
-    ms.append(np.sqrt(um * um + vm * vm + wm * wm)
-              / np.sqrt(GAMMA * RGAS * max(Tm, 1e-9)))
-xs = np.asarray(xs)
-ms = np.asarray(ms)
+line = wpd_io.paraview_line(MEAN, -2.0e-3, 7.5e-3, y=0.0, n=1001)
+xs = line["x"] / DP
+spd = np.sqrt(line["u"]**2 + line["v"]**2 + line["w"]**2)
+ms = spd / np.sqrt(GAMMA*RGAS*np.maximum(line["T"], 1e-9))
 
 #- plot
 fig, ax = plt.subplots(figsize=(8, 8))

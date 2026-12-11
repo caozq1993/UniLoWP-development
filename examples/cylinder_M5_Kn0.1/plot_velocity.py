@@ -19,23 +19,23 @@ import wpd_io  # noqa: E402
 
 R0 = 0.01
 
-#- read: cell-centred fields and the two reference tables
-d = wpd_io.load_fields(os.path.join(HERE,
-                                    "output/cyl_m5_r0p01_kn01_quad.h5"))
-spd = wpd_io.speed(d)
+#- read: the two reference tables
 ref_dugks = np.loadtxt(os.path.join(HERE, "REF/velocity_dugks.txt"),
                        skiprows=1)
 ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/velocity_dsmc.txt"),
                       skiprows=1)
 
-#- process: keep the y ~ 0 band upstream of the front stagnation point at
-#- x = -R0, then sort by x
-m = (np.abs(d["y"]) < 0.005) & (d["x"] <= -R0)
-o = np.argsort(d["x"][m])
+#- read the raw h5 mesh and reproduce ParaView's pipeline
+#- (CellDatatoPointData + shape-function probing on the stagnation line);
+#- speed from the probed velocity components.
+h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad.h5")
+line = wpd_io.paraview_line(h5_path, -0.1, -R0, y=0.0, n=400)
+xs = line["x"]
+spd = np.sqrt(line["u"]**2 + line["v"]**2 + line["w"]**2)
 
 #- plot
 fig, ax = plt.subplots(figsize=(8, 8))
-ax.plot(d["x"][m][o], spd[m][o], "-", lw=1.6, color="C3", label="UniLoWP")
+ax.plot(xs, spd, "-", lw=1.6, color="C3", label="UniLoWP")
 ax.plot(ref_dugks[:, 0], ref_dugks[:, 1], "s", ms=10, mfc="none",
         color="k", ls="none", label="DUGKS")
 ax.plot(ref_dsmc[:, 0], ref_dsmc[:, 1], "^", ms=10, color="C0",

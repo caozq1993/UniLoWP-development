@@ -1,6 +1,6 @@
 """Cavity Kn=1: temperature contour with the cool-to-warm colormap.
 
-Read:  output/cavity36_kn1_q36_mean.h5, cavity_36x36_quad.msh,
+Read:  output/cavity36_kn1_q36_089500.h5, cavity_36x36_quad.msh,
        coolToWarm_colorMap.json
 Write: figures/cavity_uni_rerun_kn1_T.png
 """
@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 import wpd_io  # noqa: E402
 
 #- read: cell-centred fields, mesh node coordinates and the colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cavity36_kn1_q36_mean.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cavity36_kn1_q36_089500.h5"))
 with open(os.path.join(HERE, "cavity_36x36_quad.msh")) as f:
     lines = f.read().splitlines()
 nodes = []

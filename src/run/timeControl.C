@@ -1,0 +1,149 @@
+#include "run/timeControl.H"
+
+#include "core/logging.H"
+
+#include <cmath>
+
+namespace wpd
+{
+
+//- Ported from Solver::computeDeltaT (selection part only; the kinetic
+//- context has been built by Kinetics::build on the same state).
+PetscErrorCode TimeControl::select
+(
+    const KineticFrame& kf,
+    const RunState&     st,
+    const Mesh&         mesh,
+    const Props&        props,
+    const GasModel&     gas,
+    const Envelope&     env,
+    Real&               dt
+)
+{
+    if (!props.adjustTimeStep)
+    {
+        dt = props.deltaT;
+        PetscCheck
+        (
+            dt > 0 && std::isfinite(dt), mesh.comm, PETSC_ERR_FP,
+            "fixed deltaT=%.6e is invalid", static_cast<double>(dt)
+        );
+        LOG(2, "[time] fixed deltaT=%.6e", static_cast<double>(dt));
+        return PETSC_SUCCESS;
+    }
+
+    const PetscInt nc = mesh.nCells;
+
+    PetscInt nActive = 0;
+    Real rateInvMax = 0;
+    Real lenHorizonMin = GREAT_;
+    PetscInt worstCell = -1;
+    Vec3 worstX(0, 0, 0);
+    Real worstSpeed = 0;
+
+    for (PetscInt c = 0; c < nc; ++c)
+    {
+        if (!mesh.owned(c)) continue;
+        //- Every cell that receives a wave flux increment must constrain the
+        //- global step; the vacuum face mask is applied in the same face loop
+        //- that assembles the increment, so there is no skipped-cell class.
+        const CellPrim& p = kf.prim[c];
+        const Real a = p.a;
+        const Vec3 U = p.U;
+        if (!std::isfinite(a) || !std::isfinite(mag(U))) continue;
+        ++nActive;
+
+        const Real V = mesh.cellVolume[c];
+        const Real rate = kf.cellRate[c];
+        if (!(rate > VSMALL_) || !(V > VSMALL_)) continue;
+
+        const Real rateInv = rate/V;
+        lenHorizonMin = std::min(lenHorizonMin, V/rate);
+        if (rateInv > rateInvMax)
+        {
+            rateInvMax = rateInv;
+            worstCell  = c;
+            worstX     = mesh.cellCenter[c];
+            worstSpeed = mag(U) + a;
+        }
+    }
+
+    Real gRateInv = rateInvMax;
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, &gRateInv, 1, MPIU_REAL, MPIU_MAX, mesh.comm
+    ));
+    //- Eq.(50) free-transport step of the wave channel.  No speed clip is
+    //- applied: a resolvable cell with an out-of-envelope temperature is a
+    //- defect and is reported (with dump) in updateTotalState.
+    //- The particle channel does NOT constrain the step: fly() books every
+    //- face crossed by the remaining flight time, so a parcel may traverse
+    //- more than one cell per step without losing a collision or a crossing.
+    Real lenHorizonMinGlobal = lenHorizonMin;
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, &lenHorizonMinGlobal, 1, MPIU_REAL, MPIU_MIN, mesh.comm
+    ));
+    const bool hasWave = gRateInv > 0 && std::isfinite(gRateInv);
+
+    dt = hasWave ? props.maxCo/gRateInv : Real(0);
+
+    PetscCheck
+    (
+        dt > 0 && std::isfinite(dt), mesh.comm, PETSC_ERR_FP,
+        "computeDeltaT produced dt=%.6e (active cells=%d, "
+        "gRateInv=%.6e)",
+        static_cast<double>(dt), static_cast<int>(nActive),
+        static_cast<double>(gRateInv)
+    );
+
+    if (PetscGlobalRank == 0)
+    {
+        LOG
+        (
+            2, "[cfl] dt=%.6e Co=%.3f rateInv=%.6e lenHorizonMin=%.6e "
+            "active=%d",
+            static_cast<double>(dt), static_cast<double>(props.maxCo),
+            static_cast<double>(gRateInv),
+            static_cast<double>(lenHorizonMinGlobal),
+            static_cast<int>(nActive)
+        );
+    }
+
+    //- Level 1: report the step and the cell that sets it whenever the step
+    //- changes materially.  The limiting cell is logged by its owner, so only
+    //- the rank holding the global maximum reports it.
+    if (std::fabs(dt - lastCflLogDt) > 1.0e-2*dt)
+    {
+        if (rateInvMax >= gRateInv*(1.0 - 1.0e-14))
+        {
+            const Cons& w = st.total[worstCell];
+            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+            const Real enthalpyTotal =
+                (w.rhoE + (gas.gamma() - 1.0)*eInt)/w.rho;
+            LOG_ANY
+            (
+                2, "[cfl] step=%d dt=%.6e limited by cell %d (rank %d) "
+                "centre=(%.4e,%.4e,%.4e) |u|+a=%.4e T=%.4e A0=%.4e "
+                "enthalpyTotal/enthalpyTotalMax=%.3f",
+                static_cast<int>(st.step), static_cast<double>(dt),
+                static_cast<int>(worstCell),
+                static_cast<int>(PetscGlobalRank),
+                static_cast<double>(worstX.x), static_cast<double>(worstX.y),
+                static_cast<double>(worstX.z),
+                static_cast<double>(worstSpeed),
+                static_cast<double>(kf.prim[worstCell].T),
+                static_cast<double>
+                (
+                    kf.horizon.A0Cell(static_cast<int>(worstCell))
+                ),
+                static_cast<double>(enthalpyTotal/env.enthalpyTotalMax)
+            );
+        }
+        lastCflLogDt = dt;
+    }
+
+    return PETSC_SUCCESS;
+}
+
+}
