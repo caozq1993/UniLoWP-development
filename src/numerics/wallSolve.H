@@ -14,9 +14,7 @@
 namespace wpd
 {
 
-class Reconstruction;
-
-//- Everything the wave pass needs from one boundary face.
+//- Ghost state and particle-position correction for one boundary face.
 struct WallFace
 {
     Cons  ghost;                        //- imposed ghost state (sanitised)
@@ -29,17 +27,6 @@ struct WallFace
     PetscBool mirror   = PETSC_FALSE;   //- symmetry / wedge / slipWall
     Vec3  corrMom      = Vec3(0, 0, 0); //- one-sided particle correction
     Real  corrEnergy   = 0;
-
-    //- Characteristic half-space wave flux of an isothermal wall
-    //- (numerics/wallSolve.C).  `waveMass` is the net mass flux along the
-    //- face normal, `waveMom` is in the GLOBAL frame; both use the same
-    //- owner-outward sign convention as waveFlux().  The ray counters are
-    //- diagnostics of the characteristic walk.
-    Real  waveMass   = 0;
-    Vec3  waveMom    = Vec3(0, 0, 0);
-    Real  waveEnergy = 0;
-    PetscInt rayFallback = 0;   //- rays that left the mesh / hit the step cap
-    PetscInt rayInvalid  = 0;   //- samples dropped as non-realizable
 };
 
 class WallSolve
@@ -52,8 +39,6 @@ public:
         const Props&          propsIn,
         const GasModel&       gasIn,
         const BcSet&          bcsIn,
-        const Reconstruction& reconIn,
-        const RunState&       stIn,
         StepWorkspace&        wsIn,
         BoundaryRuntime&      brIn
     );
@@ -68,34 +53,15 @@ public:
         WallFace&      out
     ) const;
 
-    //- Spatial K0 part of the half-space characteristic wave flux of an
-    //- ISOTHERMAL wall: the incident wave is the exponential-kernel integral
-    //- of the equilibrium target along every gas-incidence characteristic,
-    //- and the emitted wall Maxwellian balances its mass.  The caller adds
-    //- the wall time-derivative moment and Shakhov heat-flux correction.
-    //- Fills the wave fields of `out`; everything else is left untouched.
-    PetscErrorCode characteristicWaveFlux
-    (
-        const PetscInt face,
-        const Prim&    primL,
-        const Vec3     e[3],
-        WallFace&      out
-    ) const;
-
 private:
 
     const Mesh&                  mesh;
     const Props&                 props;
     const GasModel&              gas;
     const BcSet&                 bcs;
-    const Reconstruction&        recon;
-    //- Owned conserved book U and the particle moments U_P of this step.
-    const std::vector<Cons>&     total;
     const std::vector<Cons>&     particleBook;
     //- Frozen per-step arrays of StepWorkspace.
     const std::vector<CellGrad>& cgrad;
-    const std::vector<Real>&     nu;
-    const KineticHorizon&        horizon;
     //- Per-step mutable boundary state (the solved wall temperatures).
     BoundaryRuntime&             boundary;
 };

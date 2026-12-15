@@ -5,7 +5,7 @@ The REF temperature table is on the solver's R = 1 convention
 (temperature_UGKS_R1.txt); the non-suffixed sibling uses R_ref = 0.5.
 
 Read:  output/<latest>.h5, REF/temperature_UGKS_R1.txt
-Write: figures/temperature.png
+Write: figures/sod_temperature_kn1e5.png
 """
 
 import os
@@ -46,7 +46,7 @@ ax.grid(alpha=0.3)
 ax.legend(frameon=False, fontsize=14)
 fig.tight_layout()
 os.makedirs(HERE / "figures", exist_ok=True)
-out = HERE / "figures" / "temperature.png"
+out = HERE / "figures" / "sod_temperature_kn1e5.png"
 fig.savefig(out)
 plt.close(fig)
 print(f"wrote {out}")

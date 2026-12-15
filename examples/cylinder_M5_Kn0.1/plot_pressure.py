@@ -2,7 +2,7 @@
 
 Read:  output/cyl_m5_r0p01_kn01_quad.h5, REF/pressure_dugks.txt,
        REF/pressure_dsmc.txt
-Write: figures/cylinder_rerun_kn01_pressure.png
+Write: figures/cylinder_wall_kn01_p.png
 """
 import os
 import sys
@@ -44,6 +44,6 @@ ax.legend(fontsize=16)
 ax.set_xlim(0,180)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 fig.savefig(os.path.join(HERE, "figures",
-            "cylinder_rerun_kn01_pressure.png"),
+            "cylinder_wall_kn01_p.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_rerun_kn01_pressure.png")
+print("wrote figures/cylinder_wall_kn01_p.png")

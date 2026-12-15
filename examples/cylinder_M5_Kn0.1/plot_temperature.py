@@ -2,7 +2,7 @@
 
 Read:  output/cyl_m5_r0p01_kn01_quad.h5, REF/temperature_dugks.txt,
        REF/temperature_dsmc.txt
-Write: figures/cylinder_rerun_kn01_temperature.png
+Write: figures/cylinder_stagline_kn01_T.png
 """
 import os
 import sys
@@ -47,6 +47,6 @@ ax.legend(fontsize=16)
 ax.set_xlim(-0.1,)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 fig.savefig(os.path.join(HERE, "figures",
-            "cylinder_rerun_kn01_temperature.png"),
+            "cylinder_stagline_kn01_T.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_rerun_kn01_temperature.png")
+print("wrote figures/cylinder_stagline_kn01_T.png")

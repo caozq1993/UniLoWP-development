@@ -1,8 +1,8 @@
 """Quad-mesh rerun: one figure per quantity against DUGKS/DSMC REF.
 
 Usage: python3 plot_rerun.py [kn01|kn1]
-Writes figures/cylinder_rerun_<case>_<quantity>.png (density,
-temperature, velocity, pressure, shearstress, heatflux, mesh).
+Writes LaTeX-ready cylinder_stagline_<case>_{rho,u,T}.png,
+cylinder_wall_<case>_{p,tau,q}.png and the shared cylinder_mesh.png.
 """
 import json
 import os
@@ -30,11 +30,11 @@ R0 = 0.01
 CASES = {
     "kn01": dict(
         h5="output/cyl_m5_r0p01_kn01_quad.h5",
-        mesh="cylinder_M5_r0p01_h0216_h2p4_bl6_quad60x60.msh",
+        mesh="cylinder_M5_r0p01_h0216_h2p4_bl6_quad80x60.msh",
         dugks="_dugks", dsmc="_dsmc", heat="heatFlux"),
     "kn1": dict(
         h5="output/cyl_m5_r0p01_kn1_quad.h5",
-        mesh="cylinder_M5_r0p01_quad60x60.msh",
+        mesh="cylinder_M5_r0p01_quad80x60.msh",
         dugks="", dsmc="_dsmc", heat="heatflux"),
 }
 STYLE = dict(mesh=12, label=14, tick=10, legend=12)
@@ -114,6 +114,8 @@ def main():
     os.makedirs(FIG, exist_ok=True)
     ref = lambda base, kind: "%s%s.txt" % (
         base, cfg["dugks"] if kind == "dugks" else cfg["dsmc"])
+    stag_names = {"density": "rho", "temperature": "T", "velocity": "u"}
+    wall_names = {"pressure": "p", "shearstress": "tau", "heatflux": "q"}
 
     #- Mesh alone: black quad edges on white.
     nodes, seg = load_quad_edges(cfg["mesh"])
@@ -125,7 +127,7 @@ def main():
     ax.set_xlabel("x [m]", fontsize=STYLE["mesh"])
     ax.set_ylabel("y [m]", fontsize=STYLE["mesh"])
     ax.tick_params(labelsize=STYLE["mesh"])
-    fig.savefig(os.path.join(FIG, "cylinder_rerun_%s_mesh.png" % tag),
+    fig.savefig(os.path.join(FIG, "cylinder_mesh.png"),
                 dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -152,7 +154,8 @@ def main():
                   dict(marker="^", color="C0", ms=5, ls="none",
                        label="DSMC"))],
                 "$x\\ (\\mathrm{m})$", ylab,
-                os.path.join(FIG, "cylinder_rerun_%s_%s.png" % (tag, base)))
+                os.path.join(FIG, "cylinder_stagline_%s_%s.png"
+                             % (tag, stag_names[base])))
 
     #- Wall coefficient distributions (stagnation at theta = 0).
     w = wpd_io.load_wall(os.path.join(HERE, cfg["h5"]))
@@ -179,7 +182,8 @@ def main():
                   dict(marker="^", color="C0", ms=5, ls="none",
                        label="DSMC"))],
                 "$\\theta\\ (^{\\circ})$", ylab,
-                os.path.join(FIG, "cylinder_rerun_%s_%s.png" % (tag, base)))
+                os.path.join(FIG, "cylinder_wall_%s_%s.png"
+                             % (tag, wall_names[base])))
 
     print("%s: %d wall faces, Ma_max=%.2f -> figures written"
           % (tag, len(th), (spd/np.sqrt(GAMMA*GAS_R*d["T"])).max()))

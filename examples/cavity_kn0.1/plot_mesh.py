@@ -1,7 +1,7 @@
-"""Cavity: uniform 36x36 quad mesh plot (shared by the Kn cases).
+"""Cavity: 31x31 graded quad mesh plot (shared by the Kn cases).
 
-Read:  cavity_36x36_quad.msh
-Write: figures/cavity_uni_rerun_mesh.png
+Read:  cavity_31x31_quad.msh
+Write: figures/cavity_mesh.png
 """
 import os
 
@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 #- read: node coordinates from the Gmsh file
 nodes = []
-with open(os.path.join(HERE, "cavity_36x36_quad.msh")) as f:
+with open(os.path.join(HERE, "cavity_31x31_quad.msh")) as f:
     lines = f.read().splitlines()
 i = 0
 while i < len(lines):
@@ -43,6 +43,6 @@ ax.set_xlabel("x", fontsize=12)
 ax.set_ylabel("y", fontsize=12)
 ax.tick_params(labelsize=12)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures", "cavity_uni_rerun_mesh.png"),
+fig.savefig(os.path.join(HERE, "figures", "cavity_mesh.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cavity_uni_rerun_mesh.png")
+print("wrote figures/cavity_mesh.png")

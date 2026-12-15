@@ -1171,9 +1171,9 @@ inline void computeGksParts
     }
 }
 
-//- Terms absent from the pure-Maxwellian, G_t = 0 characteristic-wall K0
-//- integral.  Its spatial equilibrium-target variation already carries the
-//- ordinary NS part, so only the wall time moment and Shakhov q_n belong here.
+//- Legacy standalone wall time-moment patch.  Not used by the production
+//- ghost-cell waveFlux path, which already includes bt*Mdt together with
+//- the A1 NS + Shakhov group.  Retained only for small standalone checks.
 inline void characteristicWallCorrection
 (
     const int          nd,

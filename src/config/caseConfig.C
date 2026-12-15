@@ -924,8 +924,8 @@ PetscErrorCode printProperties(const Props& props)
     );
     LOG
     (
-        0, "[properties] wall closure=half-space characteristic integral "
-        "(A0/A1 ray sum on the wall, mass-balanced, particle MC reflection)"
+        0, "[properties] wall closure=ghost-cell Eq.(45)-(46) "
+        "(A0 equilibrium + A1 NS/Shakhov + time moment, particle MC reflection)"
     );
     LOG
     (

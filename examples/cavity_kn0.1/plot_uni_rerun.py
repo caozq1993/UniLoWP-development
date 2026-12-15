@@ -2,9 +2,9 @@
 centreline comparison against the digitised UGKWP reference.
 
 Usage: python3 plot_uni_rerun.py [kn01|kn1]
-Writes figures/cavity_uni_rerun_<case>_<u|v|mach|T>.png,
-figures/cavity_uni_rerun_<case>_mesh.png and
-figures/cavity_uni_rerun_<case>_centerlines.png in this directory.
+Writes figures/cavity_<case>_field_<u|v|T>.png,
+figures/cavity_uni_rerun_<case>_mach.png, figures/cavity_mesh.png and
+figures/cavity_<case>_centerlines.png in this directory.
 """
 import json
 import os
@@ -27,14 +27,14 @@ FIG = os.path.join(HERE, "figures")
 LID = 50.0
 GAMMA = 1.4
 GAS_R = 208.132
-U_LEVELS = np.arange(-0.10, 0.601, 0.05)
-V_LEVELS = np.arange(-0.16, 0.161, 0.02)
+U_LEVELS = np.array([-4.0, 0.0, 1.0, 8.0, 12.0, 16.0, 20.0, 24.0, 28.0])
+V_LEVELS = np.arange(-10.0, 10.1, 2.0)
 YLIM = {"kn01": 0.7, "kn1": 0.5}
 
 RUNS = {
-    "kn01": ("cavity_36x36_quad.msh", "output/cavity36_kn0.1_q36_mean.h5",
+    "kn01": ("cavity_31x31_quad.msh", "output/cavity31_kn0.1_q31_mean.h5",
              os.path.join(HERE, "REF")),
-    "kn1": ("cavity_36x36_quad.msh", "../cavity_kn1/output/cavity36_kn1_q36_mean.h5",
+    "kn1": ("cavity_31x31_quad.msh", "../cavity_kn1/output/cavity31_kn1_q31_mean.h5",
             os.path.join(HERE, "..", "cavity_kn1", "REF")),
 }
 
@@ -75,20 +75,21 @@ def centerlines(d):
     m = np.isclose(np.round(d["x"], 6), xu[iu])
     o = np.argsort(d["y"][m])
     yu, uu = d["y"][m][o], d["u"][m][o]
-    u_y0 = uu[0] + (uu[0] - uu[1])*0.5
-    u_y1 = uu[-1] + (uu[-1] - uu[-2])*0.5
+    u_y0 = uu[0] + (uu[0] - uu[1])*yu[0]/(yu[1] - yu[0])
+    u_y1 = uu[-1] + (uu[-1] - uu[-2])*(1.0 - yu[-1])/(yu[-1] - yu[-2])
     jv = np.argmin(np.abs(yv - 0.5))
     m = np.isclose(np.round(d["y"], 6), yv[jv])
     o = np.argsort(d["x"][m])
     xv, vv = d["x"][m][o], d["v"][m][o]
-    v_x0 = vv[0] + (vv[0] - vv[1])*0.5
-    v_x1 = vv[-1] + (vv[-1] - vv[-2])*0.5
+    v_x0 = vv[0] + (vv[0] - vv[1])*xv[0]/(xv[1] - xv[0])
+    v_x1 = vv[-1] + (vv[-1] - vv[-2])*(1.0 - xv[-1])/(xv[-1] - xv[-2])
     return (yu, uu, u_y0, u_y1), (xv, vv, v_x0, v_x1)
 
 
-def field_fig(xc, yc, f, levels, cmap, cbar_label, out):
+def field_fig(xc, yc, f, levels, cmap, cbar_label, out,
+              extend="neither", ticks=None):
     fig, ax = plt.subplots(figsize=(8, 7))
-    cf = ax.contourf(xc, yc, f, levels=levels, cmap=cmap)
+    cf = ax.contourf(xc, yc, f, levels=levels, cmap=cmap, extend=extend)
     ax.contour(xc, yc, f, levels=levels, colors="k", linewidths=0.5)
     ax.set_aspect("equal")
     ax.set_xlim(0, 1)
@@ -96,7 +97,9 @@ def field_fig(xc, yc, f, levels, cmap, cbar_label, out):
     ax.set_xlabel("x", fontsize=14)
     ax.set_ylabel("y", fontsize=14)
     ax.tick_params(labelsize=10)
-    fig.colorbar(cf, ax=ax, shrink=0.9, label=cbar_label)
+    cbar = fig.colorbar(cf, ax=ax, shrink=0.9, label=cbar_label)
+    if ticks is not None:
+        cbar.set_ticks(ticks)
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -113,47 +116,48 @@ def main():
     xs = np.sort(np.unique(nodes[:, 0]))
     ys = np.sort(np.unique(nodes[:, 1]))
     nx, ny = len(xs), len(ys)
-    dx, dy = xs[1]-xs[0], ys[1]-ys[0]
     xc = 0.5*(xs[:-1] + xs[1:])
     yc = 0.5*(ys[:-1] + ys[1:])
 
     def quad_field(f):
-        i = np.clip(np.floor((d["x"] - xs[0])/dx).astype(int), 0, nx-2)
-        j = np.clip(np.floor((d["y"] - ys[0])/dy).astype(int), 0, ny-2)
+        i = np.clip(np.searchsorted(xs, d["x"], side="right") - 1, 0, nx-2)
+        j = np.clip(np.searchsorted(ys, d["y"], side="right") - 1, 0, ny-2)
         m = np.full((ny-1, nx-1), np.nan)
         m[j, i] = f
         return m
 
     mach = wpd_io.speed(d)/np.sqrt(GAMMA*GAS_R*d["T"])
-    fu = quad_field(d["u"])/LID
-    fv = quad_field(d["v"])/LID
+    fu = quad_field(d["u"])
+    fv = quad_field(d["v"])
     fm = quad_field(mach)
     fT = quad_field(d["T"])
     mlev = np.linspace(0, np.nanmax(fm), 11)
     Tlev = np.linspace(np.nanmin(fT), np.nanmax(fT), 11)
 
-    field_fig(xc, yc, fu, U_LEVELS, fast, "u/U_lid",
-              os.path.join(FIG, "cavity_uni_rerun_%s_u.png" % tag))
-    field_fig(xc, yc, fv, V_LEVELS, fast, "v/U_lid",
-              os.path.join(FIG, "cavity_uni_rerun_%s_v.png" % tag))
+    fast.set_under(fast(0.0))
+    fast.set_over(fast(1.0))
+    field_fig(xc, yc, fu, U_LEVELS, fast, "u [m/s]",
+              os.path.join(FIG, "cavity_%s_field_u.png" % tag),
+              extend="both", ticks=U_LEVELS)
+    field_fig(xc, yc, fv, V_LEVELS, fast, "v [m/s]",
+              os.path.join(FIG, "cavity_%s_field_v.png" % tag),
+              extend="both", ticks=V_LEVELS)
     field_fig(xc, yc, fm, mlev, fast, "Ma",
               os.path.join(FIG, "cavity_uni_rerun_%s_mach.png" % tag))
     field_fig(xc, yc, fT, Tlev, c2w, "T [K]",
-              os.path.join(FIG, "cavity_uni_rerun_%s_T.png" % tag))
+              os.path.join(FIG, "cavity_%s_field_T.png" % tag))
 
-    #- Mesh alone: black cell edges on white.
+    #- Mesh alone: domain outline, matching plot_mesh.py and LaTeX.
     fig, ax = plt.subplots(figsize=(8, 8))
-    for xv in xs:
-        ax.plot([xv, xv], [ys[0], ys[-1]], color="k", lw=0.5)
-    for yv in ys:
-        ax.plot([xs[0], xs[-1]], [yv, yv], color="k", lw=0.5)
+    ax.plot([xs[0], xs[-1], xs[-1], xs[0], xs[0]],
+            [ys[0], ys[0], ys[-1], ys[-1], ys[0]], color="k", lw=1.0)
     ax.set_aspect("equal")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.set_xlabel("x", fontsize=12)
     ax.set_ylabel("y", fontsize=12)
     ax.tick_params(labelsize=12)
-    fig.savefig(os.path.join(FIG, "cavity_uni_rerun_%s_mesh.png" % tag),
+    fig.savefig(os.path.join(FIG, "cavity_mesh.png"),
                 dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -175,8 +179,7 @@ def main():
     ax.set_ylim(-0.15, YLIM[tag])
     ax.grid(alpha=0.3)
     ax.legend(fontsize=14, loc="lower right")
-    fig.savefig(os.path.join(FIG,
-                "cavity_uni_rerun_%s_centerlines.png" % tag),
+    fig.savefig(os.path.join(FIG, "cavity_%s_centerlines.png" % tag),
                 dpi=150, bbox_inches="tight")
     plt.close(fig)
     print("%s: u wall [%.3f, %.3f] v wall [%.3f, %.3f] (normalised)"

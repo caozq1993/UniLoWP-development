@@ -5,7 +5,7 @@ Axis extraction uses the ParaView pipeline (paraview_line: cell-to-point
 averaging + shape-function interpolation on the y=0 line).
 
 Read:  output/<latest>.h5, REF/density_UGKS.txt
-Write: figures/density.png
+Write: figures/sod_density_kn1e5.png
 """
 
 import os
@@ -49,7 +49,7 @@ ax.grid(alpha=0.3)
 ax.legend(frameon=False, fontsize=14)
 fig.tight_layout()
 os.makedirs(HERE / "figures", exist_ok=True)
-out = HERE / "figures" / "density.png"
+out = HERE / "figures" / "sod_density_kn1e5.png"
 fig.savefig(out)
 plt.close(fig)
 print(f"wrote {out}")

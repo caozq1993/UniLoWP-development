@@ -60,5 +60,7 @@ build/asan/%.o: src/%.C
 
 -include $(ASAN_OBJ:.o=.d)
 
+# Remove build outputs only.  Never use a root wildcard here: docs/, LICENSE,
+# README.md, examples/ and meshes/ are source assets and must be preserved.
 clean:
-	rm -rf build unilowp unilowp_asan
+	rm -rf -- build unilowp unilowp_asan

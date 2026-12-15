@@ -6,7 +6,7 @@ pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
 y=z=0 ray) - the exact pipeline the reference figures use.
 
 Read:  output/<stem>_mean.h5 (latest), REF/T-T0.txt
-Write: figures/bykov_axis_profiles_ax25_temperature.png
+Write: figures/nozzle_axial_temperature.png
 """
 import glob
 import os
@@ -46,6 +46,6 @@ ax.grid(alpha=0.5)
 ax.legend(fontsize=16, loc="upper right")
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 fig.savefig(os.path.join(HERE, "figures",
-            "bykov_axis_profiles_ax25_temperature.png"),
+            "nozzle_axial_temperature.png"),
             dpi=180, bbox_inches="tight")
-print("wrote figures/bykov_axis_profiles_ax25_temperature.png")
+print("wrote figures/nozzle_axial_temperature.png")

@@ -41,7 +41,7 @@ WaveOperator::WaveOperator
     pws(pwsIn),
     boundary(brIn),
     nd(meshIn.dim),
-    wallSolve(meshIn, propsIn, gasIn, bcsIn, reconIn, stIn, wsIn, brIn)
+    wallSolve(meshIn, propsIn, gasIn, bcsIn, wsIn, brIn)
 {}
 
 void WaveOperator::reserve(const PetscInt nFaces)
@@ -394,10 +394,6 @@ PetscErrorCode WaveOperator::computeFlux
         faceEnergy[f] = sgn*fluxFace[1 + nd];
     }
 
-    //- Characteristic-ray diagnostics of the isothermal-wall closure.
-    PetscInt nRayFallback = 0;
-    PetscInt nRayInvalid  = 0;
-
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] != FaceKind::boundary) continue;
@@ -463,31 +459,25 @@ PetscErrorCode WaveOperator::computeFlux
             : FaceWeights{};
         const PetscInt pkv = mesh.facePatch[f];
 
-        //- The isothermal wall uses the half-space characteristic wave flux
-        //- (numerics/wallSolve.C) instead of the ghost-jump closure.  Its K0
-        //- integral contains the spatial equilibrium-target variation.  Add
-        //- only the two pieces absent from that pure-Maxwellian, G_t = 0 ray
-        //- target: the wall time-derivative moment and the Shakhov heat flux.
-        //- Adding all of A1*fluxVisc here would count the spatial NS part twice.
+        //- All solid walls use the ghost-cell form of WPD-II Eq.(45)-(46):
+        //- the imposed wall state enters the half-space equilibrium state,
+        //- A0 weights the equilibrium group, A1 weights the NS + Shakhov
+        //- group, and bt*Mdt carries the time derivative.  This is the
+        //- standard UGKS/UGKWP wall construction (ghost-cell boundary
+        //- flux).  Do NOT add characteristicWallCorrection on this path:
+        //- waveFlux already includes both bt*Mdt and the Shakhov correction
+        //- in its A1 group, so an extra patch would double count.
         if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::isothermalWall)
         {
-            PetscCall(wallSolve.characteristicWaveFlux(f, primTL, e, wf));
-            faceMass[f]   = wf.waveMass;
-            faceMom[f]    = wf.waveMom;
-            faceEnergy[f] = wf.waveEnergy;
-            nRayFallback += wf.rayFallback;
-            nRayInvalid  += wf.rayInvalid;
-
-            if (liveOwner)
-            {
-                Real normalMom = 0, energy = 0;
-                characteristicWallCorrection
-                (
-                    nd, gas, ifs, fgrad, fw, dt, normalMom, energy
-                );
-                faceMom[f]    += normalMom*e[0];
-                faceEnergy[f] += energy;
-            }
+            Real fluxFace[NQMAX] = {};
+            waveFlux
+            (
+                0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
+                fw, dt, fluxFace, false, nullptr, nullptr, &nIfStep
+            );
+            faceMass[f]   = fluxFace[0];
+            faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
+            faceEnergy[f] = fluxFace[1 + nd];
         }
         else
         {
@@ -512,11 +502,7 @@ PetscErrorCode WaveOperator::computeFlux
         }
     }
 
-    if (nRayFallback > 0 || nRayInvalid > 0)
-    {
-        LOG(2, "[wall] characteristic rays: fallback=%d invalid=%d",
-            static_cast<int>(nRayFallback), static_cast<int>(nRayInvalid));
-    }    //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
+    //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
     //- exceed the mass it actually holds after the parcels of this step have
     //- left; otherwise a strong expansion or a near-vacuum interface can drive
     //- rho negative.  The parcel crossing is exact and is booked against the

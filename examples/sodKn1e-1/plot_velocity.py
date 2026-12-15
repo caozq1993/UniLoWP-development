@@ -2,7 +2,7 @@
 """Sod shock tube: velocity profile, UniLoWP vs the shipped UGKS REF table.
 
 Read:  output/<latest>.h5, REF/velocity_ugks.txt
-Write: figures/velocity.png
+Write: figures/sod_velocity_kn01.png
 """
 
 import os
@@ -46,7 +46,7 @@ ax.grid(alpha=0.3)
 ax.legend(frameon=False, fontsize=14)
 fig.tight_layout()
 os.makedirs(HERE / "figures", exist_ok=True)
-out = HERE / "figures" / "velocity.png"
+out = HERE / "figures" / "sod_velocity_kn01.png"
 fig.savefig(out)
 plt.close(fig)
 print(f"wrote {out}")

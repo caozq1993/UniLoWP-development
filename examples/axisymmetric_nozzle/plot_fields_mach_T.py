@@ -8,10 +8,10 @@ crisp; the two panels share the axis line r = 0 in the middle (temperature
 panel vertically flipped, no gap between the panels). Temperature is
 normalised by the inlet temperature T0 = 309.5 K.
 
-Read:  output_ax25/nf_h8_16_100_ax25_025490_mean.h5,
+Read:  output/*_mean.h5 (latest time-averaged snapshot),
        nozzle_paving_quad_2d_h8_16_100_ax25.msh, fast_colorMap.json,
        coolToWarm_colorMap.json
-Write: figures/bykov_fields_mach_T.png
+Write: figures/nozzle_field_mach_T.png
 """
 import json
 import os
@@ -179,6 +179,6 @@ axes[1].invert_yaxis()
 fig.subplots_adjust(hspace=0)
 axes[1].set_xlabel("x/$d_p$", fontsize=16)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures", "bykov_fields_mach_T.png"),
+fig.savefig(os.path.join(HERE, "figures", "nozzle_field_mach_T.png"),
             dpi=180, bbox_inches="tight")
-print("wrote figures/bykov_fields_mach_T.png")
+print("wrote figures/nozzle_field_mach_T.png")

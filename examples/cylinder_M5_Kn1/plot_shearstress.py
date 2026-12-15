@@ -2,7 +2,7 @@
 
 Read:  output/cyl_m5_r0p01_kn1_quad.h5, REF/shearstress.txt,
        REF/shearstress_dsmc.txt
-Write: figures/cylinder_rerun_kn1_shearstress.png
+Write: figures/cylinder_wall_kn1_tau.png
 """
 import os
 import sys
@@ -44,6 +44,6 @@ ax.legend(fontsize=16)
 ax.set_xlim(0, 180)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 fig.savefig(os.path.join(HERE, "figures",
-            "cylinder_rerun_kn1_shearstress.png"),
+            "cylinder_wall_kn1_tau.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_rerun_kn1_shearstress.png")
+print("wrote figures/cylinder_wall_kn1_tau.png")

@@ -1,11 +1,11 @@
 """Cylinder M5 Kn=0.1: Mach number field, mesh-cell direct fill (Fast colormap).
 
-The mesh is a polar O-grid (60 rings x 60 sectors, radius 1..10.8 R), so the
+The mesh is a polar O-grid (60 rings x 80 sectors, radius 1..10.8 R), so the
 cell values are filled directly on the (ring, sector) topology -- no
 triangulation, no interpolation, every cell shows its own mean value.
 
 Read:  output/cyl_m5_r0p01_kn01_quad.h5, fast_colorMap.json
-Write: figures/cylinder_rerun_kn01_field_mach.png
+Write: figures/cylinder_ma_kn01.png
 """
 import json
 import os
@@ -57,13 +57,13 @@ far = np.hypot(x, y) > 5.0
 Mm = np.where(far, Mm29, Mm9)
 mach = np.where(np.abs(mach - Mm) > 0.2, Mm, mach)
 
-#- rebuild the O-grid topology: 60 rings x 60 sectors of 6 deg
+#- rebuild the O-grid topology: 60 rings x 80 sectors of 4.5 deg
 r = np.hypot(x, y)
 th = np.degrees(np.arctan2(y, x))                 # (-180, 180]
 ring_r = np.sort(np.unique(np.round(r, 3)))       # 60 ring radii
-NR, NS = len(ring_r), 60
+NR, NS = len(ring_r), 80
 iring = np.searchsorted(ring_r, np.round(r, 3))
-isec = np.floor((th + 180.0) / 360.0 * NS).astype(int)   # 0..59
+isec = np.floor((th + 180.0) / 360.0 * NS).astype(int)   # 0..79
 assert iring.max() == NR - 1 and isec.min() >= 0 and isec.max() <= NS - 1
 
 M = np.empty((NR, NS))
@@ -82,8 +82,8 @@ sj1 = np.arange(NS + 1) % NS                        # upper sector per node
 MP = 0.25 * (M[ri][:, sj0] + M[ri][:, sj1]
              + M[rj][:, sj0] + M[rj][:, sj1])
 
-#- cell edges: angular edges every 6 deg, radial edges midway between rings
-th_e = np.radians(np.arange(-180, 181, 6))
+#- cell edges: angular edges every 4.5 deg, radial edges midway between rings
+th_e = np.radians(np.linspace(-180, 180, NS + 1))
 dr = np.diff(ring_r)
 r_e = np.concatenate([[ring_r[0] - dr[0] / 2],
                       ring_r[:-1] + dr / 2,
@@ -112,6 +112,6 @@ cb = fig.colorbar(cf, ax=ax, extend='both', ticks=[0, 1.25, 2.5, 3.75, 5])
 cb.ax.tick_params(labelsize=16)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 fig.savefig(os.path.join(HERE, "figures",
-            "cylinder_rerun_kn01_field_mach.png"),
+            "cylinder_ma_kn01.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_rerun_kn01_field_mach.png")
+print("wrote figures/cylinder_ma_kn01.png")

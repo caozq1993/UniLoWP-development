@@ -1,8 +1,8 @@
 """Cavity Kn=0.1: temperature contour with the cool-to-warm colormap.
 
-Read:  output/cavity36_kn0.1_q36_mean.h5, cavity_36x36_quad.msh,
+Read:  output/cavity31_kn0.1_q31_mean.h5, cavity_31x31_quad.msh,
        coolToWarm_colorMap.json
-Write: figures/cavity_uni_rerun_kn01_T.png
+Write: figures/cavity_kn01_field_T.png
 """
 import json
 import os
@@ -20,8 +20,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 import wpd_io  # noqa: E402
 
 #- read: cell-centred fields, mesh node coordinates and the colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cavity36_kn0.1_q36_mean.h5"))
-with open(os.path.join(HERE, "cavity_36x36_quad.msh")) as f:
+d = wpd_io.load_fields(os.path.join(HERE, "output/cavity31_kn0.1_q31_mean.h5"))
+with open(os.path.join(HERE, "cavity_31x31_quad.msh")) as f:
     lines = f.read().splitlines()
 nodes = []
 i = 0
@@ -38,14 +38,13 @@ with open(os.path.join(HERE, "coolToWarm_colorMap.json")) as f:
     pts = np.array(json.load(f)[0]["RGBPoints"]).reshape(-1, 4)
 c2w = LinearSegmentedColormap.from_list("coolToWarm", pts[:, 1:], N=256)
 
-#- process: bin the cell-centred data onto the uniform quad grid and
+#- process: bin the cell-centred data onto the graded quad grid and
 #- build 11 contour levels spanning the field range
 xs = np.sort(np.unique(nodes[:, 0]))
 ys = np.sort(np.unique(nodes[:, 1]))
 nx, ny = len(xs), len(ys)
-dx, dy = xs[1] - xs[0], ys[1] - ys[0]
-it = np.clip(np.floor((d["x"] - xs[0]) / dx).astype(int), 0, nx - 2)
-jt = np.clip(np.floor((d["y"] - ys[0]) / dy).astype(int), 0, ny - 2)
+it = np.clip(np.searchsorted(xs, d["x"], side="right") - 1, 0, nx - 2)
+jt = np.clip(np.searchsorted(ys, d["y"], side="right") - 1, 0, ny - 2)
 fT = np.full((ny - 1, nx - 1), np.nan)
 fT[jt, it] = d["T"]
 #- cell-centre values -> node values so the fill spans the full cells
@@ -72,6 +71,6 @@ cbar = fig.colorbar(cf, ax=ax, shrink=0.9)
 cbar.set_label("T (K)", fontsize=16)
 cbar.ax.tick_params(labelsize=16)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures", "cavity_uni_rerun_kn01_T.png"),
+fig.savefig(os.path.join(HERE, "figures", "cavity_kn01_field_T.png"),
             dpi=150, bbox_inches="tight", pad_inches=0)
-print("wrote figures/cavity_uni_rerun_kn01_T.png")
+print("wrote figures/cavity_kn01_field_T.png")

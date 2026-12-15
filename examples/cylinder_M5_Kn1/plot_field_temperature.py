@@ -1,7 +1,7 @@
 """Cylinder M5 Kn=1: T/T_inf field contour (cool-to-warm colormap).
 
 Read:  output/cyl_m5_r0p01_kn1_quad.h5, coolToWarm_colorMap.json
-Write: figures/cylinder_rerun_kn1_field_T.png
+Write: figures/cylinder_temp_kn1.png
 """
 import json
 import os
@@ -49,13 +49,13 @@ _m29 = np.median(Tn[_n29], axis=1)
 _m = np.where(np.hypot(x, y) > 5.0, _m29, _m9)
 Tn = np.where(np.abs(Tn - _m) > 0.2, _m, Tn)
 
-#- rebuild the O-grid topology: 60 rings x 60 sectors of 6 deg
+#- rebuild the O-grid topology: 60 rings x 80 sectors of 4.5 deg
 r = np.hypot(x, y)
 th = np.degrees(np.arctan2(y, x))                 # (-180, 180]
 ring_r = np.sort(np.unique(np.round(r, 3)))       # 60 ring radii
-NR, NS = len(ring_r), 60
+NR, NS = len(ring_r), 80
 iring = np.searchsorted(ring_r, np.round(r, 3))
-isec = np.floor((th + 180.0) / 360.0 * NS).astype(int)   # 0..59
+isec = np.floor((th + 180.0) / 360.0 * NS).astype(int)   # 0..79
 
 order = np.lexsort((isec, iring))
 F = np.empty((NR, NS))
@@ -73,8 +73,8 @@ sj1 = np.arange(NS + 1) % NS                        # upper sector per node
 FP = 0.25 * (F[ri][:, sj0] + F[ri][:, sj1]
              + F[rj][:, sj0] + F[rj][:, sj1])
 
-#- vertex coordinates: angular every 6 deg, radial midway between rings
-th_e = np.radians(np.arange(-180, 181, 6))
+#- vertex coordinates: angular every 4.5 deg, radial midway between rings
+th_e = np.radians(np.linspace(-180, 180, NS + 1))
 dr = np.diff(ring_r)
 r_e = np.concatenate([[ring_r[0] - dr[0] / 2],
                       ring_r[:-1] + dr / 2,
@@ -101,6 +101,6 @@ cb = fig.colorbar(cf, ax=ax, extend='both', ticks=[0, 3, 6, 9], format='%.0f')
 cb.set_label(r"$T/T_\infty$", fontsize=16)
 cb.ax.tick_params(labelsize=16)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures", "cylinder_rerun_kn1_field_T.png"),
+fig.savefig(os.path.join(HERE, "figures", "cylinder_temp_kn1.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/" + "cylinder_rerun_kn1_field_T.png")
+print("wrote figures/" + "cylinder_temp_kn1.png")

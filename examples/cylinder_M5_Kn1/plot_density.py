@@ -1,7 +1,7 @@
 """Cylinder M5 Kn=1: stagnation-line density vs DUGKS and DSMC REF.
 
 Read:  output/cyl_m5_r0p01_kn1_quad.h5, REF/density.txt, REF/density_dsmc.txt
-Write: figures/cylinder_rerun_kn1_density.png
+Write: figures/cylinder_stagline_kn1_rho.png
 """
 import os
 import sys
@@ -43,6 +43,6 @@ ax.grid(alpha=0.5)
 ax.legend(fontsize=16)
 ax.set_xlim(-0.1,)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures", "cylinder_rerun_kn1_density.png"),
+fig.savefig(os.path.join(HERE, "figures", "cylinder_stagline_kn1_rho.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_rerun_kn1_density.png")
+print("wrote figures/cylinder_stagline_kn1_rho.png")
