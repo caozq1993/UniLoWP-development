@@ -39,9 +39,18 @@ int main(int argc, char** argv)
 
         //- Hot restart (the binary restart file of a previous run) takes
         //- precedence over the initial-field path.
-        if (!props.restartFile.empty()
-            && std::filesystem::exists(props.restartFile))
+        if (!props.restartFile.empty())
         {
+            if (!std::filesystem::exists(props.restartFile))
+            {
+                PetscErrorPrintf
+                (
+                    "restart file '%s' does not exist\n",
+                    props.restartFile.c_str()
+                );
+                ierr = PETSC_ERR_FILE_OPEN;
+                CHKERRQ(ierr);
+            }
             ierr = loop.readRestart(props.restartFile);
             CHKERRQ(ierr);
         }

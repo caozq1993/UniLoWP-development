@@ -3,6 +3,7 @@
 
 #include <petsc.h>
 
+#include <cstdint>
 #include <vector>
 
 #include "core/types.H"
@@ -13,22 +14,22 @@ namespace wpd
 //- Structure-of-arrays parcel pool: the PERSISTENT particle data only.
 //- No algorithm lives here (sampling, transport, collision, moments are
 //- operators/particle/ParticleOperator); addParticle/compact are the only
-//- data-management primitives.  (Was the data half of ParticleCloud.)
+//- data-management primitives.
 class ParticlePopulation
 {
 public:
 
     std::vector<Real> x, y, z;                    // position
     std::vector<Real> vx, vy, vz;                 // velocity
-    std::vector<Real> ei;                         // internal energy
+    std::vector<Real> internalEnergy;                         // internal energy
     std::vector<Real> mass;                       // parcel mass m_p
     std::vector<PetscInt> cell;                   // host cell
-    std::vector<PetscInt> RNGKey;                 // RNG stream key
+    std::vector<std::uint64_t> rngKey;            // RNG stream key
     std::vector<unsigned char> alive;             // alive flag
 
-    PetscInt nAlive = 0;                          // live parcel count
+    PetscInt aliveCount = 0;                          // live parcel count
 
-    PetscInt count() const { return nAlive; }
+    PetscInt count() const { return aliveCount; }
 
     //- Append a live parcel.  nCells bounds the host-cell validation.
     PetscErrorCode addParticle
@@ -40,7 +41,7 @@ public:
         const Vec3&    v,
         const Real     eint,
         const Real     massIn,
-        const PetscInt key
+        const std::uint64_t key
     );
 
     //- Compact only once enough dead slots have accumulated; this keeps the
@@ -51,7 +52,7 @@ public:
         if (n == 0) return PETSC_FALSE;
         return static_cast<PetscBool>
         (
-            (n - static_cast<std::size_t>(nAlive))
+            (n - static_cast<std::size_t>(aliveCount))
             > static_cast<std::size_t>(frac*static_cast<Real>(n))
         );
     }

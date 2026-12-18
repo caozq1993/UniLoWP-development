@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=0.1: stagnation-line temperature vs DUGKS and DSMC REF.
 
-Read:  output/cyl_m5_r0p01_kn01_quad.h5, REF/temperature_dugks.txt,
+Read:  output/cyl_m5_r0p01_kn01_quad_mean.h5, REF/temperature_dugks.txt,
        REF/temperature_dsmc.txt
 Write: figures/cylinder_stagline_kn01_T.png
 """
@@ -27,7 +27,7 @@ ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/temperature_dsmc.txt"),
 
 #- read the raw h5 mesh and reproduce ParaView's pipeline
 #- (CellDatatoPointData + shape-function probing on the stagnation line)
-h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad.h5")
+h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5")
 line = wpd_io.paraview_line(h5_path, -0.1, -R0, y=0.0, n=400)
 xs = line["x"]
 

@@ -13,15 +13,15 @@
 //- Read-only apart from compact(), which drops dead parcels.
 namespace wpd
 {
-PetscErrorCode ParticleOperator::particleMoments(std::vector<Cons>& wp)
+PetscErrorCode ParticleOperator::particleMoments(std::vector<ConservedState>& wp)
 {
     //- reweight() already swept the population at the end of the step, so
     //- its cache is the post-survival, post-source state that this routine
     //- used to recompute.  The fallback covers initialize() and restart,
     //- where no reweight has run yet.
-    if (!momentsValid)
+    if (!momentsCacheValid)
     {
-        momentsCache.assign(mesh->nCells, Cons());
+        cachedMoments.assign(mesh->nCells, ConservedState());
         cellMass.assign(static_cast<std::size_t>(mesh->nCells), Real(0));
 
         const std::size_t n = alive.size();
@@ -37,15 +37,15 @@ PetscErrorCode ParticleOperator::particleMoments(std::vector<Cons>& wp)
 
             const Real rhoContribution = mass[i]/mesh->cellVolume[c];
             const Vec3 v(vx[i], vy[i], vz[i]);              // parcel velocity
-            momentsCache[c].rho  += rhoContribution;        // rho^p
-            momentsCache[c].rhoU += rhoContribution*activeVector(v, mesh->dim);
-            momentsCache[c].rhoE += rhoContribution*(0.5*magSqr(v) + ei[i]);
+            cachedMoments[c].rho  += rhoContribution;        // rho^p
+            cachedMoments[c].rhoU += rhoContribution*activeVector(v, mesh->dim);
+            cachedMoments[c].rhoE += rhoContribution*(0.5*magSqr(v) + internalEnergy[i]);
             cellMass[c] += mass[i];                         // same order as reconcile
         }
-        momentsValid = true;
+        momentsCacheValid = true;
     }
 
-    wp = momentsCache;
+    wp = cachedMoments;
     return PETSC_SUCCESS;
 }
 
@@ -76,7 +76,7 @@ PetscErrorCode particleHeatFlux
 (
     const ParticlePopulation& pop,
     const Mesh&               mesh,
-    const std::vector<Cons>&  tot,
+    const std::vector<ConservedState>&  tot,
     std::vector<Vec3>&        q,
     std::vector<SymTensor>*   pi
 )

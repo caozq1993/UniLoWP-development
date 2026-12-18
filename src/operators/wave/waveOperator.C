@@ -13,42 +13,67 @@
 namespace wpd
 {
 
+namespace
+{
+//- WPD-II face-state relaxation time: nu_face = p_face/mu(T_face),
+//- with mu(T) = referenceViscosity*(T/referenceTemperature)^omega.  This is used only on both-live
+//- interfaces; wall/single-sided vacuum closures keep their own rules.
+inline Real faceCollisionFrequency
+(
+    const WaveInterfaceState& waveState,
+    const Props&    props,
+    const GasModel& gas
+)
+{
+    if (!(waveState.rho > 0) || !(waveState.T > 0) || !std::isfinite(waveState.T)
+        || !(props.referenceViscosity > 0) || !(props.referenceTemperature > 0))
+    {
+        return 0;
+    }
+    const Real mu = props.referenceViscosity
+        *std::pow(waveState.T/props.referenceTemperature, props.omega);
+    if (!(mu > 0) || !std::isfinite(mu)) return 0;
+    const Real p = waveState.rho*gas.R*waveState.T;
+    const Real nu = p/mu;
+    return (nu > 0 && std::isfinite(nu)) ? nu : Real(0);
+}
+}
 
 WaveOperator::WaveOperator
 (
     Mesh&                 meshIn,
     const Props&          propsIn,
     const GasModel&       gasIn,
-    const BcSet&          bcsIn,
-    Reconstruction&       reconIn,
-    const RunState&       stIn,
-    StepWorkspace&        wsIn,
-    ParticleWorkspace&    pwsIn,
-    BoundaryRuntime&      brIn
+    const BoundaryConditionSet&          boundaryConditionsIn,
+    Reconstruction&       reconstructionIn,
+    const RunState&       runStateIn,
+    StepWorkspace&        stepWorkspaceIn,
+    ParticleWorkspace&    particleWorkspaceIn,
+    BoundaryRuntime&      boundaryRuntimeIn
 )
 :
     mesh(meshIn),
     props(propsIn),
     gas(gasIn),
-    bcs(bcsIn),
-    recon(reconIn),
-    total(stIn.total),
-    particleBook(wsIn.particleMoments),
-    increment(wsIn.increment),
-    horizon(wsIn.kinetic.horizon),
-    nu(wsIn.kinetic.nu),
-    cgrad(wsIn.cgrad),
-    pws(pwsIn),
-    boundary(brIn),
+    boundaryConditions(boundaryConditionsIn),
+    reconstruction(reconstructionIn),
+    total(runStateIn.total),
+    particleBook(stepWorkspaceIn.particleMoments),
+    increment(stepWorkspaceIn.increment),
+    horizon(stepWorkspaceIn.kinetic.horizon),
+    nu(stepWorkspaceIn.kinetic.nu),
+    cellGradients(stepWorkspaceIn.cellGradients),
+    particleWorkspace(particleWorkspaceIn),
+    boundary(boundaryRuntimeIn),
     nd(meshIn.dim),
-    wallSolve(meshIn, propsIn, gasIn, bcsIn, wsIn, brIn)
+    wallSolve(meshIn, propsIn, gasIn, boundaryConditionsIn, stepWorkspaceIn, boundaryRuntimeIn)
 {}
 
 void WaveOperator::reserve(const PetscInt nFaces)
 {
-    if (static_cast<PetscInt>(buf.faceMass.size()) == nFaces) return;
-    buf.faceMass.assign(nFaces, Real(0));
-    buf.faceEnergy.assign(nFaces, Real(0));
+    if (static_cast<PetscInt>(buf.faceMassFlux.size()) == nFaces) return;
+    buf.faceMassFlux.assign(nFaces, Real(0));
+    buf.faceEnergyFlux.assign(nFaces, Real(0));
     buf.faceMom.assign(nFaces, Vec3(0, 0, 0));
     buf.wallCorrMom.assign(nFaces, Vec3(0, 0, 0));
     buf.wallCorrEnergy.assign(nFaces, Real(0));
@@ -63,9 +88,9 @@ void WaveOperator::reserve(const PetscInt nFaces)
     buf.outWaveMass.assign(mesh.nCells, Real(0));
     buf.outWaveEnergy.assign(mesh.nCells, Real(0));
     buf.outWaveMom.assign(mesh.nCells, Vec3(0, 0, 0));
-    buf.outPartMass.assign(mesh.nCells, Real(0));
-    buf.outPartEnergy.assign(mesh.nCells, Real(0));
-    buf.outPartMom.assign(mesh.nCells, Vec3(0, 0, 0));
+    buf.outParticleMass.assign(mesh.nCells, Real(0));
+    buf.outParticleEnergy.assign(mesh.nCells, Real(0));
+    buf.outParticleMomentum.assign(mesh.nCells, Vec3(0, 0, 0));
     buf.cellTheta.assign(mesh.nCells, Real(1));
     buf.cellPos.assign(mesh.nCells, Real(1));
 }
@@ -73,54 +98,33 @@ void WaveOperator::reserve(const PetscInt nFaces)
 void WaveOperator::initializeWallDiagnostics()
 {
     wallDiag.clear();
-    wallAccum.assign(mesh.nFaces, WallProps::Data());
-    wallAccumW.assign(mesh.nFaces, Real(0));
-    wallAvgFrom = props.wallAvgStart*props.endTime;
-    if (props.wallAverage)
-    {
-        LOG
-        (
-            0, "[wall] wall quantities are time averaged over [%.4e, %.4e] s "
-            "(%g%% start-up excluded)", static_cast<double>(wallAvgFrom),
-            static_cast<double>(props.endTime),
-            100.0*static_cast<double>(props.wallAvgStart)
-        );
-    }
-    else
-    {
-        LOG
-        (
-            0, "[wall] wall quantities are INSTANTANEOUS (wallAverage 0): "
-            "no time averaging, final-step values are written"
-        );
-    }
+    wallDiagFace.clear();
 }
 
 PetscErrorCode WaveOperator::computeFlux
 (
     const Real     dt,
-    const PetscInt step,
-    const Real     time
+    const PetscInt step
 )
 {
     const PetscInt nf = mesh.nFaces;
 
-    nIfStep = 0;
-    nBaseBad = 0;
-    nWallMassRes = 0;
+    nInterfaceFallbacks = 0;
+    nInvalidBaseCells = 0;
+    nWallMassResidual = 0;
 
     const Vec3 planeNormal(0, 0, 1);
-    //- Tangential derivatives come from the RECONSTRUCTED LSQ slopes
-    //- (Eq.53-54); see reconstruction.C.
+    //- Tangential derivatives come from the Scheme-B limited primitive
+    //- Green-Gauss slopes; see reconstruction.C.
 
-    for (Cons& w : increment) w = Cons();
+    for (ConservedState& w : increment) w = ConservedState();
 
     reserve(nf);
 
 
     //- F_W of every face, kept for the positivity factor below.
-    std::vector<Real>& faceMass   = buf.faceMass;
-    std::vector<Real>& faceEnergy = buf.faceEnergy;
+    std::vector<Real>& faceMassFlux   = buf.faceMassFlux;
+    std::vector<Real>& faceEnergyFlux = buf.faceEnergyFlux;
     std::vector<Vec3>& faceMom    = buf.faceMom;
     std::vector<Vec3>& wallCorrMom    = buf.wallCorrMom;
     std::vector<Real>& wallCorrEnergy = buf.wallCorrEnergy;
@@ -129,8 +133,8 @@ PetscErrorCode WaveOperator::computeFlux
     std::vector<Real>& wallTF   = buf.wallTF;
     std::vector<Vec3>& wallUF   = buf.wallUF;
 
-    std::fill(faceMass.begin(), faceMass.end(), Real(0));
-    std::fill(faceEnergy.begin(), faceEnergy.end(), Real(0));
+    std::fill(faceMassFlux.begin(), faceMassFlux.end(), Real(0));
+    std::fill(faceEnergyFlux.begin(), faceEnergyFlux.end(), Real(0));
     std::fill(faceMom.begin(), faceMom.end(), Vec3(0, 0, 0));
     std::fill(wallCorrMom.begin(), wallCorrMom.end(), Vec3(0, 0, 0));
     std::fill(wallCorrEnergy.begin(), wallCorrEnergy.end(), Real(0));
@@ -158,106 +162,114 @@ PetscErrorCode WaveOperator::computeFlux
         const bool liveOwner  = isResolvable(total[o]);
         const bool liveNeighbor = isResolvable(total[nb]);
 
-        Cons totL = recon.faceState(total, true,  o, f, e);
-        Cons totR = recon.faceState(total, false, nb, f, e);
+        ConservedState totL = reconstruction.faceState(total, true,  o, f, e);
+        ConservedState totR = reconstruction.faceState(total, false, nb, f, e);
 
-        if (!liveOwner)  totL = Cons();
-        if (!liveNeighbor) totR = Cons();
+        if (!liveOwner)  totL = ConservedState();
+        if (!liveNeighbor) totR = ConservedState();
 
-        //- Wave-projection inputs, paper form: the DETERMINISTIC model wave
-        //- share A0_k*U_face (Eq.17/80), built from the same face states the
-        //- b0 group uses.  They feed ONLY the vacuum semantics of a
-        //- one-side-dead face inside waveFlux; on a both-live face the b0
-        //- group is the FULL-state Eq.57 flux and the projections are never
-        //- read.  Scaling the conserved triple (rho, rhoU, rhoE) by A0 keeps
-        //- the state realizable and the O(A0) vacuum limit.
-        //- (The former Plan-2 book inputs and the three-tier repair layer
-        //- are removed: the differenced books are noise-dominated wherever
-        //- the wave share is small, and their sign decided the b0 structure
-        //- through the old bothLive predicate - on the Kn1 cylinder ~51% of
-        //- the faces switched to a book-state flux every step, which
-        //- suppressed the free-molecular upstream heat precursor.  The
-        //- books remain the Eq.80 residual diagnostic output only.)
-        Cons projL = recon.faceState(total, true,  o, f, e);
-        Cons projR = recon.faceState(total, false, nb, f, e);
-        if (liveOwner)
-        {
-            const Real a0L = horizon.A0Cell(static_cast<int>(o));
-            projL.rho *= a0L; projL.rhoU *= a0L; projL.rhoE *= a0L;
-        }
-        else
-        {
-            projL = Cons();
-        }
-        if (liveNeighbor)
-        {
-            const Real a0R = horizon.A0Cell(static_cast<int>(nb));
-            projR.rho *= a0R; projR.rhoU *= a0R; projR.rhoE *= a0R;
-        }
-        else
-        {
-            projR = Cons();
-        }
+        //- One-sided vacuum: the dead side is zeroed above, so interfaceState
+        //- returns the conservative-compatibility half-space target of the
+        //- live side.  The wave share enters only through the face A0/A1
+        //- weights supplied below, never baked into a projected state.
 
-        FaceGrad fgrad;
+        FaceGradient faceGradient;
         if (liveOwner && liveNeighbor)
         {
             const Vec3 dCell = mesh.cellCenter[nb] - mesh.cellCenter[o];
-            //- The compact formula below sums to g . (x_N - x_O), whose
-            //- component along the face normal is the normal derivative.
-            //- Dividing by the full centre distance would divide by g . t
-            //- instead, i.e. it projects the gradient on the centre line.
-            //- On a long thin cell that line is nearly tangential to the
-            //- face, so the tangential variation would be injected into the
-            //- normal NS stress.  Use the normal projection, as the wall
-            //- path already does.
+            //- Normal-projected center distance: dividing by the full center
+            //- line would leak tangential variation into the normal NS stress
+            //- on long thin cells.
             const Real lenNormal = std::fabs(dCell & e[0]);
             PetscCheck(lenNormal > VSMALL_, mesh.comm, PETSC_ERR_PLIB,
                        "degenerate cell-centre distance at face %d",
                        static_cast<int>(f));
             const Real invLenCellCenters = 1.0/lenNormal;
 
-            Cons cellOwner = total[o];
-            cellOwner.rhoU = localise(total[o].rhoU, e, nd);
-            Cons cellNeighbor = total[nb];
-            cellNeighbor.rhoU = localise(total[nb].rhoU, e, nd);
+            ConservedState cellOwner = total[o];
+            cellOwner.rhoU = globalToFaceFrame(total[o].rhoU, e, nd);
+            ConservedState cellNeighbor = total[nb];
+            cellNeighbor.rhoU = globalToFaceFrame(total[nb].rhoU, e, nd);
 
-            FaceGradCons gc;
-            gc.drho  = ((totL.rho  - cellOwner.rho)  + (cellNeighbor.rho  - totR.rho ))*invLenCellCenters;
-            gc.drhoE = ((totL.rhoE - cellOwner.rhoE) + (cellNeighbor.rhoE - totR.rhoE))*invLenCellCenters;
-            for (PetscInt a = 0; a < nd; ++a)
+            const WaveInterfaceState ifs = interfaceState(0, nd, gas, totL, totR, &nInterfaceFallbacks);
+            PrimitiveState pO, pN;
+            if (conservedToPrimitive(cellOwner, gas, pO)
+                && conservedToPrimitive(cellNeighbor, gas, pN))
             {
-                gc.drhoU[a] = ((totL.rhoU[a] - cellOwner.rhoU[a])
-                             + (cellNeighbor.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
+                //- Eq.(54)-(55): build the A1 gradient from the independent
+                //- cell-center jump rather than the limited face slopes, so
+                //- viscous/heat damping survives where a limiter clips an
+                //- extremum.  Tangential skew is removed below.
+                faceGradient.drho[0] = (pN.rho - pO.rho)*invLenCellCenters;
+                faceGradient.dT[0]   = (pN.T   - pO.T  )*invLenCellCenters;
+                for (PetscInt a = 0; a < nd; ++a)
+                {
+                    faceGradient.du[a][0] = (pN.U[a] - pO.U[a])*invLenCellCenters;
+                }
             }
-
-            const GksState ifs = interfaceState(0, nd, gas, totL, totR, &nIfStep);
-            consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
-            const FaceTanGrad& tg = recon.faceTangentialGrad(f);
-            fillTangentialGrad(fgrad, tg, e, nd);
-            applySkewCorrection(fgrad, dCell, e, nd);
+            else
+            {
+                ConservedGradient gc;
+                gc.drho  = ((totL.rho  - cellOwner.rho)  + (cellNeighbor.rho  - totR.rho ))*invLenCellCenters;
+                gc.drhoE = ((totL.rhoE - cellOwner.rhoE) + (cellNeighbor.rhoE - totR.rhoE))*invLenCellCenters;
+                for (PetscInt a = 0; a < nd; ++a)
+                {
+                    gc.drhoU[a] = ((totL.rhoU[a] - cellOwner.rhoU[a])
+                                 + (cellNeighbor.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
+                }
+                consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, faceGradient);
+            }
+            const FaceTangentialGradient& tangentialGrad = reconstruction.faceTangentialGrad(f);
+            fillTangentialGrad(faceGradient, tangentialGrad, e, nd);
+            applySkewCorrection(faceGradient, dCell, e, nd);
         }
 
-        //- Single interface construction: the face eta follows the paper
-        //- closure eta_ij = T_ij*nu_ij (tau_ij the arithmetic mean via the
-        //- harmonic nu mean) and the face tau comes from the same harmonic
-        //- mean of the two collision frequencies.
-        const FaceWeights fw = KineticHorizon::internalFace
-        (
-            horizon.horizonTime(static_cast<int>(o)),
-            horizon.horizonTime(static_cast<int>(nb)),
-            nu[o], nu[nb]
-        );
+        //- Face horizon closure: both-live uses the paper face ratio
+        //- eta_ij = T_ij*nu_ij; one-sided vacuum takes the live-side cell
+        //- eta/nu directly (the vacuum side has no relaxation state and must
+        //- not force the harmonic mean nu_ij -> 0).  Both-dead stays zero.
+        FaceWeights fw;
+        if (liveOwner && liveNeighbor)
+        {
+            const WaveInterfaceState faceSt =
+                interfaceState(0, nd, gas, totL, totR, nullptr);
+            const Real nuFace = faceCollisionFrequency(faceSt, props, gas);
+            const Vec3& nrm = mesh.faceNormal[f];
+            const Real dL = std::max(std::fabs(
+                (mesh.faceCenter[f] - mesh.cellCenter[o]) & nrm), VSMALL_);
+            const Real dR = std::max(std::fabs(
+                (mesh.faceCenter[f] - mesh.cellCenter[nb]) & nrm), VSMALL_);
+            fw = KineticHorizon::internalFace
+            (
+                horizon.horizonTime(static_cast<int>(o)),
+                horizon.horizonTime(static_cast<int>(nb)),
+                dL, dR, nuFace
+            );
+        }
+        else if (liveOwner)
+        {
+            fw = KineticHorizon::singleSidedFace
+            (
+                horizon.cellEta(static_cast<int>(o)), nu[o]
+            );
+        }
+        else if (liveNeighbor)
+        {
+            fw = KineticHorizon::singleSidedFace
+            (
+                horizon.cellEta(static_cast<int>(nb)), nu[nb]
+            );
+        }
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
-            0, nd, gas, totL, totR, fgrad, false,
-            fw, dt, fluxFace, false, &projL, &projR, &nIfStep
+            0, nd, gas, totL, totR, faceGradient, false,
+            fw, dt, fluxFace, false, &nInterfaceFallbacks
         );
-        faceMass[f] = fluxFace[0];
+        faceMassFlux[f] = fluxFace[0];
         faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
-        faceEnergy[f] = fluxFace[1 + nd];
+        faceEnergyFlux[f] = fluxFace[1 + nd];
 
     }
 
@@ -265,69 +277,39 @@ PetscErrorCode WaveOperator::computeFlux
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] != FaceKind::processor) continue;
-        if (!recon.hasNbr[f]) continue;
+        if (!reconstruction.hasNeighborPack[f]) continue;
         const PetscInt o = mesh.faceOwner[f];
-        if (!mesh.owned(o)) continue;
+        if (!mesh.isOwned(o)) continue;
         const PetscInt ghost = mesh.faceNeighbor[f];
 
-        const PetscInt otherRank = recon.procRank[f];
+        const PetscInt otherRank = reconstruction.processorRank[f];
         const bool flip = (static_cast<PetscInt>(PetscGlobalRank) > otherRank);
         const Vec3 nCan = flip ? (-mesh.faceNormal[f]) : mesh.faceNormal[f];
 
         Vec3 e[3];
         faceFrame(nCan, nd, planeNormal, e);
 
-        const FacePack& pk = recon.nbrPacks[f];
+        const FacePack& neighborPack = reconstruction.neighborPacks[f];
 
         const bool liveOwner = isResolvable(total[o]);
-        const bool liveGhost = isResolvable(pk.cell);
+        const bool liveGhost = isResolvable(neighborPack.cellState);
 
-        Cons totLocal = recon.faceState(total, true, o, f, e);
-        if (!liveOwner) totLocal = Cons();
+        ConservedState totLocal = reconstruction.faceState(total, true, o, f, e);
+        if (!liveOwner) totLocal = ConservedState();
 
-        Cons totOther;
-        totOther.rho  = pk.tot.rho;
-        totOther.rhoU = localise(pk.tot.rhoU, e, nd);  // pack is global momentum
-        totOther.rhoE = pk.tot.rhoE;
-        if (!liveGhost) totOther = Cons();
+        ConservedState totOther;
+        totOther.rho  = neighborPack.totalState.rho;
+        totOther.rhoU = globalToFaceFrame(neighborPack.totalState.rhoU, e, nd);  // pack is global momentum
+        totOther.rhoE = neighborPack.totalState.rhoE;
+        if (!liveGhost) totOther = ConservedState();
 
-        //- Wave-projection inputs, paper form (Eq.17/80): the DETERMINISTIC
-        //- model wave share A0_k*U_face, built from the face-reconstructed
-        //- TOTAL state - never from the wave ledger.  The ledger's
-        //- rho-noise (parcel Poisson fluctuations) is the same order as the
-        //- true Kn1-upstream wave share A0 ~ 0.5%, so any book-sign
-        //- predicate on it would keep flipping the b0 structure on about
-        //- half of the faces every step and scrub the free-molecular
-        //- upstream precursor (the historical cylinder Kn1 bug).  The
-        //- ledger stays in the Eq.(80) residual diagnostics only.
-        //- Dead side -> exactly zero (vacuum, O(A0) limit of Prop.2).
-        Cons projLocal = recon.faceState(total, true, o, f, e);
-        if (liveOwner)
-        {
-            const Real a0L = horizon.A0Cell(static_cast<int>(o));
-            projLocal.rho  *= a0L;
-            projLocal.rhoU *= a0L;
-            projLocal.rhoE *= a0L;
-        }
-        else { projLocal = Cons(); }
+        //- One-sided vacuum: dead side is zeroed above; interfaceState on the
+        //- canonical pair returns the half-space target of the live side and
+        //- the face A0/A1 comes from the live cell below.
+        const ConservedState totL = flip ? totOther : totLocal;
+        const ConservedState totR = flip ? totLocal : totOther;
 
-        Cons projOther = pk.tot;              //- remote face-reconstructed TOTAL
-        projOther.rhoU = localise(pk.tot.rhoU, e, nd);
-        if (liveGhost)
-        {
-            const Real a0R = pk.a0Cell;       //- remote A0, computed by its owner rank
-            projOther.rho  *= a0R;
-            projOther.rhoU *= a0R;
-            projOther.rhoE *= a0R;
-        }
-        else { projOther = Cons(); }
-        const Cons& projLRef = flip ? projOther : projLocal;
-        const Cons& projRRef = flip ? projLocal : projOther;
-
-        const Cons totL = flip ? totOther : totLocal;
-        const Cons totR = flip ? totLocal : totOther;
-
-        FaceGrad fgrad;
+        FaceGradient faceGradient;
         if (liveOwner && liveGhost)
         {
             const Vec3 dCell = mesh.cellCenter[ghost] - mesh.cellCenter[o];
@@ -337,147 +319,221 @@ PetscErrorCode WaveOperator::computeFlux
                        static_cast<int>(f));
             const Real invLenCellCenters = 1.0/lenNormal;
 
-            //- The neighbour rank ships its cell-centre state in the face pack
+            //- The neighbor rank ships its cell-center state in the face pack
             //- in the global momentum frame.
-            Cons cellGhost;
-            cellGhost.rho  = pk.cell.rho;
-            cellGhost.rhoU = localise(pk.cell.rhoU, e, nd);
-            cellGhost.rhoE = pk.cell.rhoE;
+            ConservedState ghostCellState;
+            ghostCellState.rho  = neighborPack.cellState.rho;
+            ghostCellState.rhoU = globalToFaceFrame(neighborPack.cellState.rhoU, e, nd);
+            ghostCellState.rhoE = neighborPack.cellState.rhoE;
 
-            Cons cellOwner = total[o];
-            cellOwner.rhoU = localise(total[o].rhoU, e, nd);
-            const Cons cellL = flip ? cellGhost : cellOwner;
-            const Cons cellR = flip ? cellOwner : cellGhost;
+            ConservedState cellOwner = total[o];
+            cellOwner.rhoU = globalToFaceFrame(total[o].rhoU, e, nd);
+            const ConservedState cellL = flip ? ghostCellState : cellOwner;
+            const ConservedState cellR = flip ? cellOwner : ghostCellState;
 
-            FaceGradCons gc;
-            gc.drho  = ((totL.rho  - cellL.rho)  + (cellR.rho  - totR.rho ))*invLenCellCenters;
-            gc.drhoE = ((totL.rhoE - cellL.rhoE) + (cellR.rhoE - totR.rhoE))*invLenCellCenters;
-            for (PetscInt a = 0; a < nd; ++a)
+            const WaveInterfaceState ifs = interfaceState(0, nd, gas, totL, totR, &nInterfaceFallbacks);
+            PrimitiveState pCL, pCR;
+            if (conservedToPrimitive(cellL, gas, pCL)
+                && conservedToPrimitive(cellR, gas, pCR))
             {
-                gc.drhoU[a] = ((totL.rhoU[a] - cellL.rhoU[a])
-                             + (cellR.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
+                //- WPD-I Eq.(54)-(55): identical cell-center jump to the
+                //- internal faces, expressed in the canonical orientation
+                //- (cellL -> cellR along e[0]).  This keeps the A1 viscous
+                //- and heat flux independent of the MPI partition.
+                faceGradient.drho[0] = (pCR.rho - pCL.rho)*invLenCellCenters;
+                faceGradient.dT[0]   = (pCR.T   - pCL.T  )*invLenCellCenters;
+                for (PetscInt a = 0; a < nd; ++a)
+                {
+                    faceGradient.du[a][0] = (pCR.U[a] - pCL.U[a])*invLenCellCenters;
+                }
             }
-
-            const GksState ifs = interfaceState(0, nd, gas, totL, totR, &nIfStep);
-            consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
-            const FaceTanGrad& tg = recon.faceTangentialGrad(f);
-            fillTangentialGrad(fgrad, tg, e, nd);
-            applySkewCorrection(fgrad, dCell, e, nd);
+            else
+            {
+                ConservedGradient gc;
+                gc.drho  = ((totL.rho  - cellL.rho)  + (cellR.rho  - totR.rho ))*invLenCellCenters;
+                gc.drhoE = ((totL.rhoE - cellL.rhoE) + (cellR.rhoE - totR.rhoE))*invLenCellCenters;
+                for (PetscInt a = 0; a < nd; ++a)
+                {
+                    gc.drhoU[a] = ((totL.rhoU[a] - cellL.rhoU[a])
+                                 + (cellR.rhoU[a] - totR.rhoU[a]))*invLenCellCenters;
+                }
+                consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, faceGradient);
+            }
+            const FaceTangentialGradient& tangentialGrad = reconstruction.faceTangentialGrad(f);
+            fillTangentialGrad(faceGradient, tangentialGrad, e, nd);
+            applySkewCorrection(faceGradient, dCell, e, nd);
         }
 
         //- The owner's horizon time, eta and nu arrive in the face pack: a
         //- ghost cell cannot recompute them, because its local face set is
-        //- truncated.  The face weights follow the same paper closure as an
-        //- internal face.
-        const Real nuG = pk.nu;
+        //- truncated.  Both-live uses the face closure; one-sided vacuum uses
+        //- the live cell directly (local owner or remote pack copy).
         const Real tOwner = horizon.horizonTime(static_cast<int>(o));
-        const FaceWeights fw = KineticHorizon::internalFace
-        (
-            flip ? pk.Tcell : tOwner,
-            flip ? tOwner  : pk.Tcell,
-            flip ? nuG : nu[o],
-            flip ? nu[o] : nuG
-        );
+        FaceWeights fw;
+        if (liveOwner && liveGhost)
+        {
+            const WaveInterfaceState faceSt =
+                interfaceState(0, nd, gas, totL, totR, nullptr);
+            const Real nuFace = faceCollisionFrequency(faceSt, props, gas);
+            const Real dOwner = std::max(std::fabs(
+                (mesh.faceCenter[f] - mesh.cellCenter[o]) & e[0]), VSMALL_);
+            const Real dGhost = std::max(std::fabs(
+                (mesh.faceCenter[f] - mesh.cellCenter[ghost]) & e[0]),
+                VSMALL_);
+            const Real dL = flip ? dGhost : dOwner;
+            const Real dR = flip ? dOwner : dGhost;
+            fw = KineticHorizon::internalFace
+            (
+                flip ? neighborPack.cellTemperature : tOwner,
+                flip ? tOwner  : neighborPack.cellTemperature,
+                dL, dR, nuFace
+            );
+        }
+        else if (liveOwner)
+        {
+            fw = KineticHorizon::singleSidedFace
+            (
+                horizon.cellEta(static_cast<int>(o)), nu[o]
+            );
+        }
+        else if (liveGhost)
+        {
+            fw = KineticHorizon::singleSidedFace(neighborPack.cellEta, neighborPack.nu);
+        }
 
         Real fluxFace[NQMAX] = {};
         waveFlux
         (
-            0, nd, gas, totL, totR, fgrad, false,
-            fw, dt, fluxFace, false, &projLRef, &projRRef, &nIfStep
+            0, nd, gas, totL, totR, faceGradient, false,
+            fw, dt, fluxFace, false, &nInterfaceFallbacks
         );
 
         //- Canonical F points from the lower-rank cell to the higher one; the
         //- local outward flux is +F on the lower rank and -F on the higher one.
         const Real sgn = flip ? Real(-1) : Real(1);
-        faceMass[f]   = sgn*fluxFace[0];
+        faceMassFlux[f]   = sgn*fluxFace[0];
         faceMom[f]    = sgn*globalMomentumFlux(fluxFace, e, nd);
-        faceEnergy[f] = sgn*fluxFace[1 + nd];
+        faceEnergyFlux[f] = sgn*fluxFace[1 + nd];
     }
 
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] != FaceKind::boundary) continue;
         const PetscInt o = mesh.faceOwner[f];
-        if (!mesh.owned(o)) continue;
+        if (!mesh.isOwned(o)) continue;
 
         Vec3 e[3];
         faceFrame(mesh.faceNormal[f], nd, planeNormal, e);
 
         const bool liveOwner = isResolvable(total[o]);
+        const PetscInt patchIndex = mesh.facePatch[f];
+        const bool vacPatch = patchIndex >= 0
+            && mesh.patches[patchIndex].kind == PatchKind::vacuum;
+        const bool mirrorPatch = patchIndex >= 0
+            && (mesh.patches[patchIndex].kind == PatchKind::symmetry
+                || mesh.patches[patchIndex].kind == PatchKind::wedge
+                || mesh.patches[patchIndex].kind == PatchKind::slipWall);
 
-        Cons totL = recon.faceState(total, true, o, f, e);
-        if (!liveOwner) totL = Cons();
-        Prim primTL;
-        consToPrim(totL, gas, primTL);
+        ConservedState totL = reconstruction.faceState(total, true, o, f, e);
+        if (!liveOwner) totL = ConservedState();
+        PrimitiveState primTL;
+        conservedToPrimitive(totL, gas, primTL);
+
+        //- Symmetry / wedge / slip-wall planes are impermeable: the face state
+        //- must have zero normal velocity.  On a one-cell axisymmetric wedge the
+        //- cell-center velocity is not in the face frame (the radial velocity
+        //- acquires an azimuthal component), so the reconstructed face state
+        //- otherwise carries a spurious u_n.  Reflecting it in the ghost then
+        //- makes interfaceState() a truncated half-space mixture whose pressure
+        //- is below the physical wall pressure.
+        if (liveOwner && mirrorPatch)
+        {
+            primTL.U[0] = Real(0);
+            ConservedState w = ConservedState();
+            w.rho  = primTL.rho;
+            w.rhoE = primTL.rho
+                *(0.5*magSqr(primTL.U) + 0.5*gas.dof()*gas.R*primTL.T);
+            for (PetscInt k = 0; k < nd; ++k)
+            {
+                w.rhoU[k] = primTL.rho*primTL.U[k];
+            }
+            totL = w;
+        }
 
         WallFace wf;
         PetscCall(wallSolve.solve(f, primTL, e, wf));
-        const Cons& consR = wf.ghost;
+        const ConservedState& consR = wf.ghost;
         wallRhoF[f]       = wf.rhoGhost;
         wallTF[f]         = wf.Tghost;
         wallUF[f]         = wf.Ughost;
-        wallCorrMom[f]    = wf.corrMom;
-        wallCorrEnergy[f] = wf.corrEnergy;
+        wallCorrMom[f]    = wf.particleMomentumCorrection;
+        wallCorrEnergy[f] = wf.particleEnergyCorrection;
 
         //- The A1 group uses the imposed ghost derivative.  The gas-side
         //- one-sided slope is recorded below for diagnosis only: at eta ~ O(1)
         //- the wall-adjacent cell can contain an extremum (Couette: u
         //- overshoots Uw and T has a minimum), so that slope flips sign and
         //- must not feed the closure.
-        Cons cellOwner = total[o];
-        cellOwner.rhoU = localise(total[o].rhoU, e, nd);
-        Prim pCell;
-        consToPrim(cellOwner, gas, pCell);
+        ConservedState cellOwner = total[o];
+        cellOwner.rhoU = globalToFaceFrame(total[o].rhoU, e, nd);
+        PrimitiveState pCell;
+        conservedToPrimitive(cellOwner, gas, pCell);
 
-        const Real invDn = 1.0/wf.dn;
-        FaceGradCons gc;
-        gc.drho  = (consR.rho  - cellOwner.rho )*invDn;
-        gc.drhoE = (consR.rhoE - cellOwner.rhoE)*invDn;
+        const Real inverseNormalDistance = 1.0/wf.normalDistance;
+        ConservedGradient gc;
+        gc.drho  = (consR.rho  - cellOwner.rho )*inverseNormalDistance;
+        gc.drhoE = (consR.rhoE - cellOwner.rhoE)*inverseNormalDistance;
         for (PetscInt a = 0; a < nd; ++a)
         {
-            gc.drhoU[a] = (consR.rhoU[a] - cellOwner.rhoU[a])*invDn;
+            gc.drhoU[a] = (consR.rhoU[a] - cellOwner.rhoU[a])*inverseNormalDistance;
         }
 
-        FaceGrad fgrad;
-        GksState ifs;
-        if (liveOwner)
+        FaceGradient faceGradient;
+        WaveInterfaceState ifs;
+        if (liveOwner && !vacPatch)
         {
-            ifs = interfaceState(0, nd, gas, totL, consR, &nIfStep);
-            consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, fgrad);
-            const FaceTanGrad& tg = recon.faceTangentialGrad(f);
-            fillTangentialGrad(fgrad, tg, e, nd);
+            ifs = interfaceState(0, nd, gas, totL, consR, &nInterfaceFallbacks);
+            consGradToPrim(gc, ifs.rho, ifs.U, ifs.T, gas, 0, faceGradient);
+            const FaceTangentialGradient& tangentialGrad = reconstruction.faceTangentialGrad(f);
+            fillTangentialGrad(faceGradient, tangentialGrad, e, nd);
         }
+        //- A vacuum boundary is a one-sided live-vacuum face: there is no
+        //- two-sided spatial reconstruction, so a_ij = 0 and (Eq.55) gives
+        //- lambda_t = 0, hence faceGradient = 0 and Mdt = 0.  The wave flux reduces
+        //- to A0_live * F_E(U_Gamma) with U_Gamma the half-space
+        //- compatibility target of the live owner.
 
         //- Wall rule: no exterior fluid cell exists, so the owner cell
-        //- supplies eta and nu of the face.
+        //- supplies eta and nu of the face.  A vacuum patch uses the same
+        //- one-sided live-cell closure.
         const FaceWeights fw = liveOwner
-            ? KineticHorizon::wallFace
-              (
-                  horizon.etaCell(static_cast<int>(o)),
-                  nu[o]
-              )
+            ? (vacPatch
+                ? KineticHorizon::singleSidedFace
+                  (
+                      horizon.cellEta(static_cast<int>(o)),
+                      nu[o]
+                  )
+                : KineticHorizon::wallFace
+                  (
+                      horizon.cellEta(static_cast<int>(o)),
+                      nu[o]
+                  ))
             : FaceWeights{};
-        const PetscInt pkv = mesh.facePatch[f];
 
-        //- All solid walls use the ghost-cell form of WPD-II Eq.(45)-(46):
-        //- the imposed wall state enters the half-space equilibrium state,
-        //- A0 weights the equilibrium group, A1 weights the NS + Shakhov
-        //- group, and bt*Mdt carries the time derivative.  This is the
-        //- standard UGKS/UGKWP wall construction (ghost-cell boundary
-        //- flux).  Do NOT add characteristicWallCorrection on this path:
-        //- waveFlux already includes both bt*Mdt and the Shakhov correction
-        //- in its A1 group, so an extra patch would double count.
-        if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::isothermalWall)
+        //- Solid wall: ghost-cell WPD-II Eq.(45)-(46).  The imposed wall
+        //- state supplies the half-space equilibrium, A0 weights it, and
+        //- waveFlux carries the A1 NS/Shakhov and Mdt wall terms.
+        if (patchIndex >= 0 && mesh.patches[patchIndex].kind == PatchKind::isothermalWall)
         {
             Real fluxFace[NQMAX] = {};
             waveFlux
             (
-                0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
-                fw, dt, fluxFace, false, nullptr, nullptr, &nIfStep
+                0, nd, gas, totL, consR, faceGradient, wf.boundaryConditionIsWall,
+                fw, dt, fluxFace, false, &nInterfaceFallbacks
             );
-            faceMass[f]   = fluxFace[0];
+            faceMassFlux[f]   = fluxFace[0];
             faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
-            faceEnergy[f] = fluxFace[1 + nd];
+            faceEnergyFlux[f] = fluxFace[1 + nd];
         }
         else
         {
@@ -486,49 +542,44 @@ PetscErrorCode WaveOperator::computeFlux
             //- cell's face weights.
             waveFlux
             (
-                0, nd, gas, totL, consR, fgrad, wf.bcIsWall,
-                fw, dt, fluxFace, wf.mirror, nullptr, nullptr, &nIfStep
+                0, nd, gas, totL, consR, faceGradient, wf.boundaryConditionIsWall,
+                fw, dt, fluxFace, wf.mirror, &nInterfaceFallbacks
             );
-            faceMass[f]   = fluxFace[0];
+            faceMassFlux[f]   = fluxFace[0];
             faceMom[f]    = globalMomentumFlux(fluxFace, e, nd);
-            faceEnergy[f] = fluxFace[1 + nd];
+            faceEnergyFlux[f] = fluxFace[1 + nd];
         }
-        if (pkv >= 0 && mesh.patches[pkv].kind == PatchKind::vacuum
-            && faceMass[f] < 0)
+        if (patchIndex >= 0 && mesh.patches[patchIndex].kind == PatchKind::vacuum
+            && faceMassFlux[f] < 0)
         {
-            faceMass[f]   = Real(0);
+            faceMassFlux[f]   = Real(0);
             faceMom[f]    = Vec3(0, 0, 0);
-            faceEnergy[f] = Real(0);
+            faceEnergyFlux[f] = Real(0);
         }
     }
 
-    //- B3: mass limiter of the wave flux.  The wave outflow of a cell may not
-    //- exceed the mass it actually holds after the parcels of this step have
-    //- left; otherwise a strong expansion or a near-vacuum interface can drive
-    //- rho negative.  The parcel crossing is exact and is booked against the
-    //- same budget, so only the wave part is scaled.  theta is derived per
-    //- cell from local data, exchanged for the ghost cells, and applied per
-    //- face with the DONOR cell's factor (the receiving cell is never
-    //- throttled, which keeps a vacuum interface open).
+    //- B3 wave mass limiter: scale only the wave part so the donor cell
+    //- cannot lose more mass than remains after its parcels leave.  The
+    //- donor factor is exchanged to ghost cells and applied per face.
     nThetaLimited = 0;
     nEnergyBacktrack = 0;
     nThetaFaces = 0;
     {
         const PetscInt nc = mesh.nCells;
-        std::vector<Real>& outWM = buf.outWaveMass;
-        std::vector<Real>& outWE = buf.outWaveEnergy;
-        std::vector<Vec3>& outWV = buf.outWaveMom;
-        std::vector<Real>& outPM = buf.outPartMass;
-        std::vector<Real>& outPE = buf.outPartEnergy;
-        std::vector<Vec3>& outPV = buf.outPartMom;
+        std::vector<Real>& outWaveMass = buf.outWaveMass;
+        std::vector<Real>& outWaveEnergy = buf.outWaveEnergy;
+        std::vector<Vec3>& outWaveMomentum = buf.outWaveMom;
+        std::vector<Real>& outParticleMass = buf.outParticleMass;
+        std::vector<Real>& outParticleEnergy = buf.outParticleEnergy;
+        std::vector<Vec3>& outParticleMomentum = buf.outParticleMomentum;
         std::vector<Real>& ctheta = buf.cellTheta;
 
-        std::fill(outWM.begin(), outWM.end(), Real(0));
-        std::fill(outWE.begin(), outWE.end(), Real(0));
-        std::fill(outWV.begin(), outWV.end(), Vec3(0, 0, 0));
-        std::fill(outPM.begin(), outPM.end(), Real(0));
-        std::fill(outPE.begin(), outPE.end(), Real(0));
-        std::fill(outPV.begin(), outPV.end(), Vec3(0, 0, 0));
+        std::fill(outWaveMass.begin(), outWaveMass.end(), Real(0));
+        std::fill(outWaveEnergy.begin(), outWaveEnergy.end(), Real(0));
+        std::fill(outWaveMomentum.begin(), outWaveMomentum.end(), Vec3(0, 0, 0));
+        std::fill(outParticleMass.begin(), outParticleMass.end(), Real(0));
+        std::fill(outParticleEnergy.begin(), outParticleEnergy.end(), Real(0));
+        std::fill(outParticleMomentum.begin(), outParticleMomentum.end(), Vec3(0, 0, 0));
         std::fill(ctheta.begin(), ctheta.end(), Real(1));
 
         for (PetscInt f = 0; f < nf; ++f)
@@ -540,58 +591,58 @@ PetscErrorCode WaveOperator::computeFlux
                                 || mesh.faceKind[f] == FaceKind::processor);
             const Real s = dt*mesh.faceArea[f];
 
-            const Real wm = s*faceMass[f];
-            const Real we = s*faceEnergy[f];
-            const Vec3 wv = s*faceMom[f];
-            const Real pm = pws.crossedMass[f];
-            const Real pe = pws.crossedEnergy[f];
-            const Vec3 pv = pws.crossedMomentum[f];
+            const Real waveMass = s*faceMassFlux[f];
+            const Real waveEnergy = s*faceEnergyFlux[f];
+            const Vec3 waveMomentum = s*faceMom[f];
+            const Real particleMass = particleWorkspace.crossedMass[f];
+            const Real particleEnergy = particleWorkspace.crossedEnergy[f];
+            const Vec3 particleMomentum = particleWorkspace.crossedMomentum[f];
 
-            if (wm > 0)
+            if (waveMass > 0)
             {
-                outWM[o] += wm; outWE[o] += we; outWV[o] += wv;
+                outWaveMass[o] += waveMass; outWaveEnergy[o] += waveEnergy; outWaveMomentum[o] += waveMomentum;
             }
-            else if (wm < 0 && twoSided)
+            else if (waveMass < 0 && twoSided)
             {
-                outWM[nb] -= wm; outWE[nb] -= we; outWV[nb] -= wv;
+                outWaveMass[nb] -= waveMass; outWaveEnergy[nb] -= waveEnergy; outWaveMomentum[nb] -= waveMomentum;
             }
-            if (pm > 0)
+            if (particleMass > 0)
             {
-                outPM[o] += pm; outPE[o] += pe; outPV[o] += pv;
+                outParticleMass[o] += particleMass; outParticleEnergy[o] += particleEnergy; outParticleMomentum[o] += particleMomentum;
             }
-            else if (pm < 0 && twoSided)
+            else if (particleMass < 0 && twoSided)
             {
-                outPM[nb] -= pm; outPE[nb] -= pe; outPV[nb] -= pv;
+                outParticleMass[nb] -= particleMass; outParticleEnergy[nb] -= particleEnergy; outParticleMomentum[nb] -= particleMomentum;
             }
         }
 
         for (PetscInt c = 0; c < nc; ++c)
         {
-            if (!mesh.owned(c)) continue;
-            const Cons& w = total[c];
+            if (!mesh.isOwned(c)) continue;
+            const ConservedState& w = total[c];
             const Real V = mesh.cellVolume[c];
             const Real rhoV = w.rho*V;
-            const Real budget = std::max(Real(0), rhoV - outPM[c]);
+            const Real budget = std::max(Real(0), rhoV - outParticleMass[c]);
 
             Real th = 1.0;
-            if (outWM[c] > budget)
+            if (outWaveMass[c] > budget)
             {
-                th = (outWM[c] > VSMALL_) ? budget/outWM[c] : Real(0);
+                th = (outWaveMass[c] > VSMALL_) ? budget/outWaveMass[c] : Real(0);
             }
 
             //- Energy backtracking.  Inflows are ignored, which is the
             //- worst case: a realizable influx can only raise eInt.
             Real thTry = th;
-            bool ok = !(outWM[c] > 0);
+            bool ok = !(outWaveMass[c] > 0);
             for (int it = 0; it < 6; ++it)
             {
-                const Real rhoN = (rhoV - thTry*outWM[c] - outPM[c])/V;
+                const Real rhoN = (rhoV - thTry*outWaveMass[c] - outParticleMass[c])/V;
                 if (rhoN > 0)
                 {
                     const Vec3 momN =
-                        (w.rhoU*V - thTry*outWV[c] - outPV[c])/V;
+                        (w.rhoU*V - thTry*outWaveMomentum[c] - outParticleMomentum[c])/V;
                     const Real EN =
-                        (w.rhoE*V - thTry*outWE[c] - outPE[c])/V;
+                        (w.rhoE*V - thTry*outWaveEnergy[c] - outParticleEnergy[c])/V;
                     const Real eInt = EN - 0.5*magSqr(momN)/rhoN;
                     if (eInt > 0) { ok = true; break; }
                 }
@@ -603,34 +654,24 @@ PetscErrorCode WaveOperator::computeFlux
             ctheta[c] = thTry;
         }
 
-        PetscCall(recon.exchangeTheta(ctheta));
+        PetscCall(reconstruction.exchangeTheta(ctheta));
     }
 
-    //- B4: symmetric positivity factor.  The wave increment is the
-    //- A0(etaFace)-weighted equilibrium flux plus the A1(etaFace) Navier-Stokes
-    //- and b_t groups of one interface state; that combination is not the flux
-    //- of a single realizable state, so a cell whose neighbour has a much
-    //- larger etaFace can receive a momentum-heavy increment that leaves
-    //- eInt < 0.  The admissible set
-    //-     G = { (rho, m, E) : rho > 0, E - |m|^2/(2 rho) > 0 }
-    //- is convex (Zhang & Shu, JCP 229 (2010), Lemma 2.1).  Along the affine
-    //- path U(beta) = U(0) + beta*dU_wave the admissible beta therefore form
-    //- an interval [0, beta*].  If the unlimited update leaves G, Q(beta) =
-    //- E(beta) rho(beta) - |m(beta)|^2/2 has a positive root by the
-    //- intermediate value theorem, and the root is found exactly.  One
-    //- factor per face (the minimum of the two sides) keeps mass, momentum
-    //- and energy conservative, unlike a cell-local rescaling.
+    //- B4 symmetric positivity limiter: the mixed A0/A1 wave increment can
+    //- leave eInt < 0.  Along the affine path U + beta*dU the admissible set
+    //- is convex, so one exact factor per face keeps the update realizable
+    //- and conservative.
     nPosLimited = 0;
     nPosFaces = 0;
     {
         const PetscInt nc = mesh.nCells;
-        std::vector<Real>& outWM = buf.outWaveMass;
-        std::vector<Real>& outWE = buf.outWaveEnergy;
-        std::vector<Vec3>& outWV = buf.outWaveMom;
+        std::vector<Real>& outWaveMass = buf.outWaveMass;
+        std::vector<Real>& outWaveEnergy = buf.outWaveEnergy;
+        std::vector<Vec3>& outWaveMomentum = buf.outWaveMom;
         //- Written by the boundary completion below, hence not const.
-        std::vector<Real>& outPM = buf.outPartMass;
-        std::vector<Real>& outPE = buf.outPartEnergy;
-        std::vector<Vec3>& outPV = buf.outPartMom;
+        std::vector<Real>& outParticleMass = buf.outParticleMass;
+        std::vector<Real>& outParticleEnergy = buf.outParticleEnergy;
+        std::vector<Vec3>& outParticleMomentum = buf.outParticleMomentum;
         std::vector<Real>& cpos = buf.cellPos;
         std::vector<Real>& fpos = buf.facePos;
 
@@ -647,34 +688,26 @@ PetscErrorCode WaveOperator::computeFlux
         {
             if (mesh.faceKind[f] != FaceKind::boundary) continue;
             const PetscInt o = mesh.faceOwner[f];
-            if (!mesh.owned(o)) continue;
-            const Real sb = dt*mesh.faceArea[f];
-            const Real pm = sb*pws.crossedMass[f];
-            if (pm > 0) continue;   //- already booked by the B3 pass
-            outPM[o] += pm;
-            outPE[o] += sb*pws.crossedEnergy[f];
-            outPV[o] += sb*pws.crossedMomentum[f];
+            if (!mesh.isOwned(o)) continue;
+            //- crossedMass/Energy/Momentum are already step masses (kg), the
+            //- same unit as s*faceMassFlux; they must not be multiplied by the
+            //- face step volume again.
+            const Real particleMass = particleWorkspace.crossedMass[f];
+            if (particleMass > 0) continue;   //- already booked by the B3 pass
+            outParticleMass[o] += particleMass;
+            outParticleEnergy[o] += particleWorkspace.crossedEnergy[f];
+            outParticleMomentum[o] += particleWorkspace.crossedMomentum[f];
         }
 
-        //- Vacuum-side exemption.  A cell emptied by the vacuum projection
-        //- has Ar <= 0 and therefore cellFactor 0; with the symmetric min
-        //- this bolts the shared face shut and blocks the continuum
-        //- neighbour from refilling it, which turns the interface into a
-        //- one-way valve: inflow from healthy donors keeps its full rate
-        //- while the accumulating neighbour cannot push mass back into the
-        //- vacuum cell (w22 wall-pressure audit).  A vacuum side has no
-        //- outflow of its own to protect, and receiving the wave flux can
-        //- only make it non-empty again (the interface state it receives is
-        //- realizable by construction), so for internal faces touching a
-        //- vacuum side the factor is the non-vacuum side's factor.
-        //- Processor faces keep the symmetric min: the remote rank's vacuum
-        //- state is not visible here.
+        //- Vacuum-side exemption: an empty cell has no outflow to protect,
+        //- so internal faces touching it use the live side's factor.  Keep
+        //- the symmetric minimum on processor faces (remote state unseen).
         std::vector<char> vacFlag(static_cast<std::size_t>(nc), 0);
         for (PetscInt c = 0; c < nc; ++c)
         {
-            if (!mesh.owned(c)) continue;
+            if (!mesh.isOwned(c)) continue;
             const Real Ar = total[c].rho*mesh.cellVolume[c]
-                          - buf.outPartMass[c];
+                          - buf.outParticleMass[c];
             if (!(Ar > 0)) vacFlag[c] = 1;
         }
 
@@ -701,7 +734,7 @@ PetscErrorCode WaveOperator::computeFlux
             }
             else if (mesh.faceKind[f] == FaceKind::processor)
             {
-                ph = std::min(ph, recon.nbrPacks[f].pos);
+                ph = std::min(ph, reconstruction.neighborPacks[f].positivityFactor);
             }
             return ph;
         };
@@ -709,9 +742,9 @@ PetscErrorCode WaveOperator::computeFlux
         //- Wave outflow of every cell for the given cell factors.
         auto accumulate = [&](const std::vector<Real>& cfac)
         {
-            std::fill(outWM.begin(), outWM.end(), Real(0));
-            std::fill(outWE.begin(), outWE.end(), Real(0));
-            std::fill(outWV.begin(), outWV.end(), Vec3(0, 0, 0));
+            std::fill(outWaveMass.begin(), outWaveMass.end(), Real(0));
+            std::fill(outWaveEnergy.begin(), outWaveEnergy.end(), Real(0));
+            std::fill(outWaveMomentum.begin(), outWaveMomentum.end(), Vec3(0, 0, 0));
             for (PetscInt f = 0; f < nf; ++f)
             {
                 if (mesh.faceKind[f] == FaceKind::unused) continue;
@@ -722,28 +755,28 @@ PetscErrorCode WaveOperator::computeFlux
                   || mesh.faceKind[f] == FaceKind::processor);
                 const Real ph = faceFactor(f, cfac);
                 const Real s = dt*mesh.faceArea[f];
-                const Real wm = ph*s*faceMass[f];
-                const Real we = ph*s*faceEnergy[f];
-                const Vec3 wv = ph*s*faceMom[f];
+                const Real waveMass = ph*s*faceMassFlux[f];
+                const Real waveEnergy = ph*s*faceEnergyFlux[f];
+                const Vec3 waveMomentum = ph*s*faceMom[f];
                 if (mesh.faceKind[f] == FaceKind::boundary)
                 {
                     //- Single-sided: the owner books the full signed flux,
                     //- scaled by its own factor and including the wall
                     //- particle correction (both share the applied th).  A
-                    //- wall face (wm = 0) still books its momentum/energy
+                    //- wall face (waveMass = 0) still books its momentum/energy
                     //- exchange, which the realizability quadratic below
                     //- must see.
-                    outWM[o] += wm;
-                    outWE[o] += we + ph*s*wallCorrEnergy[f];
-                    outWV[o] += wv + ph*s*wallCorrMom[f];
+                    outWaveMass[o] += waveMass;
+                    outWaveEnergy[o] += waveEnergy + ph*s*wallCorrEnergy[f];
+                    outWaveMomentum[o] += waveMomentum + ph*s*wallCorrMom[f];
                 }
-                else if (wm > 0)
+                else if (waveMass > 0)
                 {
-                    outWM[o] += wm; outWE[o] += we; outWV[o] += wv;
+                    outWaveMass[o] += waveMass; outWaveEnergy[o] += waveEnergy; outWaveMomentum[o] += waveMomentum;
                 }
-                else if (wm < 0 && twoSided)
+                else if (waveMass < 0 && twoSided)
                 {
-                    outWM[nb] -= wm; outWE[nb] -= we; outWV[nb] -= wv;
+                    outWaveMass[nb] -= waveMass; outWaveEnergy[nb] -= waveEnergy; outWaveMomentum[nb] -= waveMomentum;
                 }
             }
         };
@@ -753,30 +786,23 @@ PetscErrorCode WaveOperator::computeFlux
         //- positive, with the state after the parcel update as beta = 0.
         auto cellFactor = [&](const PetscInt c) -> Real
         {
-            const Cons& w = total[c];
+            const ConservedState& w = total[c];
             const Real V = mesh.cellVolume[c];
-            const Real Ar = w.rho*V - outPM[c];
-            const Real AE = w.rhoE*V - outPE[c];
-            const Vec3 Am = w.rhoU*V - outPV[c];
+            const Real Ar = w.rho*V - outParticleMass[c];
+            const Real AE = w.rhoE*V - outParticleEnergy[c];
+            const Vec3 Am = w.rhoU*V - outParticleMomentum[c];
             if (!(Ar > 0)) return Real(0);
             const Real c0 = AE*Ar - 0.5*magSqr(Am);
 
-            const Real Br = -outWM[c];
-            const Real BE = -outWE[c];
-            const Vec3 Bm = -outWV[c];
+            const Real Br = -outWaveMass[c];
+            const Real BE = -outWaveEnergy[c];
+            const Vec3 Bm = -outWaveMomentum[c];
             const Real bq = AE*Br + Ar*BE - (Am & Bm);
             const Real aq = BE*Br - 0.5*magSqr(Bm);
 
-            //- Broken base (c0 <= 0 with positive mass): the parcels and the
-            //- wall exchange have already left the base outside the
-            //- realizable set, so no beta can "preserve" it.  Returning 0
-            //- here cuts the cell's wave transport for the step while the
-            //- parcels keep arriving, which starves wall-adjacent cells into
-            //- a cold-dense drift (w22 thruster rerun).  The wave flux is
-            //- built from realizable interface states and typically repairs
-            //- such a base, so pick the beta in [0,1] that MAXIMIZES Q; what
-            //- remains broken after the full update is caught by the audited
-            //- posFallback of applyIncrement.
+            //- Broken base (c0 <= 0): no beta can preserve it, so choose
+            //- the beta in [0,1] maximizing Q; any residual failure is caught
+            //- by the audited positivityFallback in applyIncrement.
             if (!(c0 > 0))
             {
                 Real best  = 0.0;
@@ -836,24 +862,24 @@ PetscErrorCode WaveOperator::computeFlux
 
         for (PetscInt c = 0; c < nc; ++c)
         {
-            if (!mesh.owned(c)) continue;
+            if (!mesh.isOwned(c)) continue;
             //- Base-state defect diagnostic: positive remaining mass whose
             //- energy/momentum combination is not realizable.  Scaling the
             //- wave update cannot repair this (the defect is already in the
             //- base), so count it; applyIncrement reports or repairs it
             //- through its audited fallback paths.
             const Real Vc = mesh.cellVolume[c];
-            const Real ArB = total[c].rho*Vc - outPM[c];
-            const Real AEB = total[c].rhoE*Vc - outPE[c];
-            const Vec3 AmB = total[c].rhoU*Vc - outPV[c];
-            if (ArB > 0 && !(AEB*ArB - 0.5*magSqr(AmB) > 0)) ++nBaseBad;
+            const Real ArB = total[c].rho*Vc - outParticleMass[c];
+            const Real AEB = total[c].rhoE*Vc - outParticleEnergy[c];
+            const Vec3 AmB = total[c].rhoU*Vc - outParticleMomentum[c];
+            if (ArB > 0 && !(AEB*ArB - 0.5*magSqr(AmB) > 0)) ++nInvalidBaseCells;
             cpos[c] = cellFactor(c);
         }
 
         Real loLocal = 1.0;
         for (PetscInt c = 0; c < nc; ++c)
         {
-            if (mesh.owned(c)) loLocal = std::min(loLocal, cpos[c]);
+            if (mesh.isOwned(c)) loLocal = std::min(loLocal, cpos[c]);
         }
         Real loGlobal = 1.0;
         PetscCallMPI(MPI_Allreduce
@@ -865,14 +891,14 @@ PetscErrorCode WaveOperator::computeFlux
         {
             //- Monotone decrease only: factors never grow within a step, so
             //- the iteration terminates; the cap is a hard backstop.
-            PetscCall(recon.exchangePos(cpos));
+            PetscCall(reconstruction.exchangePositivity(cpos));
             for (int it = 0; it < 3; ++it)
             {
                 accumulate(cpos);
                 Real dropLocal = 0;
                 for (PetscInt c = 0; c < nc; ++c)
                 {
-                    if (!mesh.owned(c)) continue;
+                    if (!mesh.isOwned(c)) continue;
                     const Real b = cellFactor(c);
                     if (b < cpos[c])
                     {
@@ -880,7 +906,7 @@ PetscErrorCode WaveOperator::computeFlux
                         cpos[c] = b;
                     }
                 }
-                PetscCall(recon.exchangePos(cpos));
+                PetscCall(reconstruction.exchangePositivity(cpos));
                 Real dropGlobal = 0;
                 PetscCallMPI(MPI_Allreduce
                 (
@@ -898,7 +924,7 @@ PetscErrorCode WaveOperator::computeFlux
         }
         for (PetscInt c = 0; c < nc; ++c)
         {
-            if (mesh.owned(c) && cpos[c] < 1.0) ++nPosLimited;
+            if (mesh.isOwned(c) && cpos[c] < 1.0) ++nPosLimited;
         }
     }
 
@@ -918,11 +944,11 @@ PetscErrorCode WaveOperator::computeFlux
         //- Donor-based face factor: only the cell losing wave mass is
         //- throttled; the receiving side keeps its full inflow.
         Real th = 1.0;
-        if (faceMass[f] > 0)
+        if (faceMassFlux[f] > 0)
         {
             th = buf.cellTheta[o];
         }
-        else if (faceMass[f] < 0)
+        else if (faceMassFlux[f] < 0)
         {
             if (mesh.faceKind[f] == FaceKind::internal)
             {
@@ -930,7 +956,7 @@ PetscErrorCode WaveOperator::computeFlux
             }
             else if (mesh.faceKind[f] == FaceKind::processor)
             {
-                th = recon.nbrPacks[f].theta;
+                th = reconstruction.neighborPacks[f].theta;
             }
         }
         buf.faceTheta[f] = th;
@@ -941,11 +967,11 @@ PetscErrorCode WaveOperator::computeFlux
         th = std::min(th, buf.facePos[f]);
         buf.faceTheta[f] = th;
 
-        fm[f]  = th*s*faceMass[f]   + pws.crossedMass[f];
+        fm[f]  = th*s*faceMassFlux[f]   + particleWorkspace.crossedMass[f];
         fpv[f] = th*(s*faceMom[f] + s*wallCorrMom[f])
-               + pws.crossedMomentum[f];
-        fe[f]  = th*(s*faceEnergy[f] + s*wallCorrEnergy[f])
-               + pws.crossedEnergy[f];
+               + particleWorkspace.crossedMomentum[f];
+        fe[f]  = th*(s*faceEnergyFlux[f] + s*wallCorrEnergy[f])
+               + particleWorkspace.crossedEnergy[f];
 
     }
 
@@ -953,7 +979,7 @@ PetscErrorCode WaveOperator::computeFlux
     //- already inside crossedMass/Energy/Momentum).  The face flux is never
     //- scaled by a representation switch: the wave channel is inactive only
     //- through the vacuum face mask.
-    for (Cons& w : increment) w = Cons();
+    for (ConservedState& w : increment) w = ConservedState();
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] == FaceKind::unused) continue;
@@ -975,23 +1001,23 @@ PetscErrorCode WaveOperator::computeFlux
     }
 
     wallDiag.clear();
+    wallDiagFace.clear();
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] != FaceKind::boundary) continue;
         const PetscInt o = mesh.faceOwner[f];
-        if (!mesh.owned(o)) continue;
-        const PetscInt pk = mesh.facePatch[f];
-        if (pk < 0) continue;
-        const PatchKind kind = mesh.patches[pk].kind;
-        if (kind != PatchKind::isothermalWall
-            && kind != PatchKind::adiabaticWall) continue;
+        if (!mesh.isOwned(o)) continue;
+        const PetscInt patchIndex = mesh.facePatch[f];
+        if (patchIndex < 0) continue;
+        const PatchKind kind = mesh.patches[patchIndex].kind;
+        if (kind != PatchKind::isothermalWall) continue;
 
         //- Wall mass closure: both wall closures carry zero wave mass flux
         //- by construction (the K0 incident/emitted balance for isothermal,
         //- the zeroed equilibrium group of the wallFace path for the rest).
         //- A nonzero residual is a closure defect: count it, do not modify
         //- the flux.
-        if (faceMass[f] != 0) ++nWallMassRes;
+        if (faceMassFlux[f] != 0) ++nWallMassResidual;
 
         const Real s = dt*mesh.faceArea[f];
         if (!(s > VSMALL_)) continue;
@@ -1001,15 +1027,15 @@ PetscErrorCode WaveOperator::computeFlux
         const Vec3 n  = mesh.faceNormal[f];
         //- Moving wall: q_w is the heat flux in the wall frame, so the work
         //- done by the wall on the gas, U_w.F_m, is removed.
-        const Vec3 Uw = mesh.patches[pk].U;
+        const Vec3 Uw = mesh.patches[patchIndex].U;
 
         WallProps::Data d;
-        d.centre = mesh.faceCenter[f];
+        d.center = mesh.faceCenter[f];
         d.normal = n;
-        d.theta  = std::atan2(d.centre.y, d.centre.x)*180.0/3.14159265358979;
-        if (d.theta < 0) d.theta += 360.0;
+        d.polarAngle  = std::atan2(d.center.y, d.center.x)*180.0/3.14159265358979;
+        if (d.polarAngle < 0) d.polarAngle += 360.0;
         d.area   = mesh.faceArea[f];
-        d.eta = horizon.etaCell(static_cast<int>(o));
+        d.eta = horizon.cellEta(static_cast<int>(o));
         d.a0  = horizon.A0Cell(static_cast<int>(o));
         //- Admission metrics: cell height over the wall face, the
         //- tangential/normal ratio, and the hydraulic radius over the local
@@ -1023,95 +1049,78 @@ PetscErrorCode WaveOperator::computeFlux
             {
                 perim += mesh.faceArea[mesh.faceAt(o, k)];
             }
-            d.hNorm  = (aFace > VSMALL_) ? 2.0*vol/aFace : Real(0);
-            d.aspect = (d.hNorm > VSMALL_) ? aFace/d.hNorm : Real(0);
-            d.lambdaWall = props.meanFreePath(wallRhoF[f]);
-            d.rOverLambda = (perim > VSMALL_ && d.lambdaWall > VSMALL_)
-                ? (vol/perim)/d.lambdaWall : Real(0);
+            d.normalHeight  = (aFace > VSMALL_) ? 2.0*vol/aFace : Real(0);
+            d.aspectRatio = (d.normalHeight > VSMALL_) ? aFace/d.normalHeight : Real(0);
+            d.wallMeanFreePath = props.meanFreePath(wallRhoF[f]);
+            d.radiusOverMeanFreePath = (perim > VSMALL_ && d.wallMeanFreePath > VSMALL_)
+                ? (vol/perim)/d.wallMeanFreePath : Real(0);
         }
-        WallProps::evaluate(Fm, faceMom[f], Fe, faceEnergy[f],
+        WallProps::evaluate(Fm, faceMom[f], Fe, faceEnergyFlux[f],
                            n, Uw, d);
         //- Tw is the IMPOSED wall temperature; the ghost state the face sees
         //- is reported separately as Tghost/rhoGhost.
         d.Tghost   = wallTF[f];
         d.rhoGhost = wallRhoF[f];
         d.Ughost   = wallUF[f];
-        if (kind == PatchKind::isothermalWall)
-        {
-            d.Tw = props.wallT;
-        }
-        else
-        {
-            const Real wallTw = boundary.twSolved(pk);
-            d.Tw = (wallTw > 0) ? wallTw : d.Tghost;
-        }
+        d.Tw = (mesh.patches[patchIndex].wallT > 0)
+            ? mesh.patches[patchIndex].wallT : props.wallT;
 
-        if (props.wallAverage)
-        {
-            if (time >= wallAvgFrom)
-            {
-                const Real w = dt;
-                WallProps::accumulate(wallAccum[f], d, w);
-                wallAccumW[f] += w;
-            }
-            const Real wAcc = wallAccumW[f];
-            if (wAcc > VSMALL_)
-            {
-                WallProps::mean(d, wallAccum[f], wAcc);
-            }
-        }
         wallDiag.push_back(d);
+        wallDiagFace.push_back(f);
     }
 
     for (PetscInt f = 0; f < nf; ++f)
     {
         if (mesh.faceKind[f] != FaceKind::boundary) continue;
         const PetscInt o = mesh.faceOwner[f];
-        if (!mesh.owned(o)) continue;
-        const PetscInt pk = mesh.facePatch[f];
-        if (pk < 0) continue;
-        const PatchKind kind = mesh.patches[pk].kind;
+        if (!mesh.isOwned(o)) continue;
+        const PetscInt patchIndex = mesh.facePatch[f];
+        if (patchIndex < 0) continue;
+        const PatchKind kind = mesh.patches[patchIndex].kind;
+        //- One-cell periodic layers cancel pairwise inside the owner cell;
+        //- they are not open boundary outflow and must stay out of the ledger.
+        if (kind == PatchKind::periodic) continue;
         const Real s = dt*mesh.faceArea[f];
-        boundary.ledger.addWave(kind, buf.faceTheta[f]*s*faceMass[f]);
+        boundary.ledger.addWave(kind, buf.faceTheta[f]*s*faceMassFlux[f]);
         boundary.ledger.addWaveEnergy
         (
-            kind, buf.faceTheta[f]*s*(faceEnergy[f] + wallCorrEnergy[f])
+            kind, buf.faceTheta[f]*s*(faceEnergyFlux[f] + wallCorrEnergy[f])
         );
         //- The parcel crossing is a real ledger entry.
-        boundary.ledger.addParticle(kind, pws.crossedMass[f]);
-        boundary.ledger.addParticleEnergy(kind, pws.crossedEnergy[f]);
+        boundary.ledger.addParticle(kind, particleWorkspace.crossedMass[f]);
+        boundary.ledger.addParticleEnergy(kind, particleWorkspace.crossedEnergy[f]);
     }
 
-    if (nIfStep > 0)
+    if (nInterfaceFallbacks > 0)
     {
         WARN
         (
             "[wpd] step %d: %d interfaceState fallbacks (single-side or "
             "convex combination); check the reconstructed face states",
-            static_cast<int>(step), static_cast<int>(nIfStep)
+            static_cast<int>(step), static_cast<int>(nInterfaceFallbacks)
         );
     }
-    if (nBaseBad > 0)
+    if (nInvalidBaseCells > 0)
     {
         WARN
         (
             "[wpd] step %d: %d B4 base states (after parcels) have positive "
             "mass but non-realizable energy; the wave factor cannot repair "
             "these - see applyIncrement",
-            static_cast<int>(step), static_cast<int>(nBaseBad)
+            static_cast<int>(step), static_cast<int>(nInvalidBaseCells)
         );
     }
     LOG
     (
         2, "[wpd] wave flux Eq.(57): dt=%.6e faces=%d "
-        "thetaCells=%d thetaFaces=%d backtrack=%d "
-        "posCells=%d posFaces=%d ifFallback=%d baseBad=%d wallMassRes=%d",
+        "thetaLimitedCells=%d thetaLimitedFaces=%d backtrack=%d "
+        "positivityLimitedCells=%d positivityLimitedFaces=%d interfaceFallbacks=%d invalidBaseCells=%d wallMassResidual=%d",
         static_cast<double>(dt), static_cast<int>(nf),
         static_cast<int>(nThetaLimited), static_cast<int>(nThetaFaces),
         static_cast<int>(nEnergyBacktrack),
         static_cast<int>(nPosLimited), static_cast<int>(nPosFaces),
-        static_cast<int>(nIfStep), static_cast<int>(nBaseBad),
-        static_cast<int>(nWallMassRes)
+        static_cast<int>(nInterfaceFallbacks), static_cast<int>(nInvalidBaseCells),
+        static_cast<int>(nWallMassResidual)
     );
     return PETSC_SUCCESS;
 }

@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=0.1: wall pressure distribution vs DUGKS and DSMC REF.
 
-Read:  output/cyl_m5_r0p01_kn01_quad.h5, REF/pressure_dugks.txt,
+Read:  output/cyl_m5_r0p01_kn01_quad_mean.h5, REF/pressure_dugks.txt,
        REF/pressure_dsmc.txt
 Write: figures/cylinder_wall_kn01_p.png
 """
@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 import wpd_io  # noqa: E402
 
 #- read: wall sampling and the two reference tables
-w = wpd_io.load_wall(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad.h5"))
+w = wpd_io.load_wall(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5"))
 ref_dugks = np.loadtxt(os.path.join(HERE, "REF/pressure_dugks.txt"),
                        skiprows=1)
 ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/pressure_dsmc.txt"),

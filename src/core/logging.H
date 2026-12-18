@@ -72,6 +72,21 @@ inline void logMessage
     std::fflush(stdout);
 }
 
+//- Raw, prefix-free output for the structured startup banner and tables.
+//- Rank 0 only unless LOG_ALL is set, matching the normal log filter.
+inline void rawMessage(const char* fmt, ...)
+{
+    if (PetscGlobalRank != 0 && !logAllRanks()) return;
+
+    va_list args;
+    va_start(args, fmt);
+    std::vprintf(fmt, args);
+    va_end(args);
+
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
 //- Warnings are never suppressed by the verbosity level: a failed fallback
 //- or an unclassified face matters even in the quiet default output.
 inline void warnMessage(const char* fmt, ...)
@@ -135,5 +150,8 @@ inline PetscErrorCode fatal
 
 //- Always-visible warning (not gated by the debug level).
 #define WARN(...) ::wpd::warnMessage(__VA_ARGS__)
+
+//- Prefix-free rank-0 line for banners and section summaries.
+#define RAW(...) ::wpd::rawMessage(__VA_ARGS__)
 
 #endif

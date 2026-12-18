@@ -48,96 +48,6 @@ inline void horizonWeights
     A1 = 1.0 - (1.0 + eta)*em;
 }
 
-//- Horizon kernel moments
-//-   A_k(eta) = 1 - exp(-eta) * sum_{j=0..k} eta^j/j!,   k = 0..3.
-//- They are the normalised time moments of the exponential horizon kernel:
-//-   int_0^{T_h} exp(-nu*sigma) sigma^k dsigma
-//-       = k!/nu^{k+1} * A_k(nu*T_h),
-//- so A_0 and A_1 are exactly the weights of horizonWeights() and a constant
-//- target integrated over the whole horizon reproduces A_0*H and
-//- tau*A_1*H.
-//
-//- Small eta: 1 - e^{-eta} sum_{j<=k} eta^j/j! = e^{-eta} sum_{n>=k+1} eta^n/n!
-//- has only positive terms, so it carries no cancellation.  The series is
-//- summed until its terms are negligible against the partial sum, which
-//- makes the helper accurate for every eta below 50.  Above that, e^{-eta}
-//- is below 2e-22 and the direct form is exact to double precision.
-inline Real kernelAK
-(
-    const Real eta,
-    const int  k
-)
-{
-    if (!(eta > 0) || !std::isfinite(eta)) return 0;
-    const int kk = (k < 0) ? 0 : ((k > 3) ? 3 : k);
-
-    if (eta < 50.0)
-    {
-        Real term = 1.0;   //- eta^n/n! at n = 0
-        Real sum  = 0.0;
-        constexpr int nMax = 400;
-        for (int n = 0; n <= nMax; ++n)
-        {
-            if (n > kk) sum += term;
-            term *= eta/static_cast<Real>(n + 1);
-            if (n > kk && term < 1.0e-20*sum) break;
-        }
-        return std::exp(-eta)*sum;
-    }
-
-    Real poly = 1.0;
-    Real term = 1.0;
-    for (int j = 1; j <= kk; ++j)
-    {
-        term *= eta/static_cast<Real>(j);
-        poly += term;
-    }
-    return 1.0 - std::exp(-eta)*poly;
-}
-
-//- One segment [sigma_k, sigma_k+1] of a characteristic integral with a
-//- target H that is linear in the characteristic time,
-//-   H(sigma) = Hk + (sigma - sigma_k)*Sk,     tau = 1/nu,
-//-   z = (sigma_k+1 - sigma_k)/tau,            E = exp(-sigma_k/tau).
-//- The moments are those of the exponential kernel, normalised by tau:
-//-   K0 = E*(A_0(z)*Hk + tau*A_1(z)*Sk)
-//-      = (1/tau) * int_segment exp(-sigma/tau) H dsigma,
-//-   K1 = E*(tau*A_1(z)*Hk + 2*tau^2*A_2(z)*Sk)
-//-      = (1/tau) * int_segment exp(-sigma/tau) (sigma - sigma_k) H dsigma.
-//- The caller adds sigma_k*K0 to K1 for the full first moment.  The tau
-//- normalisation is the one of Eq.(60): a constant target over the whole
-//- horizon gives K0 = A_0(eta)*H and K1_total = tau*A_1(eta)*H.
-inline void segmentK0K1
-(
-    const Real  z,
-    const Real  E,
-    const Real  tau,
-    const Real  Hk,
-    const Real  Sk,
-    Real&       K0,
-    Real&       K1
-)
-{
-    K0 = 0;
-    K1 = 0;
-    //- A degenerate segment contributes nothing; a zero Hk is a valid zero
-    //- contribution and passes the isfinite test.
-    if (!(z > 0) || !std::isfinite(z) || !std::isfinite(E)
-        || !(tau > 0) || !std::isfinite(tau)
-        || !std::isfinite(Hk) || !std::isfinite(Sk))
-    {
-        return;
-    }
-
-    const Real A0 = kernelAK(z, 0);
-    const Real A1 = kernelAK(z, 1);
-    const Real A2 = kernelAK(z, 2);
-
-    K0 = E*(A0*Hk + tau*A1*Sk);
-    K1 = E*(tau*A1*Hk + 2.0*tau*tau*A2*Sk);
-}
-
-
 inline void maxwellHalfMoments
 (
     const Real rho,
@@ -188,11 +98,11 @@ inline void maxwellHalfMoments
 //- resolution mask), not to an absolute density floor: scaling a state by an
 //- arbitrarily small wave share must leave U and T unchanged.  A zero or
 //- non-realizable input reports a zero primitive state and returns false.
-inline bool consToPrim
+inline bool conservedToPrimitive
 (
-    const Cons&     W,
+    const ConservedState&     W,
     const GasModel& gas,
-    Prim&           prim
+    PrimitiveState&           prim
 )
 {
     prim.rho = 0;
@@ -275,7 +185,7 @@ inline void faceFrame
 
     if (nd == 2)
     {
-        e[1] = normalised(planeNormal ^ nrm);
+        e[1] = normalized(planeNormal ^ nrm);
     }
     else if (nd >= 3)
     {
@@ -287,19 +197,19 @@ inline void faceFrame
         }
         Vec3 axis(0, 0, 0);
         axis[ax] = 1.0;
-        e[1] = normalised(axis ^ nrm);
+        e[1] = normalized(axis ^ nrm);
         e[2] = nrm ^ e[1];
     }
 }
 
-inline Vec3 localise(const Vec3& U, const Vec3 e[3], const int nd)
+inline Vec3 globalToFaceFrame(const Vec3& U, const Vec3 e[3], const int nd)
 {
     Vec3 Ul(0, 0, 0);
     for (int a = 0; a < nd; ++a) Ul[a] = U & e[a];
     return Ul;
 }
 
-inline Vec3 delocalise(const Vec3& Ul, const Vec3 e[3], const int nd)
+inline Vec3 faceFrameToGlobal(const Vec3& Ul, const Vec3 e[3], const int nd)
 {
     Vec3 U(0, 0, 0);
     for (int a = 0; a < nd; ++a) U += Ul[a]*e[a];
@@ -316,13 +226,13 @@ inline Vec3 globalMomentumFlux(const Real F[], const Vec3 e[3], const int nd)
 
 //- Primitive gradients of one face, expressed in the face frame:
 //-   drho[a] = d rho / d x_a,  dT[a] = d T / d x_a,  du[a][b] = d U_a / d x_b.
-struct FaceGrad
+struct FaceGradient
 {
     Real drho[3];
     Real dT[3];
     Real du[3][3];
 
-    FaceGrad()
+    FaceGradient()
     {
         for (int a = 0; a < 3; ++a)
         {

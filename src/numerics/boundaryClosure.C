@@ -20,54 +20,16 @@ inline Real Phi(const Real a)
     return 0.5*std::erfc(-a/std::sqrt(2.0));
 }
 
-inline Real adiabaticWallT
-(
-    const Real Rgas,
-    const PetscInt nDOF,
-    const Real rhoIn,
-    const Vec3& UIn,
-    const Real TIn,
-    const int dir
-)
-{
-    Real A, B, C, D;
-    const Real sigIn = std::sqrt(std::max(Rgas*TIn, VSMALL_));
-    maxwellHalfMoments(rhoIn, UIn[dir], sigIn, false, A, B, C, D);
-
-    Real st = 0;
-    for (int a = 0; a < 3; ++a)
-    {
-        if (a != dir) st += UIn[a]*UIn[a];
-    }
-    const Real nTan = static_cast<Real>(nDOF - 1);
-    const Real Ein = -0.5*(D + (st + nTan*sigIn*sigIn)*B);   // > 0, toward wall
-
-    Real lo = 0.2*TIn, hi = 5.0*TIn;
-    for (int it = 0; it < 40; ++it)
-    {
-        const Real Tw = 0.5*(lo + hi);
-        const Real rw = reflectedWallDensity
-        (
-            0, Rgas, rhoIn, UIn, TIn, Vec3(0, 0, 0), Tw, -1
-        );
-        const Real sigW = std::sqrt(std::max(Rgas*Tw, VSMALL_));
-        maxwellHalfMoments(std::max(rw, Real(0)), Real(0), sigW,
-                           true, A, B, C, D);
-        const Real Eout = 0.5*(D + nTan*sigW*sigW*B);
-        if (Eout < Ein) lo = Tw; else hi = Tw;
-    }
-    return 0.5*(lo + hi);
-}
 }
 
-BoundaryCondition::BoundaryCondition(const MeshPatch& mp)
+BoundaryCondition::BoundaryCondition(const MeshPatch& patch)
 :
-    kind_(mp.kind),
-    name_(mp.name),
-    rho_(mp.rho),
-    T_(mp.T),
-    U_(mp.U),
-    wallT_(mp.wallT)
+    kind_(patch.kind),
+    name_(patch.name),
+    rho_(patch.rho),
+    T_(patch.T),
+    U_(patch.U),
+    wallT_(patch.wallT)
 {
 
     switch (kind_)
@@ -75,45 +37,45 @@ BoundaryCondition::BoundaryCondition(const MeshPatch& mp)
         case PatchKind::symmetry:
         case PatchKind::wedge:
         case PatchKind::slipWall:
-            action_ = ParticleAction::specular;
+            particleAction_ = ParticleAction::specular;
             break;
         case PatchKind::isothermalWall:
-        case PatchKind::adiabaticWall:
-            action_ = ParticleAction::diffuse;
+            particleAction_ = ParticleAction::diffuse;
             break;
         case PatchKind::periodic:
-            action_ = ParticleAction::periodic;
+            particleAction_ = ParticleAction::periodic;
             break;
         default:
-            action_ = ParticleAction::escape;
+            particleAction_ = ParticleAction::escape;
             break;
     }
 
     switch (kind_)
     {
         case PatchKind::inlet:
-            law_ = InfluxLaw::oneWayDrifting;
+        case PatchKind::subsonicInlet:
+            influxLaw_ = InfluxLaw::oneWayDrifting;
             break;
         case PatchKind::reservoir:
-            law_ = InfluxLaw::halfMaxwellAtRest;
+            influxLaw_ = InfluxLaw::halfMaxwellAtRest;
             break;
         default:
-            law_ = InfluxLaw::none;
+            influxLaw_ = InfluxLaw::none;
             break;
     }
 }
 
-void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
+void BoundaryCondition::computeGhostState(const GhostIn& in, GhostOut& out) const
 {
-    const MeshPatch& mp = *in.mp;
-    const PetscInt nd = in.nd;
-    const Real Rgas = in.Rgas;
+    const MeshPatch& patch = *in.patch;
+    const PetscInt dimension = in.dimension;
+    const Real gasConstant = in.gasConstant;
     const Vec3 e0 = in.n;
-    const Real rg = in.rg;
-    const Vec3 Ug = in.Ug;
-    const Real Tg = in.Tg;
+    const Real interiorDensity = in.interiorDensity;
+    const Vec3 interiorVelocity = in.interiorVelocity;
+    const Real interiorTemperature = in.interiorTemperature;
 
-    Cons& ghost = out.state;
+    ConservedState& ghost = out.state;
     out.isWall = false;
 
     switch (kind_)
@@ -123,100 +85,61 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
         case PatchKind::slipWall:
         {
             out.isWall = true;
-            if (!(rg > 0) || !(Tg > 0))
+            if (!(interiorDensity > 0) || !(interiorTemperature > 0))
             {
-                ghost = Cons();
+                ghost = ConservedState();
                 break;
             }
-            const Vec3 Ughost = Ug - 2.0*(Ug & e0)*e0;
-            ghost.rho  = rg;
-            ghost.rhoU = rg*localise(Ughost, in.e, nd);
-            ghost.rhoE = 0.5*rg
-                *(magSqr(Ughost) + static_cast<Real>(in.nDOF)*Rgas*Tg);
+            const Vec3 Ughost = interiorVelocity - 2.0*(interiorVelocity & e0)*e0;
+            ghost.rho  = interiorDensity;
+            ghost.rhoU = interiorDensity*globalToFaceFrame(Ughost, in.e, dimension);
+            ghost.rhoE = 0.5*interiorDensity
+                *(magSqr(Ughost) + in.dof*gasConstant*interiorTemperature);
             break;
         }
 
         case PatchKind::isothermalWall:
         {
             out.isWall = true;
-            if (!(rg > 0) || !(Tg > 0))
+            if (!(interiorDensity > 0) || !(interiorTemperature > 0))
             {
-                ghost = Cons();
+                ghost = ConservedState();
                 break;
             }
-            const Vec3 UgL = localise(Ug, in.e, nd);
-            const Vec3 UwL = localise(mp.U, in.e, nd);
+            const Vec3 UgL = globalToFaceFrame(interiorVelocity, in.e, dimension);
+            const Vec3 UwL = globalToFaceFrame(patch.U, in.e, dimension);
             const Real rgRef = reflectedWallDensity
             (
-                0, Rgas, rg, UgL, Tg, UwL, in.wallT, -1
+                0, gasConstant, interiorDensity, UgL, interiorTemperature, UwL, in.wallT, -1
             );
 
-            const Real alpha = (mp.accommodation >= 0.0)
-                ? mp.accommodation : in.wallAcc;
+            const Real alpha = (patch.accommodation >= 0.0)
+                ? patch.accommodation : in.wallAccommodation;
             Vec3 Uspec = UgL;
             Uspec[0] = -Uspec[0];
             const Real eRef = 0.5*rgRef
                 *(magSqr(UwL)
-                  + static_cast<Real>(in.nDOF)*Rgas*in.wallT);
-            const Real eSpec = 0.5*rg
+                  + in.dof*gasConstant*in.wallT);
+            const Real eSpec = 0.5*interiorDensity
                 *(magSqr(Uspec)
-                  + static_cast<Real>(in.nDOF)*Rgas*Tg);
+                  + in.dof*gasConstant*interiorTemperature);
 
-            ghost.rho  = alpha*rgRef + (1.0 - alpha)*rg;
-            ghost.rhoU = alpha*(rgRef*UwL) + (1.0 - alpha)*(rg*Uspec);
+            ghost.rho  = alpha*rgRef + (1.0 - alpha)*interiorDensity;
+            ghost.rhoU = alpha*(rgRef*UwL) + (1.0 - alpha)*(interiorDensity*Uspec);
             ghost.rhoE = alpha*eRef + (1.0 - alpha)*eSpec;
             break;
         }
 
-        //----------------------------------------------- adiabaticWall
-        case PatchKind::adiabaticWall:
-        {
-            out.isWall = true;
-            if (!(rg > 0) || !(Tg > 0))
-            {
-                ghost = Cons();
-                break;
-            }
-            const Vec3 UgL = localise(Ug, in.e, nd);
-            const Real Tw = adiabaticWallT(Rgas, in.nDOF, rg, UgL, Tg, 0);
-            out.solvedTw = Tw;
-
-            const Real rgRef = reflectedWallDensity
-            (
-                0, Rgas, rg, UgL, Tg, Vec3(0, 0, 0), Tw, -1
-            );
-            ghost.rho  = rgRef;
-            ghost.rhoU = Vec3(0, 0, 0);
-            ghost.rhoE = 0.5*rgRef*static_cast<Real>(in.nDOF)*Rgas*Tw;
-            break;
-        }
-
         case PatchKind::inlet:
+        case PatchKind::subsonicInlet:
         {
             out.isWall = false;
-            const Real cExt = std::sqrt
-            (
-                Rgas*mp.T*(1.0 + 2.0/static_cast<Real>(in.nDOF))
-            );
-            const Real MnInlet = -(mp.U & e0)/std::max(cExt, VSMALL_);
-            const bool gateInlet = (MnInlet < 1.0);
-            if (gateInlet && rg > 0 && Tg > 0
-                && rg*Rgas*Tg >= mp.rho*Rgas*mp.T)
-            {
-                const Vec3 UgL = localise(Ug, in.e, nd);
-                ghost.rho  = rg;
-                ghost.rhoU = rg*UgL;
-                ghost.rhoE = 0.5*rg
-                    *(magSqr(UgL)
-                      + static_cast<Real>(in.nDOF)*Rgas*Tg);
-                break;
-            }
-            const Vec3 UgL = localise(mp.U, in.e, nd);
-            ghost.rho  = mp.rho;
-            ghost.rhoU = mp.rho*UgL;
-            ghost.rhoE = 0.5*mp.rho
+            const Vec3 UgL = globalToFaceFrame(patch.U, in.e, dimension);
+            ghost.rho  = patch.rho;
+            ghost.rhoU = patch.rho*UgL;
+            ghost.rhoE = 0.5*patch.rho
                 *(magSqr(UgL)
-                  + static_cast<Real>(in.nDOF)*Rgas*mp.T);
+                  + in.dof*gasConstant*patch.T);
             break;
         }
 
@@ -226,12 +149,12 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
             out.isWall = false;
             if (!(rho_ > 0) || !(T_ > 0))
             {
-                ghost = Cons();
+                ghost = ConservedState();
                 break;
             }
             ghost.rho  = rho_;
             ghost.rhoU = Vec3(0, 0, 0);
-            ghost.rhoE = 0.5*rho_*static_cast<Real>(in.nDOF)*Rgas*T_;
+            ghost.rhoE = 0.5*rho_*in.dof*gasConstant*T_;
             break;
         }
 
@@ -241,66 +164,124 @@ void BoundaryCondition::ghost(const GhostIn& in, GhostOut& out) const
             //- The periodic image of a homogeneous direction is the cell itself
             //- (one cell layer), so the ghost is the zero-gradient copy.
             out.isWall = false;
-            const Vec3 UgL = localise(Ug, in.e, nd);
-            ghost.rho  = rg;
-            ghost.rhoU = rg*UgL;
-            ghost.rhoE = 0.5*rg
+            const Vec3 UgL = globalToFaceFrame(interiorVelocity, in.e, dimension);
+            ghost.rho  = interiorDensity;
+            ghost.rhoU = interiorDensity*UgL;
+            ghost.rhoE = 0.5*interiorDensity
                 *(magSqr(UgL)
-                  + static_cast<Real>(in.nDOF)*Rgas*Tg);
+                  + in.dof*gasConstant*interiorTemperature);
             break;
         }
 
         case PatchKind::vacuum:
         {
             out.isWall = false;
-            ghost = Cons();
+            ghost = ConservedState();
+            break;
+        }
+
+        //--------------------------------------------------------------- outlet
+        case PatchKind::outlet:
+        {
+            out.isWall = false;
+            if (!(interiorDensity > 0) || !(interiorTemperature > 0))
+            {
+                ghost = ConservedState();
+                break;
+            }
+            const Vec3 UgL = globalToFaceFrame(interiorVelocity, in.e, dimension);
+            const Real gamma = 1.0 + 2.0/in.dof;
+            const Real a = std::sqrt(gamma*gasConstant*interiorTemperature);
+            const Real normalVelocity = UgL[0];
+
+            //- Supersonic outflow has no incoming characteristic; extrapolate
+            //- the interior state.  Without a configured ambient state the
+            //- patch uses zero-gradient extrapolation.
+            if (normalVelocity >= a || !(rho_ > 0) || !(T_ > 0))
+            {
+                ghost.rho  = interiorDensity;
+                ghost.rhoU = interiorDensity*UgL;
+                ghost.rhoE = 0.5*interiorDensity
+                    *(magSqr(UgL) + in.dof*gasConstant*interiorTemperature);
+                break;
+            }
+
+            //- Subsonic backflow: impose the external ambient state at rest.
+            if (normalVelocity < 0)
+            {
+                ghost.rho  = rho_;
+                ghost.rhoU = Vec3(0, 0, 0);
+                ghost.rhoE = 0.5*rho_
+                    *in.dof*gasConstant*T_;
+                break;
+            }
+
+            //- Subsonic outflow: impose the external static pressure from
+            //- rho_out*R*T_out while extrapolating the interior temperature
+            //- and velocity through the ghost state.
+            const Real pOut = rho_*gasConstant*T_;
+            const Real rgOut = std::max(pOut/(gasConstant*interiorTemperature), Real(0));
+            if (!(rgOut > 0))
+            {
+                ghost.rho  = interiorDensity;
+                ghost.rhoU = interiorDensity*UgL;
+                ghost.rhoE = 0.5*interiorDensity
+                    *(magSqr(UgL) + in.dof*gasConstant*interiorTemperature);
+                break;
+            }
+            ghost.rho  = rgOut;
+            ghost.rhoU = rgOut*UgL;
+            ghost.rhoE = 0.5*rgOut
+                *(magSqr(UgL) + in.dof*gasConstant*interiorTemperature);
             break;
         }
 
         default:
         {
             out.isWall = false;
-            const Vec3 UgL = localise(Ug, in.e, nd);
-            ghost.rho  = rg;
-            ghost.rhoU = rg*UgL;
-            ghost.rhoE = 0.5*rg
+            const Vec3 UgL = globalToFaceFrame(interiorVelocity, in.e, dimension);
+            ghost.rho  = interiorDensity;
+            ghost.rhoU = interiorDensity*UgL;
+            ghost.rhoE = 0.5*interiorDensity
                 *(magSqr(UgL)
-                  + static_cast<Real>(in.nDOF)*Rgas*Tg);
+                  + in.dof*gasConstant*interiorTemperature);
             break;
         }
     }
 }
 
-BoundaryCondition::Inflow BoundaryCondition::inflow(const Vec3& n) const
+BoundaryCondition::Inflow BoundaryCondition::computeInflowState(const Vec3& n) const
 {
-    Inflow st;
-    st.rho = rho_;
-    st.T   = T_;
+    Inflow inflowState;
+    inflowState.rho = rho_;
+    inflowState.T   = T_;
 
-    st.Un = (kind_ == PatchKind::inlet) ? (U_ & n) : Real(0);
-    return st;
+    inflowState.normalVelocity
+        = (kind_ == PatchKind::inlet || kind_ == PatchKind::subsonicInlet)
+        ? (U_ & n) : Real(0);
+    return inflowState;
 }
 
 Real BoundaryCondition::influxMass
 (
     const Real rho,
-    const Real Un,
-    const Real sig,
+    const Real normalVelocity,
+    const Real thermalSpeed,
     const Real freeShare
 ) const
 {
-    switch (law_)
+    switch (influxLaw_)
     {
         case InfluxLaw::none:
             return 0;
 
         case InfluxLaw::halfMaxwellAtRest:
-            return freeShare*rho*sig*0.3989422804014327;
+            return freeShare*rho*thermalSpeed*0.3989422804014327;
 
         case InfluxLaw::oneWayDrifting:
         {
-            const Real a = Un/sig;
-            const Real f = rho*(sig*phi(a) - Un*Phi(-a));
+            const Real a = normalVelocity/thermalSpeed;
+            const Real f = rho*(thermalSpeed*phi(a) - normalVelocity*Phi(-a));
             return freeShare*std::max(f, Real(0));
         }
     }
@@ -309,28 +290,58 @@ Real BoundaryCondition::influxMass
 
 Real BoundaryCondition::sampleNormal
 (
-    const Real Un,
-    const Real sig,
+    const Real normalVelocity,
+    const Real thermalSpeed,
     Rng& rng
 ) const
 {
-    if (law_ == InfluxLaw::halfMaxwellAtRest)
+    if (influxLaw_ == InfluxLaw::halfMaxwellAtRest)
     {
         //- Flux-weighted half-Maxwellian at rest: u = sigma*sqrt(-2 ln R).
-        return -sig*std::sqrt
+        return -thermalSpeed*std::sqrt
         (
             std::max(-2.0*std::log(std::max(1.0 - rng.uniform01(), VSMALL_)),
                      Real(0))
         );
     }
 
-    //- Drifting: p(u) ~ u*exp(-(u-U)^2/2 sigma^2), u>0.  Rejection on
-    //- N(U,sigma) cut to u>0 with acceptance u/uMax.
-    const Real U    = -Un;
-    const Real uMax = std::max(U, Real(0)) + 6.0*sig;
-    for (PetscInt it = 0; it < 1000; ++it)
+    //- Drifting: p(u) ~ u*exp(-(u-U)^2/2 sigma^2), u>0.
+    const Real U    = -normalVelocity;
+    const Real uMax = std::max(U, Real(0)) + 6.0*thermalSpeed;
+    const Real sig2 = thermalSpeed*thermalSpeed;
+
+    //- Near-rest / net-outflow limit: the normal proposal has vanishing
+    //- acceptance as U -> 0.  Use a Gamma(2, lambda) proposal instead; its
+    //- likelihood ratio is exact (no truncation) and stays bounded.
+    if (U <= 0.5*thermalSpeed)
     {
-        const Real u = U + sig*rng.gaussNormal();
+        const Real lam   = std::max(-U/sig2, 1.0/thermalSpeed);
+        const Real uStar = U + lam*sig2;
+        const Real gMax  = (uStar > 0)
+            ? (-0.5*uStar*uStar/sig2 + (U/sig2 + lam)*uStar)
+            : Real(0);
+
+        for (PetscInt it = 0; it < 10000; ++it)
+        {
+            const Real r1 = std::max(1.0 - rng.uniform01(), VSMALL_);
+            const Real r2 = std::max(1.0 - rng.uniform01(), VSMALL_);
+            const Real u  = -(std::log(r1) + std::log(r2))/lam;
+            const Real g  = -0.5*u*u/sig2 + (U/sig2 + lam)*u;
+            if (std::log(std::max(rng.uniform01(), VSMALL_)) < g - gMax)
+            {
+                return -u;
+            }
+        }
+        const Real r1 = std::max(1.0 - rng.uniform01(), VSMALL_);
+        const Real r2 = std::max(1.0 - rng.uniform01(), VSMALL_);
+        return (std::log(r1) + std::log(r2))/lam;
+    }
+
+    //- Strong inflow: rejection on N(U,sigma) cut to 0 < u <= uMax with
+    //- acceptance u/uMax.
+    for (PetscInt it = 0; it < 10000; ++it)
+    {
+        const Real u = U + thermalSpeed*rng.gaussNormal();
         if (!(u > 0) || u > uMax) continue;
         if (rng.uniform01()*uMax > u) continue;
         return -u;
@@ -338,11 +349,11 @@ Real BoundaryCondition::sampleNormal
     return -std::max(U, Real(0));
 }
 
-PetscErrorCode BcSet::initialize(const std::vector<MeshPatch>& mp)
+PetscErrorCode BoundaryConditionSet::initialize(const std::vector<MeshPatch>& patch)
 {
-    bc_.clear();
-    bc_.reserve(mp.size());
-    for (const MeshPatch& p : mp)
+    conditions_.clear();
+    conditions_.reserve(patch.size());
+    for (const MeshPatch& p : patch)
     {
         if (p.kind == PatchKind::reservoir && mag(p.U) > SMALL_)
         {
@@ -354,15 +365,15 @@ PetscErrorCode BcSet::initialize(const std::vector<MeshPatch>& mp)
                 static_cast<double>(p.U.y), static_cast<double>(p.U.z)
             );
         }
-        bc_.emplace_back(p);
+        conditions_.emplace_back(p);
     }
 
     LOG
     (
         0, "[bc] %d boundary conditions initialised",
-        static_cast<int>(bc_.size())
+        static_cast<int>(conditions_.size())
     );
-    for (const BoundaryCondition& b : bc_)
+    for (const BoundaryCondition& b : conditions_)
     {
         char twBuf[32];
         if (b.wallT() > 0)
@@ -377,7 +388,7 @@ PetscErrorCode BcSet::initialize(const std::vector<MeshPatch>& mp)
         (
             0, "[bc] patch '%s' kind=%s influx=%s Tw=%s",
             b.name().c_str(), patchKindName(b.kind()),
-            influxLawName(b.law()), twBuf
+            influxLawName(b.influxLaw()), twBuf
         );
     }
 

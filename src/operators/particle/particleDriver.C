@@ -18,56 +18,71 @@ ParticleOperator::ParticleOperator
     Mesh&                 meshIn,
     const Props&          propsIn,
     const GasModel&       gasIn,
-    const BcSet&          bcsIn,
+    const BoundaryConditionSet&          boundaryConditionsIn,
     BoundaryRuntime&      boundaryIn,
-    ParticlePopulation&   popIn,
-    ParticleWorkspace&    wsIn
+    ParticlePopulation&   particlePopulationIn,
+    ParticleWorkspace&    particleWorkspaceIn
 )
 :
     mesh(&meshIn),
     props(&propsIn),
     gas(gasIn),
-    bcs(&bcsIn),
+    boundaryConditions(&boundaryConditionsIn),
     boundary(&boundaryIn),
-    pop(popIn),
-    ws(wsIn),
-    x(popIn.x),
-    y(popIn.y),
-    z(popIn.z),
-    vx(popIn.vx),
-    vy(popIn.vy),
-    vz(popIn.vz),
-    ei(popIn.ei),
-    mass(popIn.mass),
-    cell(popIn.cell),
-    RNGKey(popIn.RNGKey),
-    alive(popIn.alive),
-    nAlive(popIn.nAlive),
-    crossedMass(wsIn.crossedMass),
-    crossedEnergy(wsIn.crossedEnergy),
-    crossedMomentum(wsIn.crossedMomentum),
-    cellMass(wsIn.cellMass),
-    massScale(wsIn.massScale),
-    nScale(wsIn.nScale),
-    momentsCache(wsIn.moments),
-    momentsValid(wsIn.momentsFresh),
-    reweightHead(wsIn.reweightHead),
-    reweightNext(wsIn.reweightNext),
-    outbox(wsIn.outbox),
-    procRank(wsIn.procRank),
-    procFaceById(wsIn.procFaceById),
-    procFaceMapReady(wsIn.procFaceMapReady),
-    nAbsorbed(wsIn.nAbsorbed),
-    nSymHits(wsIn.nSymHits),
-    nDiffuseHits(wsIn.nDiffuseHits),
-    nVacuumEscape(wsIn.nVacuumEscape),
-    pSymImpulse(wsIn.pSymImpulse),
-    nMigratedOut(wsIn.nMigratedOut),
-    nMigratedIn(wsIn.nMigratedIn)
+    pop(particlePopulationIn),
+    particleWorkspace(particleWorkspaceIn),
+    x(particlePopulationIn.x),
+    y(particlePopulationIn.y),
+    z(particlePopulationIn.z),
+    vx(particlePopulationIn.vx),
+    vy(particlePopulationIn.vy),
+    vz(particlePopulationIn.vz),
+    internalEnergy(particlePopulationIn.internalEnergy),
+    mass(particlePopulationIn.mass),
+    cell(particlePopulationIn.cell),
+    rngKey(particlePopulationIn.rngKey),
+    alive(particlePopulationIn.alive),
+    aliveCount(particlePopulationIn.aliveCount),
+    crossedMass(particleWorkspaceIn.crossedMass),
+    crossedEnergy(particleWorkspaceIn.crossedEnergy),
+    crossedMomentum(particleWorkspaceIn.crossedMomentum),
+    cellMass(particleWorkspaceIn.cellMass),
+    massScale(particleWorkspaceIn.massScale),
+    nScale(particleWorkspaceIn.nScale),
+    cachedMoments(particleWorkspaceIn.moments),
+    momentsCacheValid(particleWorkspaceIn.momentsFresh),
+    reweightCellHead(particleWorkspaceIn.reweightCellHead),
+    reweightCellNext(particleWorkspaceIn.reweightCellNext),
+    outbox(particleWorkspaceIn.outbox),
+    processorRank(particleWorkspaceIn.processorRank),
+    processorFaceById(particleWorkspaceIn.processorFaceById),
+    processorFaceMapReady(particleWorkspaceIn.processorFaceMapReady),
+    nRelaxationSink(particleWorkspaceIn.nRelaxationSink),
+    nSymmetryHits(particleWorkspaceIn.nSymmetryHits),
+    nDiffuseWallHits(particleWorkspaceIn.nDiffuseWallHits),
+    nVacuumEscapes(particleWorkspaceIn.nVacuumEscapes),
+    pSymmetryImpulse(particleWorkspaceIn.pSymmetryImpulse),
+    nMigratedOut(particleWorkspaceIn.nMigratedOut),
+    nMigratedIn(particleWorkspaceIn.nMigratedIn)
 {
     const PetscInt nf = mesh->nFaces;
     LOG(0, "[particles] cloud initialised on %d cells, %d faces",
               static_cast<int>(mesh->nCells), static_cast<int>(nf));
+
+    int nRanks = 1;
+    MPI_Comm_size(mesh->comm, &nRanks);
+    const PetscInt autoRounds =
+        std::max<PetscInt>(50, static_cast<PetscInt>(nRanks));
+    migrationRoundLimit = (props->maxMigrationRounds > 0)
+        ? props->maxMigrationRounds
+        : autoRounds;
+    LOG
+    (
+        0, "[particles] migration round limit: %d (%s)",
+        static_cast<int>(migrationRoundLimit),
+        (props->maxMigrationRounds > 0)
+            ? "configured" : "auto=max(50,nRanks)"
+    );
 }
 
 PetscErrorCode ParticleOperator::sampleSource
@@ -82,11 +97,11 @@ PetscErrorCode ParticleOperator::sampleSource
     PetscCall(sampleWPD
     (
         dt, step,
-        fr->kinetic->horizon.betaCellField(),
-        fr->kinetic->horizon.horizonTimeField(),
-        fr->kinetic->nu, *fr->alphaSrc,
-        *fr->horizonTimeRate, *fr->horizonTimeGrad, *fr->total,
-        *fr->target, *fr->cgrad, *fr->parcelMassCell,
+        stepFrame->kinetic->horizon.betaCellField(),
+        stepFrame->kinetic->horizon.horizonTimeField(),
+        stepFrame->kinetic->nu, *stepFrame->alphaSrc,
+        *stepFrame->horizonTimeRate, *stepFrame->horizonTimeGrad, *stepFrame->total,
+        *stepFrame->target, *stepFrame->cellGradients, *stepFrame->parcelMassCell,
         initial
     ));
 
@@ -97,16 +112,16 @@ ParticlePassResult ParticleOperator::advance
 (
     const Real                   dt,
     const PetscInt               step,
-    const std::vector<PetscInt>& procRankIn,
-    const StepFrame&             fr
+    const std::vector<PetscInt>& processorRankIn,
+    const StepFrame&             stepFrame
 )
 {
     //- The frozen step context, needed by sampleSource below.
-    this->fr = &fr;
+    this->stepFrame = &stepFrame;
 
     //- Every operation below may change the population or the parcel
     //- state, so the moments cached by the previous reweight are stale.
-    ws.momentsFresh = false;
+    particleWorkspace.momentsFresh = false;
 
     if (initialPending)
     {
@@ -121,44 +136,48 @@ ParticlePassResult ParticleOperator::advance
     //- Keep the particle mass inside its only admissible bound, P <= U.  The
     //- e^{-eta} target itself is anchored in sampleSource against the live
     //- parcel mass; this reconcile only enforces the global mass bound.
-    reconcileParticleMass(*fr.parcelMassTarget);
+    reconcileParticleMass(*stepFrame.parcelMassTarget);
 
-    ws.resetLedger();
-    injectInflow
-    (
-        dt, step, *fr.total, fr.kinetic->horizon.betaCellField(),
-        *fr.parcelMassCell
-    );
+    particleWorkspace.resetLedger();
 
     //- Eq.(73): every persistent parcel flies for the full dt; all face
     //- crossings along that trajectory contribute to the MC flux F_P.
-    procRank = procRankIn;
+    processorRank = processorRankIn;
     evolve(dt, step);
 
     exchangeParticles(step);
 
+    //- Inlet parcels enter during the step and are placed at their end-of-step
+    //- penetration depth, so they must be injected after evolve() instead of
+    //- being advected for another full dt in the same step.
+    injectInflow
+    (
+        dt, step, stepFrame.kinetic->horizon.betaCellField(),
+        *stepFrame.parcelMassCell
+    );
+
     //- Eq.(74): survival uses the frozen collision rate nu_i of the terminal
     //- owned cell of the trajectory flown above.
-    applySurvival(dt, step, fr.kinetic->nu);
+    applySurvival(dt, step, stepFrame.kinetic->nu);
 
     if (pop.needsCompact()) pop.compact();
 
     //- Eq.(67),(75): sample the new source from the start-of-step state.
     sampleSource(dt, step, false);
 
-    reweight(*fr.parcelCountTarget, step);
+    reweight(*stepFrame.parcelCountTarget, step);
 
     //- Counters of the completed pass, reported by StepResult.
-    ParticlePassResult res;
-    res.absorbed     = nAbsorbed;
-    res.symHits      = nSymHits;
-    res.diffuseHits  = nDiffuseHits;
-    res.vacuumEscape = nVacuumEscape;
-    res.migratedOut  = nMigratedOut;
-    res.migratedIn   = nMigratedIn;
-    res.symImpulse   = pSymImpulse;
-    res.nParcels     = nAlive;
-    return res;
+    ParticlePassResult result;
+    result.relaxationSink     = nRelaxationSink;
+    result.symmetryHits      = nSymmetryHits;
+    result.diffuseWallHits  = nDiffuseWallHits;
+    result.vacuumEscapes = nVacuumEscapes;
+    result.migratedOut  = nMigratedOut;
+    result.migratedIn   = nMigratedIn;
+    result.symmetryImpulse   = pSymmetryImpulse;
+    result.parcelCount     = aliveCount;
+    return result;
 }
 
 PetscErrorCode ParticleOperator::evolve
@@ -167,14 +186,14 @@ PetscErrorCode ParticleOperator::evolve
     const PetscInt step
 )
 {
-    LOG(2, "[particles] evolve Eq.(73): step=%d dt=%.6e nAlive=%d",
+    LOG(2, "[particles] evolve Eq.(73): step=%d dt=%.6e aliveCount=%d",
               static_cast<int>(step), static_cast<double>(dt),
-              static_cast<int>(nAlive));
+              static_cast<int>(aliveCount));
 
-    nSymHits = 0;
-    nDiffuseHits = 0;
-    nVacuumEscape = 0;
-    pSymImpulse = 0;
+    nSymmetryHits = 0;
+    nDiffuseWallHits = 0;
+    nVacuumEscapes = 0;
+    pSymmetryImpulse = 0;
     outbox.clear();
     nMigratedOut = 0;
     nMigratedIn = 0;
@@ -203,10 +222,10 @@ PetscErrorCode ParticleOperator::evolve
     (
         2,
         "[particles] full-dt transport done: alive=%d specHits=%d "
-        "diffHits=%d vacuumEscapes=%d symImpulse=%.6e",
-        static_cast<int>(nAlive), static_cast<int>(nSymHits),
-        static_cast<int>(nDiffuseHits),
-        static_cast<int>(nVacuumEscape), static_cast<double>(pSymImpulse)
+        "diffHits=%d vacuumEscapes=%d symmetryImpulse=%.6e",
+        static_cast<int>(aliveCount), static_cast<int>(nSymmetryHits),
+        static_cast<int>(nDiffuseWallHits),
+        static_cast<int>(nVacuumEscapes), static_cast<double>(pSymmetryImpulse)
     );
 
     return PETSC_SUCCESS;
@@ -226,9 +245,14 @@ PetscErrorCode ParticleOperator::applySurvival
         static_cast<int>(nu.size()), static_cast<int>(mesh->nCells)
     );
 
-    nAbsorbed = 0;
+    nRelaxationSink = 0;
     PetscInt candidates = 0, survived = 0;
     Real absorbedMass = 0, survivedMass = 0, rMin = 1, rMax = 0;
+
+    //- sampleWPD needs the post-survival live mass.  Accumulate it in this
+    //- same ip-ascending sweep, exactly as refreshLiveMass did after compact;
+    //- skipping dead entries preserves each cell's addition order and values.
+    cellMass.assign(static_cast<std::size_t>(mesh->nCells), Real(0));
 
     //- nu is frozen within the step, so the survival probability depends on
     //- the terminal cell only: one exp per cell instead of one per parcel.
@@ -236,7 +260,7 @@ PetscErrorCode ParticleOperator::applySurvival
     std::vector<Real> survive(static_cast<std::size_t>(mesh->nCells), Real(1));
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
-        if (mesh->owned(c)) survive[c] = std::exp(-dt*nu[c]);
+        if (mesh->isOwned(c)) survive[c] = std::exp(-dt*nu[c]);
     }
 
     for (PetscInt ip = 0; ip < static_cast<PetscInt>(alive.size()); ++ip)
@@ -245,7 +269,7 @@ PetscErrorCode ParticleOperator::applySurvival
         const PetscInt c = cell[ip];
         PetscCheck
         (
-            c >= 0 && c < mesh->nCells && mesh->owned(c), mesh->comm,
+            c >= 0 && c < mesh->nCells && mesh->isOwned(c), mesh->comm,
             PETSC_ERR_PLIB,
             "applySurvival: particle %d terminal cell %d is invalid or unowned",
             static_cast<int>(ip), static_cast<int>(c)
@@ -266,27 +290,29 @@ PetscErrorCode ParticleOperator::applySurvival
         {
             ++survived;
             survivedMass += mass[ip];
+            cellMass[c] += mass[ip];
             continue;
         }
 
-        Rng rng(cellStreamSeed(streamBase, RNGKey[ip]));
+        Rng rng(cellStreamSeed(streamBase, rngKey[ip]));
         if (rng.uniform01() < r)
         {
             ++survived;
             survivedMass += mass[ip];
+            cellMass[c] += mass[ip];
         }
         else
         {
             alive[ip] = 0;
-            --nAlive;
-            ++nAbsorbed;
+            --aliveCount;
+            ++nRelaxationSink;
             absorbedMass += mass[ip];
         }
     }
 
     if (debugLevel() >= 2)
     {
-        PetscInt counts[3] = {candidates, survived, nAbsorbed};
+        PetscInt counts[3] = {candidates, survived, nRelaxationSink};
         PetscCallMPI(MPI_Allreduce
         (
             MPI_IN_PLACE, counts, 3, MPIU_INT, MPI_SUM, mesh->comm
@@ -308,7 +334,7 @@ PetscErrorCode ParticleOperator::applySurvival
         LOG
         (
             2, "[particles] survival Eq.(74): step=%d candidates=%d survived=%d "
-            "absorbed=%d massSurvived=%.6e massAbsorbed=%.6e r=[%.4e,%.4e]",
+            "relaxationSink=%d massSurvived=%.6e massAbsorbed=%.6e r=[%.4e,%.4e]",
             static_cast<int>(step), static_cast<int>(counts[0]),
             static_cast<int>(counts[1]), static_cast<int>(counts[2]),
             static_cast<double>(masses[0]), static_cast<double>(masses[1]),

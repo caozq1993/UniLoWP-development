@@ -30,44 +30,37 @@ public:
         Mesh&                 meshIn,
         const Props&          propsIn,
         const GasModel&       gasIn,
-        const BcSet&          bcsIn,
-        Reconstruction&       reconIn,
-        const RunState&       stIn,
-        StepWorkspace&        wsIn,
-        ParticleWorkspace&    pwsIn,
-        BoundaryRuntime&      brIn
+        const BoundaryConditionSet&          boundaryConditionsIn,
+        Reconstruction&       reconstructionIn,
+        const RunState&       runStateIn,
+        StepWorkspace&        stepWorkspaceIn,
+        ParticleWorkspace&    particleWorkspaceIn,
+        BoundaryRuntime&      boundaryRuntimeIn
     );
 
-    //- Eq.(51): accumulate -(dt/V) sum_f A_f (F_W + F_P) into
-    //- increment.  `step`/`time` are diagnostic context only.
-    PetscErrorCode computeFlux
-    (
-        const Real     dt,
-        const PetscInt step,
-        const Real     time
-    );
+    //- Eq.(51): accumulate -(dt/V) sum_f A_f (F_W + F_P) into increment.
+    PetscErrorCode computeFlux(const Real dt, const PetscInt step);
 
-    //- Size the wall-face diagnostics and fix the averaging window.
+    //- Prepare the per-step wall diagnostic storage.
     void initializeWallDiagnostics();
 
-    //- Per-wall-face instantaneous snapshot and its time accumulator.
+    //- Per-wall-face diagnostics for the current time step and their mesh
+    //- face indices.  Online time accumulation is owned by RunLoop.
     std::vector<WallProps::Data> wallDiag;
-    std::vector<WallProps::Data> wallAccum;
-    std::vector<Real>            wallAccumW;
-    Real                         wallAvgFrom = 0;
+    std::vector<PetscInt>        wallDiagFace;
 
     //- Per-step mass-limiter activity of the last computeFlux() call (B4).
     WaveStepDiagnostics diagnostics() const
     {
         WaveStepDiagnostics d;
-        d.thetaCells  = nThetaLimited;
-        d.thetaFaces  = nThetaFaces;
-        d.backtrack   = nEnergyBacktrack;
-        d.posCells    = nPosLimited;
-        d.posFaces    = nPosFaces;
-        d.ifFallback  = nIfStep;
-        d.baseBad     = nBaseBad;
-        d.wallMassRes = nWallMassRes;
+        d.thetaLimitedCells  = nThetaLimited;
+        d.thetaLimitedFaces  = nThetaFaces;
+        d.backtrackedCells   = nEnergyBacktrack;
+        d.positivityLimitedCells    = nPosLimited;
+        d.positivityLimitedFaces    = nPosFaces;
+        d.interfaceFallbacks  = nInterfaceFallbacks;
+        d.invalidBaseCells     = nInvalidBaseCells;
+        d.wallMassResidual = nWallMassResidual;
         return d;
     }
 
@@ -76,19 +69,19 @@ private:
     Mesh&                        mesh;
     const Props&                 props;
     const GasModel&              gas;
-    const BcSet&                 bcs;
-    Reconstruction&              recon;
+    const BoundaryConditionSet&                 boundaryConditions;
+    Reconstruction&              reconstruction;
     //- Owned conserved book U and the particle moments U_P of this step.
-    const std::vector<Cons>&     total;
-    const std::vector<Cons>&     particleBook;
+    const std::vector<ConservedState>&     total;
+    const std::vector<ConservedState>&     particleBook;
     //- Eq.(51) per-step increment accumulator (StepWorkspace).
-    std::vector<Cons>&           increment;
+    std::vector<ConservedState>&           increment;
     //- Frozen start-of-step kinetic context (StepWorkspace::kinetic).
     const KineticHorizon&        horizon;
     const std::vector<Real>&     nu;
-    const std::vector<CellGrad>& cgrad;
+    const std::vector<CellGradient>& cellGradients;
     //- Per-face parcel crossings of the current step.
-    const ParticleWorkspace&     pws;
+    const ParticleWorkspace&     particleWorkspace;
     //- Per-step mutable boundary state: the solved wall temperatures and the
     //- cumulative per-patch mass leaving the domain, both channels
     //- (boundary.ledger).
@@ -102,8 +95,8 @@ private:
     //- Per-face scratch of the wave pass, sized to mesh.nFaces.
     struct Buffers
     {
-        std::vector<Real> faceMass;
-        std::vector<Real> faceEnergy;
+        std::vector<Real> faceMassFlux;
+        std::vector<Real> faceEnergyFlux;
         std::vector<Vec3> faceMom;
         std::vector<Vec3> wallCorrMom;
         std::vector<Real> wallCorrEnergy;
@@ -119,9 +112,9 @@ private:
         std::vector<Real> outWaveMass;
         std::vector<Real> outWaveEnergy;
         std::vector<Vec3> outWaveMom;
-        std::vector<Real> outPartMass;
-        std::vector<Real> outPartEnergy;
-        std::vector<Vec3> outPartMom;
+        std::vector<Real> outParticleMass;
+        std::vector<Real> outParticleEnergy;
+        std::vector<Vec3> outParticleMomentum;
         std::vector<Real> cellTheta;
         std::vector<Real> faceTheta;
         //- B4 symmetric positivity limiter: per-cell factor and the per-face
@@ -137,9 +130,9 @@ private:
     PetscInt nThetaFaces = 0;     // faces whose flux was scaled
     PetscInt nPosLimited = 0;     // cells whose positivity factor < 1
     PetscInt nPosFaces = 0;       // faces scaled by the positivity factor
-    PetscInt nIfStep = 0;         // interfaceState fallbacks this step
-    PetscInt nBaseBad = 0;        // non-realizable B4 base states this step
-    PetscInt nWallMassRes = 0;    // wall faces with nonzero wave mass flux
+    PetscInt nInterfaceFallbacks = 0;         // interfaceState fallbacks this step
+    PetscInt nInvalidBaseCells = 0;        // non-realizable B4 base states this step
+    PetscInt nWallMassResidual = 0;    // wall faces with nonzero wave mass flux
 
     void reserve(const PetscInt nFaces);
 };

@@ -31,18 +31,18 @@ public:
     std::vector<Real>        horizonTimeRate;
     std::vector<Vec3>        horizonTimeGrad;
     std::vector<RelaxTarget> target;
-    std::vector<CellGrad>    cgrad;
+    std::vector<CellGradient>    cellGradients;
     std::vector<Real>        parcelMassCell;
     std::vector<Real>        parcelCountTarget;
     std::vector<Real>        parcelMassTarget;
 
     //- Eq.(51) per-step increment accumulator (wave channel).
-    std::vector<Cons> increment;
+    std::vector<ConservedState> increment;
 
     //- U_P: conserved moments of the particle ensemble, refreshed inside the
     //- particle pass (reweight fills it; the fallback sweep covers init and
     //- restart).  Consumed by the committer, the wall closure and snapshots.
-    std::vector<Cons> particleMoments;
+    std::vector<ConservedState> particleMoments;
 
     void resize(const PetscInt nCells)
     {
@@ -51,12 +51,12 @@ public:
         horizonTimeRate.assign(static_cast<std::size_t>(nCells), Real(0));
         horizonTimeGrad.assign(static_cast<std::size_t>(nCells), Vec3(0, 0, 0));
         target.assign(static_cast<std::size_t>(nCells), RelaxTarget());
-        cgrad.assign(static_cast<std::size_t>(nCells), CellGrad());
+        cellGradients.assign(static_cast<std::size_t>(nCells), CellGradient());
         parcelMassCell.assign(static_cast<std::size_t>(nCells), Real(0));
         parcelCountTarget.assign(static_cast<std::size_t>(nCells), Real(0));
         parcelMassTarget.assign(static_cast<std::size_t>(nCells), Real(0));
-        increment.assign(static_cast<std::size_t>(nCells), Cons());
-        particleMoments.assign(static_cast<std::size_t>(nCells), Cons());
+        increment.assign(static_cast<std::size_t>(nCells), ConservedState());
+        particleMoments.assign(static_cast<std::size_t>(nCells), ConservedState());
     }
 
     //- Build this step's frozen view.  `total` is RunState::total.
@@ -65,24 +65,24 @@ public:
         const PetscInt           stepIn,
         const Real               timeIn,
         const Real               dtIn,
-        const std::vector<Cons>& total
+        const std::vector<ConservedState>& total
     ) const
     {
-        StepFrame fr;
-        fr.step = stepIn;
-        fr.time = timeIn;
-        fr.dt   = dtIn;
-        fr.kinetic            = &kinetic;
-        fr.total              = &total;
-        fr.alphaSrc           = &alphaSrc;
-        fr.horizonTimeRate    = &horizonTimeRate;
-        fr.horizonTimeGrad    = &horizonTimeGrad;
-        fr.target             = &target;
-        fr.cgrad              = &cgrad;
-        fr.parcelMassCell     = &parcelMassCell;
-        fr.parcelCountTarget  = &parcelCountTarget;
-        fr.parcelMassTarget   = &parcelMassTarget;
-        return fr;
+        StepFrame stepFrame;
+        stepFrame.step = stepIn;
+        stepFrame.time = timeIn;
+        stepFrame.dt   = dtIn;
+        stepFrame.kinetic            = &kinetic;
+        stepFrame.total              = &total;
+        stepFrame.alphaSrc           = &alphaSrc;
+        stepFrame.horizonTimeRate    = &horizonTimeRate;
+        stepFrame.horizonTimeGrad    = &horizonTimeGrad;
+        stepFrame.target             = &target;
+        stepFrame.cellGradients              = &cellGradients;
+        stepFrame.parcelMassCell     = &parcelMassCell;
+        stepFrame.parcelCountTarget  = &parcelCountTarget;
+        stepFrame.parcelMassTarget   = &parcelMassTarget;
+        return stepFrame;
     }
 };
 

@@ -17,7 +17,7 @@ PetscErrorCode ParticlePopulation::addParticle
     const Vec3&    v,
     const Real     eint,
     const Real     massIn,
-    const PetscInt key
+    const std::uint64_t key
 )
 {
     PetscCheck
@@ -38,13 +38,13 @@ PetscErrorCode ParticlePopulation::addParticle
     vx.push_back(v.x);
     vy.push_back(v.y);
     vz.push_back(v.z);
-    ei.push_back(eint);
+    internalEnergy.push_back(eint);
     mass.push_back(massIn);
     cell.push_back(celli);
-    RNGKey.push_back(key);
+    rngKey.push_back(key);
     alive.push_back(1);
 
-    ++nAlive;
+    ++aliveCount;
     return PETSC_SUCCESS;
 }
 
@@ -65,10 +65,10 @@ PetscErrorCode ParticlePopulation::compact()
             vx[write] = vx[i];
             vy[write] = vy[i];
             vz[write] = vz[i];
-            ei[write] = ei[i];
+            internalEnergy[write] = internalEnergy[i];
             mass[write] = mass[i];
             cell[write] = cell[i];
-            RNGKey[write] = RNGKey[i];
+            rngKey[write] = rngKey[i];
         }
         ++write;
     }
@@ -79,16 +79,16 @@ PetscErrorCode ParticlePopulation::compact()
     vx.resize(write);
     vy.resize(write);
     vz.resize(write);
-    ei.resize(write);
+    internalEnergy.resize(write);
     mass.resize(write);
     cell.resize(write);
-    RNGKey.resize(write);
+    rngKey.resize(write);
     alive.assign(write, 1);
-    nAlive = static_cast<PetscInt>(write);
+    aliveCount = static_cast<PetscInt>(write);
 
     LOG
     (
-        2, "[particles] compact: %d parcels retained", static_cast<int>(nAlive)
+        2, "[particles] compact: %d parcels retained", static_cast<int>(aliveCount)
     );
 
     return PETSC_SUCCESS;

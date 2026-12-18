@@ -7,70 +7,70 @@ namespace wpd
 
 PetscErrorCode StepOperator::advance
 (
-    RunState&        st,
-    const StepFrame& fr,
-    StepResult&      res
+    RunState&        state,
+    const StepFrame& stepFrame,
+    StepResult&      result
 )
 {
-    //- Stage 2: the particle half of Eq.(51).  Fills ws.particleMoments (U_P)
+    //- Stage 2: the particle half of Eq.(51).  Fills stepWorkspace.particleMoments (U_P)
     //- and the per-face parcel fluxes consumed by the wave pass and the
     //- boundary ledger.
     const ParticlePassResult pp =
-        particles.advance(fr.dt, fr.step, recon.procRank, fr);
+        particles.advance(stepFrame.dt, stepFrame.step, reconstruction.processorRank, stepFrame);
 
     //- Stage 3: Eq.(57)-(59) wave flux; Eq.(51) conservative increment with
     //- F_W + F_P.
-    PetscCall(wave.computeFlux(fr.dt, fr.step, fr.time));
-    res.diag.wave = wave.diagnostics();
+    PetscCall(wave.computeFlux(stepFrame.dt, stepFrame.step));
+    result.diag.wave = wave.diagnostics();
 
     //- Stage 4: Eq.(51) update of U, then Eq.(80): U_W = U - U_P.
     //- Refresh U_P from the transported parcel book first (dev
     //- Solver::applyIncrement opened with updateParticleMoments): the
     //- empty-state projection and the wave books must see P^{n+1}, while the
     //- wave pass above consumed the start-of-step book P^{n}.
-    PetscCall(particles.particleMoments(ws.particleMoments));
+    PetscCall(particles.particleMoments(stepWorkspace.particleMoments));
     CommitResult cr;
     PetscCall
     (
-        committer.apply(st, ws.increment, ws.particleMoments, fr.step, cr)
+        committer.apply(state, stepWorkspace.increment, stepWorkspace.particleMoments, stepFrame.step, cr)
     );
-    committer.updateWaveBooks(st, ws.particleMoments);
+    committer.updateWaveMoments(state, stepWorkspace.particleMoments);
 
     //- Plan 2: the wave pass of the next step reconstructs its b0 inputs
     //- from the wave book, so the ghost layer of U_W must be exchanged
     //- here (the book was just recomputed on owned cells).  commit writes
     //- the shared global vec W and refresh scatters it into the local
-    //!- ghosts; the pair must complete BEFORE the commit(st.total) below
+    //!- ghosts; the pair must complete BEFORE the commit(state.total) below
     //- overwrites W with the total state.
-    PetscCall(ghost.commit(st.waveMoments));
-    PetscCall(ghost.refresh(st.waveMoments));
+    PetscCall(ghost.commit(state.waveMoments));
+    PetscCall(ghost.refresh(state.waveMoments));
 
-    res.diag.update = cr.update;
-    res.vacLedgerMass   = cr.vacLedgerMass;
-    res.vacLedgerEnergy = cr.vacLedgerEnergy;
+    result.diag.update = cr.update;
+    result.vacuumLedgerMass   = cr.vacuumLedgerMass;
+    result.vacuumLedgerEnergy = cr.vacuumLedgerEnergy;
 
     //- Diagnostics of the particle pass.
-    res.diag.particle.absorbed     = pp.absorbed;
-    res.diag.particle.symHits      = pp.symHits;
-    res.diag.particle.diffuseHits  = pp.diffuseHits;
-    res.diag.particle.vacuumEscape = pp.vacuumEscape;
-    res.diag.particle.migratedOut  = pp.migratedOut;
-    res.diag.particle.migratedIn   = pp.migratedIn;
-    res.diag.particle.symImpulse   = pp.symImpulse;
-    res.diag.particle.nParcels     = pp.nParcels;
+    result.diag.particle.relaxationSink     = pp.relaxationSink;
+    result.diag.particle.symmetryHits      = pp.symmetryHits;
+    result.diag.particle.diffuseWallHits  = pp.diffuseWallHits;
+    result.diag.particle.vacuumEscapes = pp.vacuumEscapes;
+    result.diag.particle.migratedOut  = pp.migratedOut;
+    result.diag.particle.migratedIn   = pp.migratedIn;
+    result.diag.particle.symmetryImpulse   = pp.symmetryImpulse;
+    result.diag.particle.parcelCount     = pp.parcelCount;
 
     //- Views of the step's books for the output scheduler and the audit.
-    res.particleMoments = &ws.particleMoments;
-    res.waveMoments     = &st.waveMoments;
+    result.particleMoments = &stepWorkspace.particleMoments;
+    result.waveMoments     = &state.waveMoments;
 
-    //- Publish U for the next step's ghost sync (was Solver::writeFields).
-    PetscCall(ghost.commit(st.total));
+    //- Publish U for the next step's ghost sync.
+    PetscCall(ghost.commit(state.total));
 
     LOG
     (
         2, "[solver] evolution done: step=%d t=%.6e particles=%d",
-        static_cast<int>(fr.step), static_cast<double>(fr.time),
-        static_cast<int>(pp.nParcels)
+        static_cast<int>(stepFrame.step), static_cast<double>(stepFrame.time),
+        static_cast<int>(pp.parcelCount)
     );
 
     return PETSC_SUCCESS;

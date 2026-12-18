@@ -8,8 +8,8 @@ crisp; the two panels share the axis line r = 0 in the middle (temperature
 panel vertically flipped, no gap between the panels). Temperature is
 normalised by the inlet temperature T0 = 309.5 K.
 
-Read:  output/*_mean.h5 (latest time-averaged snapshot),
-       nozzle_paving_quad_2d_h8_16_100_ax25.msh, fast_colorMap.json,
+Read:  output_ghostcell160/*_mean.h5 (latest time-averaged snapshot),
+       axisymmetric_nozzle_2d.msh, fast_colorMap.json,
        coolToWarm_colorMap.json
 Write: figures/nozzle_field_mach_T.png
 """
@@ -37,7 +37,7 @@ T0 = 309.5
 
 #- read: mean fields and the two colormaps (latest time-averaged snapshot)
 import glob
-MEAN = sorted(glob.glob(os.path.join(HERE, "output", "*_mean.h5")))[-1]
+MEAN = sorted(glob.glob(os.path.join(HERE, "output_ghostcell160", "*_mean.h5")))[-1]
 d = wpd_io.load_fields(MEAN)
 x = np.asarray(d["x"]) / DP
 r = np.hypot(np.asarray(d["y"]), np.asarray(d["z"])) / DP
@@ -54,7 +54,7 @@ c2w = LinearSegmentedColormap.from_list("coolToWarm", pts[:, 1:], N=256)
 
 #- read: mesh nodes and quads; the h5 cells match the quads one-to-one
 nodes, quads, sec, nm = {}, [], None, None
-with open(os.path.join(HERE, "nozzle_paving_quad_2d_h8_16_100_ax25.msh")) as f:
+with open(os.path.join(HERE, "axisymmetric_nozzle_2d.msh")) as f:
     for ln in f:
         s = ln.strip()
         if s == "$Nodes":

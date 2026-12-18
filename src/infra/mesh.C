@@ -9,24 +9,9 @@
 namespace wpd
 {
 
-//- Deterministic mesh partitioning.  The default PETSc partitioner runs
-//- PT-Scotch on the whole communicator; its parallel fold/refinement is
-//- scheduler dependent, so every run at fixed np produced a different
-//- cell-to-rank map (measured: 1042-3536 differing cells out of 58608
-//- between otherwise identical runs).  Since processor-face placement
-//- shifts the trajectory in the transition sector, forensic comparisons
-//- require a reproducible partition.
-//
-//- The fix orders cells by their Morton key (a space-filling curve over
-//- the cell centroids) and hands contiguous blocks of that order to the
-//- SHELL partitioner with exact per-rank sizes: spatially compact, load
-//- balanced, and a fixed function of the mesh alone.
-//
-//- DMPlexPermute takes a permutation of ALL points and the direction of
-//- the mapping ("new i is old perm[i]" vs "old i becomes new perm[i]")
-//- is not verifiable from the header; the permuted DM is therefore
-//- verified against three known centroids and the inverse permutation is
-//- retried if the first mapping did not place the Morton-ordered cells.
+//- Mesh loading: Gmsh/HDF5 readers deliver a PETSc-distributed DMPlex and
+//- only the one-layer overlap is added here; cell-to-rank distribution is
+//- therefore determined by PETSc's DMPlex reader/partitioner.
 Mesh::Mesh()
 :
     comm(PETSC_COMM_WORLD), dm(nullptr), dim(2),
@@ -62,7 +47,7 @@ PetscErrorCode Mesh::create(MPI_Comm c, const Props& props)
 
     LOG
     (
-        0, "[mesh] loading %s mesh '%s'", isHdf5 ? "HDF5" : "Gmsh",
+        1, "[mesh] loading %s mesh '%s'", isHdf5 ? "HDF5" : "Gmsh",
         mf.c_str()
     );
 
@@ -109,7 +94,7 @@ PetscErrorCode Mesh::create(MPI_Comm c, const Props& props)
         {
             PetscCall(DMDestroy(&dm));
             dm = dmDist;
-            LOG(0, "[mesh] overlap layer 1 added");
+            LOG(1, "[mesh] overlap layer 1 added");
         }
     }
 
@@ -135,7 +120,7 @@ PetscErrorCode Mesh::create(MPI_Comm c, const Props& props)
     nCells = cellEnd - cellStart;
     nFaces = faceEnd - faceStart;
 
-    cellGhost.assign(nCells, 0);
+    cellIsGhost.assign(nCells, 0);
     cellRemoteRank.assign(nCells, -1);
     if (PetscGlobalSize > 1)
     {
@@ -155,30 +140,33 @@ PetscErrorCode Mesh::create(MPI_Comm c, const Props& props)
                 const PetscInt p = ilocal ? ilocal[k] : k;
                 if (p >= cellStart && p < cellEnd)
                 {
-                    cellGhost[p - cellStart] = 1;
+                    cellIsGhost[p - cellStart] = 1;
                     cellRemoteRank[p - cellStart] = remote[k].rank;
                 }
             }
         }
     }
     nOwnedCells = 0;
-    for (const unsigned char g : cellGhost) nOwnedCells += (g == 0);
+    for (const unsigned char g : cellIsGhost) nOwnedCells += (g == 0);
 
     LOG
     (
-        0, "[mesh] local cells %d (owned %d, ghost %d)",
+        1, "[mesh] local cells %d (owned %d, ghost %d)",
         static_cast<int>(nCells), static_cast<int>(nOwnedCells),
         static_cast<int>(nCells - nOwnedCells)
     );
 
-    PetscCheck(nCells > 0 && nFaces > 0, comm, PETSC_ERR_PLIB,
-               "empty mesh");
+    PetscCheck
+    (
+        PetscGlobalSize > 1 || (nCells > 0 && nFaces > 0),
+        comm, PETSC_ERR_PLIB, "empty mesh"
+    );
 
     PetscCall(readVertices());
 
     LOG
     (
-        0, "[mesh] strata: cells [%d,%d), faces [%d,%d), vertices [%d,%d)",
+        1, "[mesh] strata: cells [%d,%d), faces [%d,%d), vertices [%d,%d)",
         static_cast<int>(cellStart), static_cast<int>(cellEnd),
         static_cast<int>(faceStart), static_cast<int>(faceEnd),
         static_cast<int>(vertexStart), static_cast<int>(vertexEnd)
@@ -188,11 +176,25 @@ PetscErrorCode Mesh::create(MPI_Comm c, const Props& props)
     PetscCall(buildGeometry());
     PetscCall(classifyPatches(props));
 
-    LOG
+    PetscInt globalCells = 0;
+    PetscCallMPI(MPI_Allreduce
     (
-        0, "[mesh] connectivity and geometry ready (%d faces)",
-        static_cast<int>(nFaces)
-    );
+        &nOwnedCells, &globalCells, 1, MPIU_INT, MPI_SUM, comm
+    ));
+    PetscCheck(globalCells > 0, comm, PETSC_ERR_PLIB,
+               "global mesh has no cells");
+    RAW("[ MESH ]");
+    RAW("  file            = %s", props.meshFile.c_str());
+    RAW("  dimension       = %d", static_cast<int>(dim));
+    RAW("  cells           = %d (local %d: owned %d, ghost %d)",
+        static_cast<int>(globalCells), static_cast<int>(nCells),
+        static_cast<int>(nOwnedCells),
+        static_cast<int>(nCells - nOwnedCells));
+    RAW("  faces           = %d (local)", static_cast<int>(nFaces));
+    RAW("  vertices        = %d (local)",
+        static_cast<int>(vertices.size()));
+    RAW("  partitions      = %d", static_cast<int>(PetscGlobalSize));
+    RAW("================================================================");
 
     return PETSC_SUCCESS;
 }
@@ -216,7 +218,7 @@ PetscErrorCode Mesh::buildConnectivity()
     for (PetscInt c = 0; c < nCells; ++c)
     {
         PetscInt nf = 0;
-        PetscCall(DMPlexGetConeSize(dm, cellPoint(c), &nf));
+        PetscCall(DMPlexGetConeSize(dm, cellDmPointId(c), &nf));
         cellFaceOffsets[c] = total;
         total += nf;
     }
@@ -226,10 +228,10 @@ PetscErrorCode Mesh::buildConnectivity()
     for (PetscInt c = 0; c < nCells; ++c)
     {
         const PetscInt* cone = nullptr;
-        PetscCall(DMPlexGetCone(dm, cellPoint(c), &cone));
+        PetscCall(DMPlexGetCone(dm, cellDmPointId(c), &cone));
         PetscInt k = cellFaceOffsets[c];
         PetscInt nf = 0;
-        PetscCall(DMPlexGetConeSize(dm, cellPoint(c), &nf));
+        PetscCall(DMPlexGetConeSize(dm, cellDmPointId(c), &nf));
         for (PetscInt i = 0; i < nf; ++i)
         {
             cellFaceList[k++] = faceIndex(cone[i]);
@@ -246,8 +248,8 @@ PetscErrorCode Mesh::buildConnectivity()
     {
         const PetscInt* support = nullptr;
         PetscInt ns = 0;
-        PetscCall(DMPlexGetSupportSize(dm, facePoint(f), &ns));
-        PetscCall(DMPlexGetSupport(dm, facePoint(f), &support));
+        PetscCall(DMPlexGetSupportSize(dm, faceDmPointId(f), &ns));
+        PetscCall(DMPlexGetSupport(dm, faceDmPointId(f), &support));
 
         PetscCheck
         (
@@ -260,7 +262,7 @@ PetscErrorCode Mesh::buildConnectivity()
         if (ns == 1)
         {
             faceOwner[f] = i0;
-            if (cellGhost[i0])
+            if (cellIsGhost[i0])
             {
                 faceKind[f] = FaceKind::unused;
                 ++nUnused;
@@ -274,21 +276,21 @@ PetscErrorCode Mesh::buildConnectivity()
         }
 
         const PetscInt i1 = cellIndex(support[1]);
-        if (!cellGhost[i0] && !cellGhost[i1])
+        if (!cellIsGhost[i0] && !cellIsGhost[i1])
         {
             faceOwner[f] = i0;
             faceNeighbor[f] = i1;
             faceKind[f] = FaceKind::internal;
             ++nInternal;
         }
-        else if (!cellGhost[i0] && cellGhost[i1])
+        else if (!cellIsGhost[i0] && cellIsGhost[i1])
         {
             faceOwner[f] = i0;
             faceNeighbor[f] = i1;
             faceKind[f] = FaceKind::processor;
             ++nProcessor;
         }
-        else if (cellGhost[i0] && !cellGhost[i1])
+        else if (cellIsGhost[i0] && !cellIsGhost[i1])
         {
             faceOwner[f] = i1;
             faceNeighbor[f] = i0;
@@ -316,7 +318,7 @@ PetscErrorCode Mesh::buildConnectivity()
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode Mesh::faceVertexPoints
+PetscErrorCode Mesh::faceVertexPointIds
 (
     const PetscInt face,
     std::vector<PetscInt>& verts
@@ -325,8 +327,8 @@ PetscErrorCode Mesh::faceVertexPoints
     verts.clear();
     const PetscInt* cone = nullptr;
     PetscInt nv = 0;
-    PetscCall(DMPlexGetConeSize(dm, facePoint(face), &nv));
-    PetscCall(DMPlexGetCone(dm, facePoint(face), &cone));
+    PetscCall(DMPlexGetConeSize(dm, faceDmPointId(face), &nv));
+    PetscCall(DMPlexGetCone(dm, faceDmPointId(face), &cone));
 
     if (nv > 0 && cone[0] >= vertexStart && cone[0] < vertexEnd)
     {
@@ -427,11 +429,11 @@ PetscErrorCode Mesh::buildGeometry()
     faceCenter.assign(nFaces, Vec3(0, 0, 0));
     faceArea.assign(nFaces, 0);
 
-    //- Face centre, area, and an unoriented normal.
+    //- Face center, area, and an unoriented normal.
     std::vector<PetscInt> verts;
     for (PetscInt f = 0; f < nFaces; ++f)
     {
-        PetscCall(faceVertexPoints(f, verts));
+        PetscCall(faceVertexPointIds(f, verts));
         const PetscInt nvf = static_cast<PetscInt>(verts.size());
         PetscCheck
         (
@@ -457,7 +459,7 @@ PetscErrorCode Mesh::buildGeometry()
             lenFaceMin = std::min(lenFaceMin, diam);
         }
 
-        //- faceVertexPoints() already returns the 3-D polygon in boundary
+        //- faceVertexPointIds() already returns the 3-D polygon in boundary
         //- order, so the fan below is well defined for every face.
         if (nvf == 2)
         {
@@ -465,7 +467,7 @@ PetscErrorCode Mesh::buildGeometry()
             const Vec3 p1 = vertices[verts[1] - vertexStart];
             const Vec3 edge = p1 - p0;
             faceArea[f] = mag(edge);
-            faceNormal[f] = normalised(Vec3(edge.y, -edge.x, 0));
+            faceNormal[f] = normalized(Vec3(edge.y, -edge.x, 0));
         }
         else
         {
@@ -481,7 +483,7 @@ PetscErrorCode Mesh::buildGeometry()
                 nrm += c;
             }
             faceArea[f] = area;
-            faceNormal[f] = normalised(nrm);
+            faceNormal[f] = normalized(nrm);
         }
 
         PetscCheck
@@ -494,8 +496,6 @@ PetscErrorCode Mesh::buildGeometry()
     //- Cell centroid from the unique vertices.
     std::vector<PetscInt> cellVerts;
     cellVertexCache.assign(nCells, {});
-    cellBBoxLo.assign(nCells, Vec3(GREAT_, GREAT_, GREAT_));
-    cellBBoxHi.assign(nCells, Vec3(-GREAT_, -GREAT_, -GREAT_));
     for (PetscInt c = 0; c < nCells; ++c)
     {
         cellVerts.clear();
@@ -503,7 +503,7 @@ PetscErrorCode Mesh::buildGeometry()
         for (PetscInt k = 0; k < nf; ++k)
         {
             const PetscInt f = faceAt(c, k);
-            PetscCall(faceVertexPoints(f, verts));
+            PetscCall(faceVertexPointIds(f, verts));
             for (const PetscInt v : verts)
             {
                 if (std::find(cellVerts.begin(), cellVerts.end(), v)
@@ -530,15 +530,7 @@ PetscErrorCode Mesh::buildGeometry()
         cellVertexCache[c].resize(cellVerts.size());
         for (std::size_t i = 0; i < cellVerts.size(); ++i)
         {
-            const PetscInt v = cellVerts[i] - vertexStart;
-            cellVertexCache[c][i] = v;
-            const Vec3& p = vertices[v];
-            cellBBoxLo[c].x = std::min(cellBBoxLo[c].x, p.x);
-            cellBBoxLo[c].y = std::min(cellBBoxLo[c].y, p.y);
-            cellBBoxLo[c].z = std::min(cellBBoxLo[c].z, p.z);
-            cellBBoxHi[c].x = std::max(cellBBoxHi[c].x, p.x);
-            cellBBoxHi[c].y = std::max(cellBBoxHi[c].y, p.y);
-            cellBBoxHi[c].z = std::max(cellBBoxHi[c].z, p.z);
+            cellVertexCache[c][i] = cellVerts[i] - vertexStart;
         }
     }
 
@@ -605,6 +597,64 @@ PetscErrorCode Mesh::buildGeometry()
         cellLength[c] = std::sqrt(std::max(cellVolume[c], VSMALL_));
     }
 
+    //- Exact uniform-sampling decomposition: connect the cell centroid to
+    //- every edge (2-D) or to a fan triangulation of every face (3-D).  For
+    //- convex cells these simplices tile the cell exactly, so the sampler
+    //- needs neither rejection trials nor a centroid fallback.
+    cellSampleSimplexes.assign(nCells, {});
+    for (PetscInt c = 0; c < nCells; ++c)
+    {
+        auto& list = cellSampleSimplexes[c];
+        list.clear();
+        const Vec3 cent = cellCenter[c];
+        const PetscInt nf = faceCount(c);
+        for (PetscInt k = 0; k < nf; ++k)
+        {
+            const PetscInt f = faceAt(c, k);
+            PetscCall(faceVertexPointIds(f, verts));
+            if (verts.size() < 2) continue;
+            const PetscInt a = verts[0] - vertexStart;
+            const Vec3 pa = vertices[a];
+            if (dim == 2)
+            {
+                const PetscInt b = verts[1] - vertexStart;
+                const Vec3 pb = vertices[b];
+                const Real w = 0.5*mag((pb - pa) ^ (cent - pa));
+                if (w > VSMALL_)
+                {
+                    list.push_back({a, b, -1, w});
+                }
+            }
+            else
+            {
+                for (std::size_t j = 1; j + 1 < verts.size(); ++j)
+                {
+                    const PetscInt b = verts[j] - vertexStart;
+                    const PetscInt d = verts[j + 1] - vertexStart;
+                    const Vec3 pb = vertices[b];
+                    const Vec3 pd = vertices[d];
+                    const Real w = std::fabs(((pb - pa) ^ (pd - pa)) & (cent - pa))/6.0;
+                    if (w > VSMALL_)
+                    {
+                        list.push_back({a, b, d, w});
+                    }
+                }
+            }
+        }
+        Real acc = 0;
+        for (auto& s : list)
+        {
+            acc += s.cumWeight;
+            s.cumWeight = acc;
+        }
+        PetscCheck
+        (
+            acc > VSMALL_, comm, PETSC_ERR_PLIB,
+            "cell %d has no positive sampling simplex",
+            static_cast<int>(c)
+        );
+    }
+
     if (debugLevel() >= 1)
     {
         Real vmin = GREAT_, vmax = 0;
@@ -632,6 +682,11 @@ PetscErrorCode Mesh::buildGeometry()
 
 PetscErrorCode Mesh::readVertices()
 {
+    if (vertexEnd == vertexStart)
+    {
+        vertices.clear();
+        return PETSC_SUCCESS;
+    }
     Vec coords = nullptr;
     PetscCall(DMGetCoordinatesLocal(dm, &coords));
     PetscCheck
@@ -699,6 +754,7 @@ PetscErrorCode Mesh::classifyPatches(const Props& props)
 
     patches.clear();
     facePatch.assign(nFaces, -1);
+    if (nFaces == 0) return PETSC_SUCCESS;
 
     DMLabel lab = nullptr;
     PetscCall(DMGetLabel(dm, "Face Sets", &lab));
@@ -714,7 +770,7 @@ PetscErrorCode Mesh::classifyPatches(const Props& props)
         if (faceKind[f] != FaceKind::boundary) continue;
 
         PetscInt val = -1;
-        PetscCall(DMLabelGetValue(lab, facePoint(f), &val));
+        PetscCall(DMLabelGetValue(lab, faceDmPointId(f), &val));
         PetscCheck
         (
             val >= 0, comm, PETSC_ERR_PLIB,
@@ -735,26 +791,26 @@ PetscErrorCode Mesh::classifyPatches(const Props& props)
             static_cast<int>(id)
         );
 
-        MeshPatch mp;
+        MeshPatch patch;
         auto nit = props.gmshNames.find(id);
-        mp.name = (nit != props.gmshNames.end())
+        patch.name = (nit != props.gmshNames.end())
                 ? nit->second
                 : ("gmsh" + std::to_string(id));
-        mp.kind = kit->second.kind;
-        mp.rho  = kit->second.rho;
-        mp.U    = kit->second.U;
-        mp.T    = kit->second.T;
-        mp.accommodation = kit->second.accommodation;
-        mp.wallT = kit->second.wallT;
-        mp.faces = kv.second;
+        patch.kind = kit->second.kind;
+        patch.rho  = kit->second.rho;
+        patch.U    = kit->second.U;
+        patch.T    = kit->second.T;
+        patch.accommodation = kit->second.accommodation;
+        patch.wallT = kit->second.wallT;
+        patch.faces = kv.second;
 
         const PetscInt p = static_cast<PetscInt>(patches.size());
-        patches.push_back(mp);
+        patches.push_back(patch);
         for (const PetscInt f : kv.second) facePatch[f] = p;
     }
 
 
-    //- Per-patch summary is printed once by BcSet::initialize.
+    //- Per-patch summary is printed once by BoundaryConditionSet::initialize.
 
     return PETSC_SUCCESS;
 }
@@ -787,7 +843,7 @@ PetscErrorCode Mesh::orderedCellVertices
     const PetscInt nf = faceCount(cell);
     for (PetscInt k = 0; k < nf; ++k)
     {
-        PetscCall(faceVertexPoints(faceAt(cell, k), fv));
+        PetscCall(faceVertexPointIds(faceAt(cell, k), fv));
         for (const PetscInt v : fv)
         {
             if (std::find(uniq.begin(), uniq.end(), v) == uniq.end())
@@ -812,7 +868,7 @@ PetscErrorCode Mesh::orderedCellVertices
                 [&](const PetscInt f, std::vector<PetscInt>& fv)
                 -> PetscErrorCode
             {
-                PetscCall(faceVertexPoints(f, fv));
+                PetscCall(faceVertexPointIds(f, fv));
 
                 Vec3 nrm(0, 0, 0);
                 const Vec3 p0 = vertices[fv[0] - vertexStart];
@@ -885,9 +941,9 @@ PetscErrorCode Mesh::orderedCellVertices
                             PetscInt ne = 0;
                             const PetscInt* ec = nullptr;
                             PetscCall(DMPlexGetConeSize
-                                      (dm, facePoint(faceAt(cell, k)), &ne));
+                                      (dm, faceDmPointId(faceAt(cell, k)), &ne));
                             PetscCall(DMPlexGetCone
-                                      (dm, facePoint(faceAt(cell, k)), &ec));
+                                      (dm, faceDmPointId(faceAt(cell, k)), &ec));
                             for (PetscInt q = 0; q < ne; ++q)
                             {
                                 PetscInt nv = 0;
@@ -964,7 +1020,7 @@ PetscErrorCode Mesh::orderedCellVertices
                 [&](const PetscInt f, std::vector<PetscInt>& fv)
                 -> PetscErrorCode
             {
-                PetscCall(faceVertexPoints(f, fv));
+                PetscCall(faceVertexPointIds(f, fv));
 
                 Vec3 nrm(0, 0, 0);
                 const Vec3 p0 = vertices[fv[0] - vertexStart];
@@ -1013,9 +1069,9 @@ PetscErrorCode Mesh::orderedCellVertices
                             PetscInt ne = 0;
                             const PetscInt* ec = nullptr;
                             PetscCall(DMPlexGetConeSize
-                                      (dm, facePoint(faceAt(cell, k)), &ne));
+                                      (dm, faceDmPointId(faceAt(cell, k)), &ne));
                             PetscCall(DMPlexGetCone
-                                      (dm, facePoint(faceAt(cell, k)), &ec));
+                                      (dm, faceDmPointId(faceAt(cell, k)), &ec));
                             for (PetscInt q = 0; q < ne; ++q)
                             {
                                 PetscInt nv = 0;
@@ -1116,9 +1172,10 @@ PetscErrorCode Mesh::sampleCellPoint
     //- coordinates (xi = r1, eta = sqrt(r2)) directly.
     PetscCheck
     (
-        !cellVertexCache.empty() && cellBBoxLo.size() == cellVertexCache.size(),
+        !cellVertexCache.empty()
+            && cellSampleSimplexes.size() == cellVertexCache.size(),
         comm, PETSC_ERR_PLIB,
-        "sampleCellPoint: cell vertex/bbox cache is not built"
+        "sampleCellPoint: cell sampling cache is not built"
     );
     const std::vector<PetscInt>& cellVerts = cellVertexCache[cell];
 
@@ -1135,34 +1192,49 @@ PetscErrorCode Mesh::sampleCellPoint
         return PETSC_SUCCESS;
     }
 
-    //- Bounding box rejection for other convex polygons / 3-D cells.  The
-    //- box is cached in buildGeometry(), not rebuilt on every draw.
-    const Vec3 lo = cellBBoxLo[cell];
-    const Vec3 hi = cellBBoxHi[cell];
+    //- Exact simplex sampling: pick a triangle/tetrahedron with probability
+    //- proportional to its area/volume, then sample uniformly inside it.
+    const std::vector<CellSampleSimplex>& list = cellSampleSimplexes[cell];
+    PetscCheck
+    (
+        !list.empty(), comm, PETSC_ERR_PLIB,
+        "sampleCellPoint: empty sampling simplex list at cell %d",
+        static_cast<int>(cell)
+    );
+    const Real total = list.back().cumWeight;
+    PetscCheck
+    (
+        total > VSMALL_, comm, PETSC_ERR_PLIB,
+        "sampleCellPoint: non-positive sampling weight at cell %d",
+        static_cast<int>(cell)
+    );
+    const Real target = rng.uniform01()*total;
+    std::size_t k = 0;
+    while (k + 1 < list.size() && target > list[k].cumWeight) ++k;
+    const CellSampleSimplex& s = list[k];
+    const Vec3 A = cellCenter[cell];
+    const Vec3 B = vertices[s.v0];
+    const Vec3 C = vertices[s.v1];
 
-    const Real len = std::max(std::max(hi.x - lo.x, hi.y - lo.y),
-                              hi.z - lo.z);
-    const Real tol = 1.0e-10*len;
-
-    //- Uniform rejection sampling inside the convex cell.
-    const PetscInt maxTrial = 1000;
-    for (PetscInt it = 0; it < maxTrial; ++it)
+    if (dim == 2)
     {
-        x = Vec3
-        (
-            lo.x + rng.uniform01()*(hi.x - lo.x),
-            lo.y + rng.uniform01()*(hi.y - lo.y),
-            lo.z + rng.uniform01()*(hi.z - lo.z)
-        );
-        if (insideCell(cell, x, tol)) return PETSC_SUCCESS;
+        const Real xi  = rng.uniform01();
+        const Real eta = std::sqrt(rng.uniform01());
+        x = A*(1.0 - eta) + B*((1.0 - xi)*eta) + C*(xi*eta);
+        return PETSC_SUCCESS;
     }
 
-    LOG
-    (
-        1, "[mesh] sampleCellPoint: rejection sampling failed at cell %d, "
-           "using centroid", static_cast<int>(cell)
-    );
-    x = cellCenter[cell];
+    const Vec3 D = vertices[s.v2];
+    Real r[3] =
+    {
+        rng.uniform01(), rng.uniform01(), rng.uniform01()
+    };
+    std::sort(r, r + 3);
+    const Real l0 = r[0];
+    const Real l1 = r[1] - r[0];
+    const Real l2 = r[2] - r[1];
+    const Real l3 = 1.0 - r[2];
+    x = A*l0 + B*l1 + C*l2 + D*l3;
     return PETSC_SUCCESS;
 }
 

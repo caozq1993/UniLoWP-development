@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=1: stagnation-line temperature vs DUGKS and DSMC REF.
 
-Read:  output/cyl_m5_r0p01_kn1_quad.h5, REF/temperature.txt,
+Read:  output/cyl_m5_r0p01_kn1_quad_mean.h5, REF/temperature.txt,
        REF/temperature_dsmc.txt
 Write: figures/cylinder_stagline_kn1_T.png
 """
@@ -20,14 +20,14 @@ import wpd_io  # noqa: E402
 R0 = 0.01
 
 #- read: cell-centred fields and the two reference tables
-d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad_mean.h5"))
 ref_dugks = np.loadtxt(os.path.join(HERE, "REF/temperature.txt"), skiprows=1)
 ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/temperature_dsmc.txt"),
                       skiprows=1)
 
 #- process: read the raw h5 mesh and reproduce ParaView's pipeline
 #- (CellDatatoPointData + shape-function probing on the exact line).
-h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad.h5")
+h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad_mean.h5")
 line = wpd_io.paraview_line(h5_path, -0.11, -R0, y=0.0, n=400)
 
 #- plot

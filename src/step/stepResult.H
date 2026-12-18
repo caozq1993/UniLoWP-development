@@ -19,11 +19,11 @@ struct StepResult
 
     //- Discarded mass/energy booked by the vacuum projection of this step
     //- (cumulative totals are kept by RunDiagnostics).
-    Real vacLedgerMass   = 0;
-    Real vacLedgerEnergy = 0;
+    Real vacuumLedgerMass   = 0;
+    Real vacuumLedgerEnergy = 0;
 
-    const std::vector<Cons>* particleMoments = nullptr;  // U_P
-    const std::vector<Cons>* waveMoments     = nullptr;  // U_W = U - U_P
+    const std::vector<ConservedState>* particleMoments = nullptr;  // U_P
+    const std::vector<ConservedState>* waveMoments     = nullptr;  // U_W = U - U_P
 };
 
 }

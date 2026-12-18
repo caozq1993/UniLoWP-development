@@ -115,24 +115,24 @@ inline Vec3 activeVector(const Vec3& v, const PetscInt nd)
     return (nd >= 3) ? v : Vec3(v.x, v.y, 0);
 }
 
-inline Vec3 normalised(const Vec3& a)
+inline Vec3 normalized(const Vec3& a)
 {
     const Real m = mag(a);
     return (m > VSMALL_) ? a/m : Vec3(0, 0, 0);
 }
 
 //- Conserved state w = (rho, rho*U, rho*E) with nd active momentum components.
-struct Cons
+struct ConservedState
 {
     Real rho;
     Vec3 rhoU;
     Real rhoE;
 
-    Cons() : rho(0), rhoU(0, 0, 0), rhoE(0) {}
-    Cons(const Real r, const Vec3& m, const Real e) : rho(r), rhoU(m), rhoE(e) {}
+    ConservedState() : rho(0), rhoU(0, 0, 0), rhoE(0) {}
+    ConservedState(const Real r, const Vec3& m, const Real e) : rho(r), rhoU(m), rhoE(e) {}
 };
 
-inline bool finiteConserved(const Cons& w)
+inline bool finiteConserved(const ConservedState& w)
 {
     return std::isfinite(w.rho) && std::isfinite(w.rhoU.x)
         && std::isfinite(w.rhoU.y) && std::isfinite(w.rhoU.z)
@@ -148,9 +148,8 @@ enum class PatchKind
     slipWall,      //- ADIABATIC + SLIP: specular image, no mass/energy/shear
     isothermalWall,//- ISOTHERMAL + NO-SLIP: Maxwell diffuse/specular mix at
                    //- wallT, accommodation from the patch or the global value
-    adiabaticWall, //- ADIABATIC + NO-SLIP: fully diffuse at the wall temperature
-                   //- that makes the net wall heat flux zero (solved per face)
-    inlet,         //- ghost = patch state (rho, U, T); under subsonic
+    inlet,         //- supersonic inlet: ghost = patch state (rho, U, T)
+    subsonicInlet, //- subsonic inlet/outlet: ghost = patch state (rho, U, T)
     reservoir,
     outlet,        //- zero-gradient copy of the owner state
     vacuum,        //- zero-state ghost: open face, outflow only
@@ -168,8 +167,8 @@ inline const char* patchKindName(const PatchKind kind)
         case PatchKind::wedge:         return "wedge";
         case PatchKind::slipWall:      return "slipWall";
         case PatchKind::isothermalWall: return "isothermalWall";
-        case PatchKind::adiabaticWall: return "adiabaticWall";
         case PatchKind::inlet:         return "inlet";
+        case PatchKind::subsonicInlet: return "subsonicInlet";
         case PatchKind::reservoir:     return "reservoir";
         case PatchKind::outlet:        return "outlet";
         case PatchKind::vacuum:        return "vacuum";
@@ -180,19 +179,22 @@ inline const char* patchKindName(const PatchKind kind)
 
 struct PatchSpec
 {
-    PatchKind kind;
-    Real      rho;
-    Vec3      U;
-    Real      T;
+    PatchKind kind = PatchKind::undefined;
+    //- Unset patch state: rho = T = 0 means "not configured".  An outlet
+    //- without a configured ambient state stays zero-gradient; inlet and
+    //- reservoir require positive values (checked at parse time).
+    Real      rho = 0.0;
+    Vec3      U{0, 0, 0};
+    Real      T = 0.0;
     //- Per-patch Maxwell accommodation; < 0 keeps the global wallAccommodation.
     Real      accommodation = -1.0;
     //- Per-patch isothermal-wall temperature; < 0 keeps the global wallT.
     Real      wallT = -1.0;
 };
 
-//- Realizability predicate of a conserved state (was StepDerived::isResolvable):
+//- Realizability predicate of a conserved state:
 //- positive finite density and a positive finite internal energy.
-inline bool isResolvable(const Cons& w)
+inline bool isResolvable(const ConservedState& w)
 {
     if (!(w.rho > 0) || !std::isfinite(w.rho)) return false;
     if (!std::isfinite(w.rhoE)) return false;

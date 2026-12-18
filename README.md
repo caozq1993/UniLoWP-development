@@ -29,7 +29,7 @@ between separate solvers.
 - Second-order limited reconstruction (van Leer by default; minmod, MC, superbee, Koren,
   van Albada, or unlimited central slopes), with kinetic upwinding of the flux.
 - Shakhov and BGK collision models, variable-hard-sphere viscosity, monatomic and diatomic gases.
-- Maxwell wall scattering (isothermal, adiabatic, slip), reservoir/inlet/outlet, symmetry, wedge,
+- Maxwell wall scattering (isothermal, adiabatic, slip), reservoir/inlet/subsonicInlet/outlet, symmetry, wedge,
   vacuum and periodic boundaries.
 - Steady-state detection, time-averaging windows (`*_mean.h5`/`.xdmf`), wall-flux diagnostics
   (inside each snapshot's `/Wall` group), restart files, and MPI domain decomposition.
@@ -39,17 +39,17 @@ between separate solvers.
 ```
 .
 ├── src/
-│   ├── channels/     wave and particle channels, collisions, sources, transport
-│   ├── config/       configuration and initial-field parsing
+│   ├── config/       configuration, gas model, initial fields, envelope
 │   ├── core/         logging, common types, mesh tools (header-only)
-│   ├── io/           field writer, restart I/O
-│   ├── mesh/         Gmsh reader, DMPlex mesh, fields
-│   ├── numerics/     wall solves, face-state helpers
-│   ├── physics/      boundary conditions, reconstruction, wall properties
-│   ├── solver/       time integration driver and main
-│   └── state/        conserved/derived state containers
-├── examples/         eight self-contained cases (Sod tube, lid-driven cavity,
-│                     cylinder, axisymmetric nozzle)
+│   ├── infra/        DMPlex mesh, ghost exchange, HDF5 snapshots, restart I/O
+│   ├── numerics/     boundary closure, reconstruction, fluxes, wall solve
+│   ├── operators/    wave and particle operators, wall diagnostics
+│   ├── run/          time loop, output scheduling, reporting, time control
+│   ├── state/        conserved/particle/boundary state containers
+│   ├── step/         kinetic context, committer and step orchestration
+│   └── main.C
+├── examples/         self-contained validation cases (Sod, cylinder, cavity,
+│                     axisymmetric nozzle, Groll/Rothe nozzle, normal shock)
 ├── tools/            Python reader (wpd_io.py) for the HDF5 output
 ├── docs/             installation and usage guide
 ├── Makefile
@@ -75,11 +75,12 @@ in [docs/INSTALL.md](docs/INSTALL.md).
 | `sodKn1e-1`, `sodKn1e-3`, `sodKn1e-5` | Sod shock tube, Kn = 0.1 / 1e-3 / 1e-5 | 2D strip |
 | `cavity_kn0.1`, `cavity_kn1` | lid-driven cavity, Kn = 0.1 / 1 | 2D 36×36 quad |
 | `cylinder_M5_Kn0.1`, `cylinder_M5_Kn1` | M = 5 cylinder cross-flow, Kn = 0.1 / 1 | 2D quad O-grid |
-| `axisymmetric_nozzle` | underexpanded argon micro-nozzle (Bykov 2023) | axisymmetric 5° wedge |
+| `axisymmetric_nozzle` | underexpanded argon micro-nozzle | axisymmetric wedge |
+| `nozzle_groll2023` | Groll & Frieler 2023 Rothe B=590 nozzle | axisymmetric 2° wedge |
+| `normal_shock_M8_dimless`, `normal_shock_M10_dimless` | dimensionless BGK normal shock, M = 8 / 10 | 2D strip |
 
-Each case carries its final state in `output/` (`output_ax25/` for the nozzle) and
-reference data in `REF/`; the comparison plots are the `plot_*.py` scripts in each
-case directory (`postprocessing/` for the Sod cases).
+Each case carries its final state in `output*/` and reference data in `REF/`;
+comparison scripts are the `plot_*.py` files in each case directory.
 
 ## License
 

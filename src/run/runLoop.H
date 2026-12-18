@@ -51,12 +51,10 @@ public:
     PetscErrorCode run();
 
     //- End-of-run audit: mass/energy drift, split audit, vacuum ledger,
-    //- limiter activity and the B4 defect audit (ported from main.C).
+    //- limiter activity and the B4 defect audit.
     PetscErrorCode finalAudit();
 
-    PetscBool steadyReached() const { return steadyFlag; }
-    PetscInt  currentStep()  const { return st.step; }
-    Real      currentTime()  const { return st.time; }
+    PetscBool steadyReached() const { return steadyReachedFlag; }
 
     PetscErrorCode report(const char* tag);
     PetscErrorCode writeState(const std::string& filename);
@@ -71,25 +69,25 @@ private:
     PetscErrorCode setInitialState();
     PetscErrorCode setInitialStateH5();
     PetscErrorCode checkSteady();
-    PetscErrorCode accumulateSteadyWindow(const Real dt);
+    PetscErrorCode accumulateOnlineAverage(const Real dt);
 
     Mesh&           mesh;
     const Props&    props;
     GasModel        gas;
 
-    BcSet            bcs;
+    BoundaryConditionSet            boundaryConditions;
     BoundaryRuntime  boundary;
     GhostExchange    ghost;
 
-    RunState         st;
-    ParticleWorkspace pws;
-    StepWorkspace    ws;
+    RunState         state;
+    ParticleWorkspace particleWorkspace;
+    StepWorkspace    stepWorkspace;
 
-    Envelope         env;
+    Envelope         envelope;
 
-    Reconstruction   recon;
+    Reconstruction   reconstruction;
     Kinetics         kinetics;
-    TimeControl      timeCtl;
+    TimeControl      timeControl;
 
     ParticleOperator particles;
     WaveOperator     wave;
@@ -101,26 +99,34 @@ private:
     OutputScheduler  output;
     RunDiagnostics   diag;
 
-    PetscInt ncomp;
+    PetscInt nComponents;
 
-    //- Steady-window average of the cell state (dt weighted).
-    std::vector<Cons> meanAccum;
-    Real              meanW = 0;
-    PetscInt          meanSteps = 0;
+    //- One shared dt-weighted window for cell conserved states and wall
+    //- diagnostics.  The accumulated wall array is indexed by mesh face.
+    std::vector<ConservedState>           meanAccum;
+    std::vector<WallProps::Data> wallMeanAccum;
+    std::vector<Real>           wallMeanWeight;
+    Real                        meanWeight = 0;
+    PetscInt                    meanSampleCount = 0;
+    bool                        meanComplete = false;
+    bool                        meanRestartWarning = false;
+
+    PetscErrorCode writeMeanState(const std::string& filename);
 
     Real lastDt = 0;
 
-    double   wallStart = 0;
-    PetscInt nReportRows = 0;
+    double   wallStartTime = 0;
+    PetscInt reportRowCount = 0;
 
-    Real mass0 = 0;
-    Real energy0 = 0;
+    Real initialMass = 0;
+    Real initialEnergy = 0;
 
     //- Optional steady monitor (not a time average): it compares the owned
     //- conserved state with the state `steadyWindow` steps earlier.
-    PetscBool steadyFlag = PETSC_FALSE;
-    std::vector<Cons> totRef;
-    PetscInt steadyRefStep = -1;
+    PetscBool steadyReachedFlag = PETSC_FALSE;
+    PetscInt  steadyConsecutiveCount = 0;
+    std::vector<ConservedState> totRef;
+    PetscInt steadyReferenceStep = -1;
 };
 
 }

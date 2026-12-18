@@ -11,13 +11,13 @@
 namespace wpd
 {
 
-//- Primitive context of one cell (was StepDerived::CellPrim).
-struct CellPrim
+//- Primitive context of one cell.
+struct CellPrimitive
 {
     Real rho = 0;
     Vec3 U{0, 0, 0};
     Real T = 0;
-    Real a = 0;
+    Real soundSpeed = 0;
 };
 
 //- Every quantity that is a pure function of the START-of-step total state,
@@ -27,7 +27,7 @@ struct CellPrim
 //- step; there is no validity flag and no cross-step cache.
 struct KineticFrame
 {
-    std::vector<CellPrim> prim;
+    std::vector<CellPrimitive> prim;
     std::vector<Real>     cellRate;
     std::vector<Real>     nu;
 
@@ -39,7 +39,7 @@ struct KineticFrame
     void resize(const PetscInt nCells)
     {
         const std::size_t n = static_cast<std::size_t>(nCells);
-        prim.assign(n, CellPrim());
+        prim.assign(n, CellPrimitive());
         cellRate.assign(n, Real(0));
         nu.assign(n, Real(0));
         horizon.resize(static_cast<int>(nCells));

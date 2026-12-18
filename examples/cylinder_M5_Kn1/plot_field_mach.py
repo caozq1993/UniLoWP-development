@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=1: Mach number field contour (Fast colormap).
 
-Read:  output/cyl_m5_r0p01_kn1_quad.h5, fast_colorMap.json
+Read:  output/cyl_m5_r0p01_kn1_quad_mean.h5, fast_colorMap.json
 Write: figures/cylinder_ma_kn1.png
 """
 import json
@@ -23,7 +23,7 @@ GAMMA = 5.0 / 3.0
 RGAS = 208.13
 
 #- read: cell-centred fields and the Fast colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad_mean.h5"))
 x = np.asarray(d["x"]) / R
 y = np.asarray(d["y"]) / R
 T = np.asarray(d["T"])

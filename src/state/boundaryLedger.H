@@ -37,9 +37,9 @@ public:
 private:
 
     Real waveOut[nKinds] = {};
-    Real partOut[nKinds] = {};
+    Real particleOut[nKinds] = {};
     Real waveEnergyOut[nKinds] = {};
-    Real partEnergyOut[nKinds] = {};
+    Real particleEnergyOut[nKinds] = {};
 };
 
 }

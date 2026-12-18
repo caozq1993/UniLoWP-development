@@ -24,15 +24,15 @@ struct RunState
     PetscInt step = 0;
     Real     time = 0;
 
-    std::vector<Cons> total;
-    std::vector<Cons> waveMoments;
+    std::vector<ConservedState> total;
+    std::vector<ConservedState> waveMoments;
 
     ParticlePopulation particles;
 
     void resize(const PetscInt nCells)
     {
-        total.assign(static_cast<std::size_t>(nCells), Cons());
-        waveMoments.assign(static_cast<std::size_t>(nCells), Cons());
+        total.assign(static_cast<std::size_t>(nCells), ConservedState());
+        waveMoments.assign(static_cast<std::size_t>(nCells), ConservedState());
     }
 };
 

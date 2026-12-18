@@ -27,11 +27,11 @@ PetscErrorCode ParticleOperator::fly
     PetscInt c = cell[ip];
     Vec3 xp(x[ip], y[ip], z[ip]);
     Vec3 vp(vx[ip], vy[ip], vz[ip]);
-    const Real eip = ei[ip];
-    const Real mp = mass[ip];
+    const Real eip = internalEnergy[ip];
+    const Real parcelMass = mass[ip];
 
     const PetscInt maxSub = 1000;
-    Real rem = travel;
+    Real remainingTime = travel;
     PetscInt nZeros = 0;
 
     //- Only a diffuse wall draws a random number, so the generator is built
@@ -40,7 +40,7 @@ PetscErrorCode ParticleOperator::fly
 
     for (PetscInt it = 0; it < maxSub; ++it)
     {
-        if (rem <= VSMALL_) break;
+        if (remainingTime <= VSMALL_) break;
 
         //- Paper II Eq.(31)-(32) generalised to any convex cell: the first
         //- face hit is the one with the smallest positive t = OE/OP * t_f.
@@ -62,10 +62,10 @@ PetscErrorCode ParticleOperator::fly
             if (t < bestT) { bestT = t; bestF = f; bestN = n; }
         }
 
-        if (bestF < 0 || bestT >= rem)
+        if (bestF < 0 || bestT >= remainingTime)
         {
-            xp += activeVector(vp, mesh->dim)*rem;
-            rem = 0;
+            xp += activeVector(vp, mesh->dim)*remainingTime;
+            remainingTime = 0;
             break;
         }
 
@@ -76,10 +76,10 @@ PetscErrorCode ParticleOperator::fly
                 LOG
                 (
                     2, "[particles] fly(): zero-progress guard cell=%d "
-                    "parcel=%d rem=%.3e", static_cast<int>(c),
-                    static_cast<int>(ip), static_cast<double>(rem)
+                    "parcel=%d remainingTime=%.3e", static_cast<int>(c),
+                    static_cast<int>(ip), static_cast<double>(remainingTime)
                 );
-                rem = 0;
+                remainingTime = 0;
                 break;
             }
         }
@@ -90,7 +90,7 @@ PetscErrorCode ParticleOperator::fly
 
         //- Advance the parcel through this segment before any face switch.
         xp += activeVector(vp, mesh->dim)*bestT;
-        rem -= bestT;
+        remainingTime -= bestT;
 
         const PetscInt nb = mesh->otherCell(c, bestF);
         const Real xScale = std::fabs(xp.x) + std::fabs(xp.y) + std::fabs(xp.z);
@@ -105,35 +105,35 @@ PetscErrorCode ParticleOperator::fly
         if (mesh->faceKind[bestF] == FaceKind::processor)
         {
             const PetscInt sgn = (mesh->faceOwner[bestF] == c) ? 1 : -1;
-            crossedMass[bestF]   += static_cast<Real>(sgn)*mp;
-            crossedMomentum[bestF]    += static_cast<Real>(sgn)*mp
+            crossedMass[bestF]   += static_cast<Real>(sgn)*parcelMass;
+            crossedMomentum[bestF]    += static_cast<Real>(sgn)*parcelMass
                                        *activeVector(vp, mesh->dim);
-            crossedEnergy[bestF] += static_cast<Real>(sgn)*mp
+            crossedEnergy[bestF] += static_cast<Real>(sgn)*parcelMass
                              *(0.5*magSqr(vp) + eip);
 
             Migrant m{};
             m.x = xp.x; m.y = xp.y; m.z = xp.z;
             m.vx = vp.x; m.vy = vp.y; m.vz = vp.z;
-            m.ei = eip; m.mass = mp; m.rem = rem;
-            m.RNGKey = RNGKey[ip];
-            m.faceId = faceIdentity64(mesh->faceCenter[bestF]);
-            m.destRank = mesh->cellRemoteRank[mesh->faceNeighbor[bestF]];
+            m.internalEnergy = eip; m.mass = parcelMass; m.remainingTime = remainingTime;
+            m.rngKey = rngKey[ip];
+            m.faceIdentifier = faceIdentity64(mesh->faceCenter[bestF]);
+            m.destinationRank = mesh->cellRemoteRank[mesh->faceNeighbor[bestF]];
             outbox.push_back(m);
 
             alive[ip] = 0;
-            --nAlive;
+            --aliveCount;
             ++nMigratedOut;
             return PETSC_SUCCESS;
         }
 
         if (nb >= 0)
         {
-            //- Paper II Eq.(22): phi_k = (m_p, m_p u, m_p(0.5|u|^2+ei)).
+            //- Paper II Eq.(22): phi_k = (m_p, m_p u, m_p(0.5|u|^2+internalEnergy)).
             const PetscInt sgn = (mesh->faceOwner[bestF] == c) ? 1 : -1;
-            crossedMass[bestF]   += static_cast<Real>(sgn)*mp;
-            crossedMomentum[bestF]    += static_cast<Real>(sgn)*mp
+            crossedMass[bestF]   += static_cast<Real>(sgn)*parcelMass;
+            crossedMomentum[bestF]    += static_cast<Real>(sgn)*parcelMass
                                        *activeVector(vp, mesh->dim);
-            crossedEnergy[bestF] += static_cast<Real>(sgn)*mp
+            crossedEnergy[bestF] += static_cast<Real>(sgn)*parcelMass
                              *(0.5*magSqr(vp) + eip);
 
             c = nb;
@@ -149,7 +149,7 @@ PetscErrorCode ParticleOperator::fly
             "boundary face %d has no patch (kind=%d owner=%d ghost=%d "
             "Cf=(%g,%g) n=(%g,%g) patch=%d)",
             static_cast<int>(bestF), static_cast<int>(mesh->faceKind[bestF]),
-            static_cast<int>(c), static_cast<int>(mesh->cellGhost[c]),
+            static_cast<int>(c), static_cast<int>(mesh->cellIsGhost[c]),
             static_cast<double>(mesh->faceCenter[bestF].x),
             static_cast<double>(mesh->faceCenter[bestF].y),
             static_cast<double>(bestN.x), static_cast<double>(bestN.y),
@@ -159,21 +159,21 @@ PetscErrorCode ParticleOperator::fly
         const MeshPatch& mpatch = mesh->patches[patch];
         PetscCheck
         (
-            bcs != nullptr, mesh->comm, PETSC_ERR_ARG_NULL,
-            "parcel hit patch '%s' but no BcSet is attached",
+            boundaryConditions != nullptr, mesh->comm, PETSC_ERR_ARG_NULL,
+            "parcel hit patch '%s' but no BoundaryConditionSet is attached",
             mpatch.name.c_str()
         );
 
-        switch ((*bcs)[patch].particleAction())
+        switch ((*boundaryConditions)[patch].particleAction())
         {
             case ParticleAction::specular:
             {
                 //- specular: parcel impulse dp = -2m(v.n)n, ledger stores -dp
                 const Real vn = vp & bestN;
                 vp = vp - 2.0*vn*bestN;
-                crossedMomentum[bestF] += 2.0*mp*vn*bestN;
-                pSymImpulse += 2.0*mp*vn;
-                ++nSymHits;
+                crossedMomentum[bestF] += 2.0*parcelMass*vn*bestN;
+                pSymmetryImpulse += 2.0*parcelMass*vn;
+                ++nSymmetryHits;
                 xp -= bestN*epsDist;
                 continue;
             }
@@ -183,14 +183,14 @@ PetscErrorCode ParticleOperator::fly
                 const Vec3 vBefore = vp;
                 const Real eBefore = eip;
 
-                if (!rng) rng.emplace(cellStreamSeed(streamBase, RNGKey[ip]));
+                if (!rng) rng.emplace(cellStreamSeed(streamBase, rngKey[ip]));
                 PetscCall(collideWall(ip, *rng, bestF));
-                ++nDiffuseHits;
+                ++nDiffuseWallHits;
                 vp = Vec3(vx[ip], vy[ip], vz[ip]);
 
-                const Vec3 dp = mp*activeVector(vp - vBefore, mesh->dim);
-                const Real de = mp
-                    *((0.5*magSqr(vp) + ei[ip])
+                const Vec3 dp = parcelMass*activeVector(vp - vBefore, mesh->dim);
+                const Real de = parcelMass
+                    *((0.5*magSqr(vp) + internalEnergy[ip])
                       - (0.5*magSqr(vBefore) + eBefore));
                 crossedMomentum[bestF]    -= dp;
                 crossedEnergy[bestF] -= de;
@@ -228,31 +228,30 @@ PetscErrorCode ParticleOperator::fly
                 //- Free outflow (outlet, vacuum) or transmission of an
                 //- inflow patch: the parcel leaves and nothing is returned.
                 const PetscInt sgn = (mesh->faceOwner[bestF] == c) ? 1 : -1;
-                crossedMass[bestF]   += static_cast<Real>(sgn)*mp;
-                crossedMomentum[bestF]    += static_cast<Real>(sgn)*mp
+                crossedMass[bestF]   += static_cast<Real>(sgn)*parcelMass;
+                crossedMomentum[bestF]    += static_cast<Real>(sgn)*parcelMass
                                        *activeVector(vp, mesh->dim);
-                crossedEnergy[bestF] += static_cast<Real>(sgn)*mp
+                crossedEnergy[bestF] += static_cast<Real>(sgn)*parcelMass
                                  *(0.5*magSqr(vp) + eip);
 
-                boundary->accountEscape(patch, mp);
                 alive[ip] = 0;
-                --nAlive;
-                ++nVacuumEscape;
+                --aliveCount;
+                ++nVacuumEscapes;
                 return PETSC_SUCCESS;
             }
         }
     }
 
-    if (rem > VSMALL_)
+    if (remainingTime > VSMALL_)
     {
         LOG
         (
             2, "[particles] fly(): maxSub=%d exhausted cell=%d parcel=%d "
-            "rem=%.3e (residual accepted)", static_cast<int>(maxSub),
+            "remainingTime=%.3e (residual accepted)", static_cast<int>(maxSub),
             static_cast<int>(c), static_cast<int>(ip),
-            static_cast<double>(rem)
+            static_cast<double>(remainingTime)
         );
-        rem = 0;
+        remainingTime = 0;
     }
 
     x[ip] = xp.x;
@@ -317,26 +316,67 @@ PetscErrorCode ParticleOperator::exchangeParticles
     //- crossed (the quantised centroid, which is mesh- and rank-independent),
     //- so both sides resolve the face through one hash lookup instead of a
     //- linear search over all rank-boundary faces.
-    if (!procFaceMapReady)
+    if (!processorFaceMapReady)
     {
-        procFaceById.clear();
-        procFaceById.reserve(static_cast<std::size_t>(mesh->nFaces));
+        processorFaceById.clear();
+        processorFaceById.reserve(static_cast<std::size_t>(mesh->nFaces));
+        PetscInt nProcFaces = 0;
         for (PetscInt f = 0; f < mesh->nFaces; ++f)
         {
-            if (mesh->faceKind[f] == FaceKind::processor)
-            {
-                procFaceById.emplace(faceIdentity64(mesh->faceCenter[f]), f);
-            }
+            if (mesh->faceKind[f] != FaceKind::processor) continue;
+            ++nProcFaces;
+            const std::uint64_t id = faceIdentity64(mesh->faceCenter[f]);
+            const auto ins = processorFaceById.emplace(id, f);
+            PetscCheck
+            (
+                ins.second, mesh->comm, PETSC_ERR_PLIB,
+                "duplicate processor face identity %llu at faces %d and %d "
+                "(mesh features below identityQuantum?)",
+                static_cast<unsigned long long>(id),
+                static_cast<int>(ins.first->second), static_cast<int>(f)
+            );
         }
-        procFaceMapReady = true;
+        PetscCheck
+        (
+            static_cast<PetscInt>(processorFaceById.size()) == nProcFaces,
+            mesh->comm, PETSC_ERR_PLIB,
+            "processor face map size mismatch (%d vs %d)",
+            static_cast<int>(processorFaceById.size()),
+            static_cast<int>(nProcFaces)
+        );
+        processorFaceMapReady = true;
     }
 
     const int nRanks = static_cast<int>(PetscGlobalSize);
-    constexpr PetscInt maxRounds = 50;
+    if (!particleWorkspace.migrationNeighborsReady)
+    {
+        particleWorkspace.migrationNeighbors.clear();
+        for (PetscInt c = 0; c < mesh->nCells; ++c)
+        {
+            const int r = mesh->cellRemoteRank[c];
+            if (r >= 0 && r != PetscGlobalRank)
+            {
+                particleWorkspace.migrationNeighbors.push_back(r);
+            }
+        }
+        std::sort(particleWorkspace.migrationNeighbors.begin(), particleWorkspace.migrationNeighbors.end());
+        particleWorkspace.migrationNeighbors.erase
+        (
+            std::unique
+            (
+                particleWorkspace.migrationNeighbors.begin(), particleWorkspace.migrationNeighbors.end()
+            ),
+            particleWorkspace.migrationNeighbors.end()
+        );
+        particleWorkspace.migrationNeighborsReady = true;
+    }
+    const auto& neighbors = particleWorkspace.migrationNeighbors;
+    const int nNeighbors = static_cast<int>(neighbors.size());
+    const PetscInt maxRounds = migrationRoundLimit;
+    bool globallyEmpty = false;
 
     for (PetscInt round = 0; round < maxRounds; ++round)
     {
-        //- collective: a local break would deadlock the Alltoallv
         PetscInt nLocalOut = static_cast<PetscInt>(outbox.size());
         PetscInt nGlobalOut = 0;
         PetscCallMPI(MPI_Allreduce
@@ -347,100 +387,184 @@ PetscErrorCode ParticleOperator::exchangeParticles
         (
             2, "[mpi] particle exchange round %d: globalOut=%d localIn=%d",
             static_cast<int>(round), static_cast<int>(nGlobalOut),
-            static_cast<int>(nAlive)
+            static_cast<int>(aliveCount)
         );
-        if (nGlobalOut == 0) break;
+        if (nGlobalOut == 0)
+        {
+            globallyEmpty = true;
+            break;
+        }
 
-        std::vector<std::vector<Migrant>> bins(nRanks);
+        if (static_cast<int>(particleWorkspace.migrationBins.size()) != nRanks)
+        {
+            particleWorkspace.migrationBins.resize(nRanks);
+        }
+        for (auto& bin : particleWorkspace.migrationBins) bin.clear();
+        auto& bins = particleWorkspace.migrationBins;
         for (const Migrant& m : outbox)
         {
-            const PetscInt r = m.destRank;
+            const PetscInt r = static_cast<PetscInt>(m.destinationRank);
             PetscCheck
             (
                 r >= 0 && r < nRanks && r != PetscGlobalRank,
                 mesh->comm, PETSC_ERR_PLIB,
-                "migrant parcel has no destination rank (faceId %llu "
-                "remote %d procRank %d)",
-                static_cast<unsigned long long>(m.faceId),
+                "migrant parcel has no destination rank (face id %llu, "
+                "remote rank %d, local rank %d)",
+                static_cast<unsigned long long>(m.faceIdentifier),
                 static_cast<int>(r),
                 static_cast<int>(PetscGlobalRank)
             );
             bins[r].push_back(m);
         }
 
-        std::vector<int> sbytes(nRanks, 0), rbytes(nRanks, 0);
-        std::vector<int> sdispls(nRanks, 0), rdispls(nRanks, 0);
-        int stot = 0;
+        auto& sendBytes = particleWorkspace.migrationSendBytes;
+        auto& receiveBytes = particleWorkspace.migrationReceiveBytes;
+        auto& sendDisplacements = particleWorkspace.migrationSendDisplacements;
+        auto& receiveDisplacements = particleWorkspace.migrationReceiveDisplacements;
+        sendBytes.assign(nRanks, 0);
+        receiveBytes.assign(nRanks, 0);
+        sendDisplacements.assign(nRanks, 0);
+        receiveDisplacements.assign(nRanks, 0);
+        std::size_t sendTotal = 0;
         for (int r = 0; r < nRanks; ++r)
         {
-            sbytes[r] = static_cast<int>(bins[r].size()*sizeof(Migrant));
-            sdispls[r] = stot;
-            stot += sbytes[r];
+            sendBytes[r] = static_cast<std::int64_t>(bins[r].size())
+                      * static_cast<std::int64_t>(kMigrantBytes);
+            sendDisplacements[r] = sendTotal;
+            sendTotal += static_cast<std::size_t>(sendBytes[r]);
         }
 
-        PetscCallMPI(MPI_Alltoall
+        //- Exchange byte counts only with processor-face neighbours.  Counts
+        //- are 64-bit so large migrations cannot overflow a 32-bit int.
+        particleWorkspace.migrationRequests.resize(static_cast<std::size_t>(2*nNeighbors));
+        auto& countReq = particleWorkspace.migrationRequests;
+        for (int k = 0; k < nNeighbors; ++k)
+        {
+            const int r = neighbors[k];
+            PetscCallMPI(MPI_Irecv
+            (
+                &receiveBytes[r], 1, MPI_INT64_T, r, 7301, mesh->comm,
+                &countReq[2*k]
+            ));
+            PetscCallMPI(MPI_Isend
+            (
+                &sendBytes[r], 1, MPI_INT64_T, r, 7301, mesh->comm,
+                &countReq[2*k + 1]
+            ));
+        }
+        PetscCallMPI(MPI_Waitall
         (
-            sbytes.data(), 1, MPI_INT, rbytes.data(), 1, MPI_INT, mesh->comm
+            2*nNeighbors, countReq.data(), MPI_STATUSES_IGNORE
         ));
 
-        int rtot = 0;
+        std::size_t receiveTotal = 0;
         for (int r = 0; r < nRanks; ++r)
         {
-            rdispls[r] = rtot;
-            rtot += rbytes[r];
+            PetscCheck
+            (
+                receiveBytes[r] >= 0, mesh->comm, PETSC_ERR_PLIB,
+                "received negative migration byte count %lld from rank %d",
+                static_cast<long long>(receiveBytes[r]), r
+            );
+            receiveDisplacements[r] = receiveTotal;
+            receiveTotal += static_cast<std::size_t>(receiveBytes[r]);
         }
 
-        std::vector<char> send(static_cast<std::size_t>(stot));
+        particleWorkspace.migrationSend.resize(sendTotal);
+        auto& send = particleWorkspace.migrationSend;
         for (int r = 0; r < nRanks; ++r)
         {
-            if (!bins[r].empty())
+            if (bins[r].empty()) continue;
+            char* dst = send.data() + sendDisplacements[r];
+            for (const Migrant& m : bins[r])
             {
-                std::memcpy(send.data() + sdispls[r],
-                            bins[r].data(), sbytes[r]);
+                packMigrant(m, dst);
+                dst += kMigrantBytes;
             }
         }
 
-        std::vector<char> recv(static_cast<std::size_t>(rtot));
-        PetscCallMPI(MPI_Alltoallv
-        (
-            send.data(), sbytes.data(), sdispls.data(), MPI_BYTE,
-            recv.data(), rbytes.data(), rdispls.data(), MPI_BYTE,
-            mesh->comm
-        ));
+        particleWorkspace.migrationRecv.resize(receiveTotal);
+        auto& recv = particleWorkspace.migrationRecv;
+
+        //- Transfer in bounded chunks: MPI_Isend/Irecv take an int byte count.
+        constexpr std::size_t kChunkBytes = 64ull*1024ull*1024ull;
+        std::size_t nDataReq = 0;
+        for (int k = 0; k < nNeighbors; ++k)
+        {
+            const int r = neighbors[k];
+            const std::size_t receiveBytesForRank = static_cast<std::size_t>(receiveBytes[r]);
+            const std::size_t sendBytesForRank = static_cast<std::size_t>(sendBytes[r]);
+            nDataReq += (receiveBytesForRank + kChunkBytes - 1)/kChunkBytes;
+            nDataReq += (sendBytesForRank + kChunkBytes - 1)/kChunkBytes;
+        }
+        std::vector<MPI_Request> dataReq(nDataReq);
+        std::size_t reqIdx = 0;
+        for (int k = 0; k < nNeighbors; ++k)
+        {
+            const int r = neighbors[k];
+            const std::size_t receiveBytesForRank = static_cast<std::size_t>(receiveBytes[r]);
+            const std::size_t sendBytesForRank = static_cast<std::size_t>(sendBytes[r]);
+            char* recvPtr = (receiveBytesForRank > 0) ? recv.data() + receiveDisplacements[r] : nullptr;
+            const char* sendPtr = (sendBytesForRank > 0) ? send.data() + sendDisplacements[r] : nullptr;
+
+            for (std::size_t off = 0; off < receiveBytesForRank;)
+            {
+                const std::size_t chunk = std::min(kChunkBytes, receiveBytesForRank - off);
+                PetscCallMPI(MPI_Irecv
+                (
+                    recvPtr + off, static_cast<int>(chunk), MPI_BYTE,
+                    r, 7302, mesh->comm, &dataReq[reqIdx++]
+                ));
+                off += chunk;
+            }
+            for (std::size_t off = 0; off < sendBytesForRank;)
+            {
+                const std::size_t chunk = std::min(kChunkBytes, sendBytesForRank - off);
+                PetscCallMPI(MPI_Isend
+                (
+                    sendPtr + off, static_cast<int>(chunk), MPI_BYTE,
+                    r, 7302, mesh->comm, &dataReq[reqIdx++]
+                ));
+                off += chunk;
+            }
+        }
+        if (!dataReq.empty())
+        {
+            PetscCallMPI(MPI_Waitall
+            (
+                static_cast<int>(dataReq.size()), dataReq.data(),
+                MPI_STATUSES_IGNORE
+            ));
+        }
 
         outbox.clear();
 
-        const int nRec = rtot/static_cast<int>(sizeof(Migrant));
         PetscCheck
         (
-            rtot%static_cast<int>(sizeof(Migrant)) == 0, mesh->comm,
-            PETSC_ERR_PLIB,
-            "received %d bytes, not a multiple of the parcel record size %d",
-            rtot, static_cast<int>(sizeof(Migrant))
+            receiveTotal % kMigrantBytes == 0, mesh->comm, PETSC_ERR_PLIB,
+            "received %llu bytes, not a multiple of the parcel record size %llu",
+            static_cast<unsigned long long>(receiveTotal),
+            static_cast<unsigned long long>(kMigrantBytes)
         );
+        const std::size_t nRec = receiveTotal/kMigrantBytes;
 
-        for (int k = 0; k < nRec; ++k)
+        for (std::size_t k = 0; k < nRec; ++k)
         {
-            Migrant m;
-            std::memcpy
-            (
-                &m, recv.data() + static_cast<std::size_t>(k)*sizeof(Migrant),
-                sizeof(Migrant)
-            );
-            const auto it = procFaceById.find(m.faceId);
+            const Migrant m = unpackMigrant(recv.data() + k*kMigrantBytes);
+            const auto it = processorFaceById.find(m.faceIdentifier);
             PetscCheck
             (
-                it != procFaceById.end(), mesh->comm, PETSC_ERR_PLIB,
+                it != processorFaceById.end(), mesh->comm, PETSC_ERR_PLIB,
                 "received parcel crosses face %llu, which is not a "
                 "local processor face",
-                static_cast<unsigned long long>(m.faceId)
+                static_cast<unsigned long long>(m.faceIdentifier)
             );
             const PetscInt f = it->second;
 
             const PetscInt c = mesh->faceOwner[f];
             PetscCheck
             (
-                mesh->owned(c), mesh->comm, PETSC_ERR_PLIB,
+                mesh->isOwned(c), mesh->comm, PETSC_ERR_PLIB,
                 "received parcel lands in a ghost cell"
             );
 
@@ -474,8 +598,8 @@ PetscErrorCode ParticleOperator::exchangeParticles
                 LOG
                 (
                     2, "[mpi] migrant landed outside cell %d "
-                    "(rem=%.3e); snapped to the cell centre",
-                    static_cast<int>(c), static_cast<double>(m.rem)
+                    "(remainingTime=%.3e); snapped to the cell centre",
+                    static_cast<int>(c), static_cast<double>(m.remainingTime)
                 );
                 pos = mesh->cellCenter[c];
             }
@@ -485,32 +609,38 @@ PetscErrorCode ParticleOperator::exchangeParticles
                 pop.addParticle
                 (
                     mesh->comm, mesh->nCells,
-                    c, pos, v, m.ei, m.mass, m.RNGKey
+                    c, pos, v, m.internalEnergy, m.mass, m.rngKey
                 )
             );
             const PetscInt ipNew = static_cast<PetscInt>(alive.size()) - 1;
             PetscInt ip = ipNew;
 
-            const Real e = 0.5*magSqr(v) + m.ei;
+            const Real e = 0.5*magSqr(v) + m.internalEnergy;
             crossedMass[f]   -= m.mass;
             crossedMomentum[f]    -= m.mass*activeVector(v, mesh->dim);
             crossedEnergy[f] -= m.mass*e;
             ++nMigratedIn;
 
             //- Finish the free flight that was interrupted by the crossing.
-            if (m.rem > VSMALL_)
+            if (m.remainingTime > VSMALL_)
             {
-                PetscCall(fly(ip, m.rem, streamBase));
+                PetscCall(fly(ip, m.remainingTime, streamBase));
             }
         }
     }
 
-    PetscInt nLeft = static_cast<PetscInt>(outbox.size());
     PetscInt nLeftGlobal = 0;
-    PetscCallMPI(MPI_Allreduce
-    (
-        &nLeft, &nLeftGlobal, 1, MPIU_INT, MPIU_SUM, mesh->comm
-    ));
+    if (!globallyEmpty)
+    {
+        //- The normal exit is the next round's empty Allreduce, which also
+        //- certifies that no parcel remains anywhere.  Only the exhausted-
+        //- round path needs this extra convergence check.
+        PetscInt nLeft = static_cast<PetscInt>(outbox.size());
+        PetscCallMPI(MPI_Allreduce
+        (
+            &nLeft, &nLeftGlobal, 1, MPIU_INT, MPIU_SUM, mesh->comm
+        ));
+    }
     PetscCheck
     (
         nLeftGlobal == 0, mesh->comm, PETSC_ERR_CONV_FAILED,

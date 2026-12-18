@@ -23,8 +23,8 @@ struct FaceWeights
 };
 
 //- Cell-level horizon bookkeeping of WPD-I Eq.(50),(60),(81).
-//- Units: horizonTime [s]; etaCell [-] is the paper's chi_i = T_i/tau_i;
-//- betaCell = exp(-etaCell) is the particle source share of Eq.(67).
+//- Units: horizonTime [s]; cellEta [-] is the paper's chi_i = T_i/tau_i;
+//- betaCell = exp(-cellEta) is the particle source share of Eq.(67).
 //- The class owns the cell arrays and the two interface factories, and has no
 //- dependency on the mesh, the conserved state or PETSc vectors, so the
 //- horizon algebra can be tested without a solver.
@@ -51,7 +51,7 @@ public:
 
     //- Read-only cell accessors.
     Real horizonTime(int c) const { return T_[idx(c)];    }
-    Real etaCell    (int c) const { return chi_[idx(c)];  }
+    Real cellEta    (int c) const { return chi_[idx(c)];  }
     Real betaCell   (int c) const { return beta_[idx(c)]; }
     Real A0Cell     (int c) const { return a0_[idx(c)];   }
     Real A1Cell     (int c) const { return a1_[idx(c)];   }
@@ -59,33 +59,38 @@ public:
     //- Whole-field views, for the reconstruction, the processor-face packs
     //- and the horizon-slope stencil.
     const std::vector<Real>& horizonTimeField() const { return T_;    }
-    const std::vector<Real>& etaCellField    () const { return chi_;  }
+    const std::vector<Real>& cellEtaField    () const { return chi_;  }
     const std::vector<Real>& betaCellField   () const { return beta_; }
-    const std::vector<Real>& a0CellField     () const { return a0_;   }
 
-    //- Interface construction (pure, no state).
-    //- Internal/processor face, paper closure of Eq.(17):
-    //-     T_ij = (T_L + T_R)/2,  tau_ij = (tau_L + tau_R)/2
-    //-       (i.e. nu_ij = harmonic mean of nu),  eta_ij = T_ij*nu_ij.
-    //- eta_ij is NOT the mean of the cell etas: the mean of the products
-    //- differs from the product of the means exactly on dense-vacuum
-    //- interfaces, where the continuum side would keep A0_ij ~ 1 and feed
-    //- the interface state with the vacuum side's parcel noise, while the
-    //- paper's closure gives eta_ij -> 0 (the wave falls silent and the
-    //- emission split of the wave-projection form takes over).
+    //- Interface construction (both-live face, WPD-II closure):
+    //-   T_ij   = (dR*T_L + dL*T_R)/(dL + dR)  (distance-weighted horizon)
+    //-   tau_ij = mu(T_face)/p_face = 1/nu_face (face-state relaxation time)
+    //-   eta_ij = T_ij / tau_ij = T_ij*nu_face.
+    //- dL/dR are the normal distances from the two cell centres to the face.
     static FaceWeights internalFace
     (
         Real TL,
         Real TR,
-        Real nuL,
-        Real nuR
+        Real dL,
+        Real dR,
+        Real nuFace
+    );
+
+    //- Single-sided live-vacuum face: the vacuum side has no relaxation state,
+    //- so it is absent from the face average and the live cell supplies the
+    //- face eta/tau.  This is the one-sided limit of the cell-horizon closure;
+    //- it avoids the harmonic-nu zero that would force A0=A1=0 on a live face.
+    static FaceWeights singleSidedFace
+    (
+        Real cellEtaLive,
+        Real nuLive
     );
 
     //- Wall face: the owner cell supplies both quantities, because no
     //- exterior fluid cell exists.
     static FaceWeights wallFace
     (
-        Real etaCellOwner,
+        Real cellEtaOwner,
         Real nuOwner
     );
 

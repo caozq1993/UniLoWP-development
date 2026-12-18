@@ -18,11 +18,21 @@ namespace wpd
 struct Props;
 
 //- Thin DMPlex wrapper exposing exactly what the WPD solver needs:
-//- cells, faces, owner/neighbour, outward face frames, measures, patch lists.
+//- cells, faces, owner/neighbor, outward face frames, measures, patch lists.
 struct MeshPatch : PatchSpec
 {
     std::string name;
     std::vector<PetscInt> faces;   // face-local indices
+};
+
+//- Exact uniform-sampling simplex of a cell: a 2-D triangle
+//- (cellCenter, v0, v1) or a 3-D tetrahedron (cellCenter, v0, v1, v2).
+struct CellSampleSimplex
+{
+    PetscInt v0 = -1;
+    PetscInt v1 = -1;
+    PetscInt v2 = -1;
+    Real     cumWeight = 0;
 };
 
 //- Face class in a distributed DMPlex.
@@ -30,7 +40,7 @@ enum class FaceKind
 {
     internal,    //- both support cells owned
     processor,   //- one owned cell and one ghost cell
-    boundary,    //- physical boundary (owned cell, no neighbour)
+    boundary,    //- physical boundary (owned cell, no neighbor)
     unused       //- ghost-only or not part of the owned update
 };
 
@@ -62,7 +72,7 @@ public:
 
 
     //- Cells: ghost flag (1 = ghost), ghost owner rank and owned count.
-    std::vector<unsigned char> cellGhost;
+    std::vector<unsigned char> cellIsGhost;
     std::vector<PetscInt> cellRemoteRank;
     PetscInt nOwnedCells = 0;
 
@@ -74,8 +84,6 @@ public:
     //- Unique cell vertices, cached once so the per-parcel position sampler
     //- does not rebuild the cell topology on every draw.
     std::vector<std::vector<PetscInt>> cellVertexCache;
-    //- Axis-aligned cell bounding boxes, cached for rejection sampling.
-    std::vector<Vec3> cellBBoxLo, cellBBoxHi;
 
     //- Vertices (serial, local numbering).
     std::vector<Vec3> vertices;
@@ -91,11 +99,11 @@ public:
     PetscErrorCode create(MPI_Comm comm, const Props& props);
     PetscErrorCode destroy();
 
-    inline PetscInt cellPoint(const PetscInt i) const { return cellStart + i; }
-    inline PetscInt facePoint(const PetscInt i) const { return faceStart + i; }
+    inline PetscInt cellDmPointId(const PetscInt i) const { return cellStart + i; }
+    inline PetscInt faceDmPointId(const PetscInt i) const { return faceStart + i; }
     inline PetscInt cellIndex(const PetscInt p) const { return p - cellStart; }
     inline PetscInt faceIndex(const PetscInt p) const { return p - faceStart; }
-    inline bool owned(const PetscInt c) const { return !cellGhost[c]; }
+    inline bool isOwned(const PetscInt c) const { return !cellIsGhost[c]; }
 
     PetscInt faceCount(const PetscInt cell) const
     {
@@ -127,7 +135,7 @@ public:
         const Real     tol
     ) const;
 
-    //- Uniform point inside a convex cell (bounding-box rejection sampling).
+    //- Uniform point inside a convex cell (exact simplex decomposition).
     PetscErrorCode sampleCellPoint
     (
         const PetscInt cell,
@@ -135,7 +143,7 @@ public:
         Vec3&          x
     ) const;
 
-    PetscErrorCode faceVertexPoints
+    PetscErrorCode faceVertexPointIds
     (
         const PetscInt face,
         std::vector<PetscInt>& verts
@@ -154,6 +162,9 @@ private:
     PetscErrorCode buildGeometry();
     PetscErrorCode classifyPatches(const Props& props);
     PetscErrorCode readVertices();
+
+    //- Exact sampling simplices (cell-centroid fan over all faces).
+    std::vector<std::vector<CellSampleSimplex>> cellSampleSimplexes;
 };
 
 }

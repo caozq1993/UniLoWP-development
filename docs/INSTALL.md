@@ -91,6 +91,11 @@ mpirun -np 4 ../../unilowp input.conf
 - All relative paths inside a configuration file (mesh, initial-field file, output path) are
   resolved against the **directory of that configuration file**, so the working directory of the
   launch does not change the meaning of a case.
+- Boolean switches (`adjustTimeStep`, `steadyCheck`, `onlineAverage`, `output.precision.double`,
+  `restart.write`, `debug`) take `on` or `off`; numeric `0/1` and `true/false` are rejected.
+  Integer and real-valued parameters remain numeric. With `debug on`, the optional integer
+  `debug.level` selects verbosity: `1` (default) for diagnostics and `2` for detailed
+  per-cell/per-face output. `debug off` suppresses both levels.
 - `-np` only changes the parallel decomposition, not the physics or the discretisation; cases are
   strongly scalable and the rank count can follow the machine size.
 
@@ -113,11 +118,14 @@ Output:
   mesh, the cell centroids, the six fields and the wall-face diagnostics. The matching
   `<stem>.xdmf` is a temporal collection that ParaView opens directly; snapshots carrying
   a step suffix (`<stem>_001000.h5`) are the intermediate frames.
-- With `steadyAverage` enabled, `<stem>_mean.h5` / `<stem>_mean.xdmf` hold the time-averaged
-  steady field. Wall-flux diagnostics live inside every snapshot under `/Wall`.
+- With `onlineAverage on`, required `averageStartTime` and `averageEndTime` define one absolute
+  physical-time window in seconds. The solver applies the same overlap-weighted window to cell
+  conserved states and wall diagnostics and writes `<stem>_mean.h5` / `<stem>_mean.xdmf` once.
+  Without it, only instantaneous snapshots are written, with wall diagnostics under `/Wall`.
+  `steadyCheck` is an independent optional stop criterion and does not control averaging.
 - Python post-processing reads either form through `tools/wpd_io.py`
   (`load_fields`, `load_wall`, `latest`); VTK/CSV output has been removed.
-- Restart: `restart.write 1` writes `*.rst`, which is resumed with `restart.file <path>`.
+- Restart: `restart.write on` writes `*.rst`, which is resumed with `restart.file <path>`.
 
 ---
 
@@ -160,10 +168,10 @@ examples/<case>/
 |---|---|
 | `mesh.file` | mesh file (Gmsh 2.2 `.msh`) |
 | `dim` | spatial dimension, 2 or 3 |
-| `gmsh.<patch> <type>` | maps a mesh physical group to a boundary type: `reservoir`, `inlet`, `outlet`, `isothermalWall`, `adiabaticWall`, `slipWall`, `symmetry`, `wedge`, `vacuum`, `periodic` |
+| `gmsh.<patch> <type>` | maps a mesh physical group to a boundary type: `reservoir`, `inlet`, `outlet`, `isothermalWall`, `slipWall`, `symmetry`, `wedge`, `vacuum`, `periodic` |
 | `gmsh.<patch>.rho/U/T` | reservoir / inlet state on that patch |
 | `wallT`, `wallAccommodation` | isothermal wall temperature, Maxwell accommodation coefficient (1.0 = fully diffuse) |
-| `nDOF` | internal degrees of freedom (3 monatomic, 5 diatomic) |
+| `nDOF` | total degrees of freedom (3 monatomic, 5 diatomic; range 3–5) |
 | `omega`, `dRef`/`Tref` (or `muRef`) | variable-hard-sphere viscosity–temperature relation |
 | `moleculeMass`, `Pr` | molecular mass, Prandtl number |
 | `collisionModel` | `shakhov` (default) or `bgk` |
@@ -172,9 +180,9 @@ examples/<case>/
 | `limiter` | reconstruction limiter: `vanleer` (default) / `minmod` / `mc` / `superbee` / `koren` / `vanalbada` / `none` |
 | `endTime`, `adjustTimeStep`, `maxCo` | end time, adaptive time step, CFL number |
 | `reportInterval`, `writeEverySteps` | log and snapshot frequency |
-| `steadyCheck`, `steadyTol`, `steadyWindow` | steady-state criterion |
-| `steadyAverage`, `steadyAverageStart/End` | averaging window; writes `<stem>_mean.h5`/`.xdmf` |
-| `output`, `debug`, `seed` | output file, log level, random seed (case identity — must be given in the deck) |
+| `steadyCheck`, `steadyTol`, `steadyWindow`, `steadyMinSteps` | optional steady-state stop, independent of averaging |
+| `onlineAverage`, `averageStartTime`, `averageEndTime` | optional shared cell+wall averaging window in seconds; both times required when enabled |
+| `output`, `debug`, `seed` | output file, debug `on/off`, random seed (case identity — must be given in the deck); optional `debug.level` (1 or 2) sets enabled verbosity |
 
 ---
 

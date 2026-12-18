@@ -5,7 +5,7 @@ through wpd_io.paraview_line, which reproduces the ParaView plot-over-line
 pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
 y=z=0 ray) - the exact pipeline the reference figures use.
 
-Read:  output/<stem>_mean.h5 (latest), REF/Ma.txt
+Read:  output_ghostcell160/<stem>_mean.h5 (latest), REF/Ma.txt
 Write: figures/nozzle_axial_mach.png
 """
 import glob
@@ -27,7 +27,7 @@ GAMMA = 5.0 / 3.0
 RGAS = 208.13
 
 #- read: the latest time-averaged mean field and the reference Mach table
-MEAN = sorted(glob.glob(os.path.join(HERE, "output", "*_mean.h5")))[-1]
+MEAN = sorted(glob.glob(os.path.join(HERE, "output_ghostcell160", "*_mean.h5")))[-1]
 ref = np.loadtxt(os.path.join(HERE, "REF/Ma.txt"), skiprows=1)
 line = wpd_io.paraview_line(MEAN, -2.0e-3, 7.5e-3, y=0.0, n=1001)
 xs = line["x"] / DP

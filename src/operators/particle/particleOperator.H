@@ -3,6 +3,7 @@
 
 #include <petsc.h>
 
+#include <cstdint>
 #include <vector>
 
 #include "config/caseConfig.H"
@@ -21,14 +22,14 @@ namespace wpd
 //- Counters of one completed particle pass, reported by StepResult.
 struct ParticlePassResult
 {
-    PetscInt absorbed     = 0;
-    PetscInt symHits      = 0;
-    PetscInt diffuseHits  = 0;
-    PetscInt vacuumEscape = 0;
+    PetscInt relaxationSink     = 0;
+    PetscInt symmetryHits      = 0;
+    PetscInt diffuseWallHits  = 0;
+    PetscInt vacuumEscapes = 0;
     PetscInt migratedOut  = 0;
     PetscInt migratedIn   = 0;
-    Real     symImpulse   = 0;
-    PetscInt nParcels     = 0;
+    Real     symmetryImpulse   = 0;
+    PetscInt parcelCount     = 0;
 };
 
 //- The particle half of Eq.(51): inlet metering, Eq.(73)-(75) transport,
@@ -37,10 +38,8 @@ struct ParticlePassResult
 //- survival -> compact -> source -> reweight); the ordering is part of the
 //- algorithm, not a configurable pipeline.
 //-
-//- The operator owns no particle data: it references ParticlePopulation
-//- (persistent) and ParticleWorkspace (step-local).  The alias references
-//- below keep the ORIGINAL member names of the former ParticleCloud, so the
-//- ported algorithm bodies stay verbatim.
+//- It references ParticlePopulation (persistent) and ParticleWorkspace
+//- (step-local) without owning particle data.
 class ParticleOperator
 {
 public:
@@ -50,20 +49,20 @@ public:
         Mesh&                 meshIn,
         const Props&          propsIn,
         const GasModel&       gasIn,
-        const BcSet&          bcsIn,
+        const BoundaryConditionSet&          boundaryConditionsIn,
         BoundaryRuntime&      boundaryIn,
-        ParticlePopulation&   popIn,
-        ParticleWorkspace&    wsIn
+        ParticlePopulation&   particlePopulationIn,
+        ParticleWorkspace&    particleWorkspaceIn
     );
 
-    //- One full particle pass of the step.  `procRankIn` is the cell -> rank
+    //- One full particle pass of the step.  `processorRankIn` is the cell -> rank
     //- map the parcels need across processor faces.
     ParticlePassResult advance
     (
         const Real                   dt,
         const PetscInt               step,
-        const std::vector<PetscInt>& procRankIn,
-        const StepFrame&             fr
+        const std::vector<PetscInt>& processorRankIn,
+        const StepFrame&             stepFrame
     );
 
     //- Restart carries the parcel population, so P^0 must not be reseeded
@@ -72,22 +71,22 @@ public:
 
     //- U_P of the current population: the reweight cache when fresh, else a
     //- full sweep (initialize and restart, where no reweight has run yet).
-    PetscErrorCode particleMoments(std::vector<Cons>& wp);
+    PetscErrorCode particleMoments(std::vector<ConservedState>& wp);
 
     //- Recompute cellMass alone, for the step-1 refresh after the initial
     //- particle seeding (moments() has only seen the empty cloud by then).
     PetscErrorCode refreshLiveMass();
 
-    //- ---- aliases with the ORIGINAL ParticleCloud member names ----------
+    //- ---- particle-cloud member aliases ---------------------------------
     //- Bodies of the ported algorithm functions use these names verbatim.
     Mesh* mesh;
     const Props* props;
     GasModel gas;
-    const BcSet* bcs;
+    const BoundaryConditionSet* boundaryConditions;
     BoundaryRuntime* boundary;
 
     ParticlePopulation& pop;
-    ParticleWorkspace&  ws;
+    ParticleWorkspace&  particleWorkspace;
 
     std::vector<Real>& x;
     std::vector<Real>& y;
@@ -95,12 +94,12 @@ public:
     std::vector<Real>& vx;
     std::vector<Real>& vy;
     std::vector<Real>& vz;
-    std::vector<Real>& ei;
+    std::vector<Real>& internalEnergy;
     std::vector<Real>& mass;
     std::vector<PetscInt>& cell;
-    std::vector<PetscInt>& RNGKey;
+    std::vector<std::uint64_t>& rngKey;
     std::vector<unsigned char>& alive;
-    PetscInt& nAlive;
+    PetscInt& aliveCount;
 
     std::vector<Real>& crossedMass;
     std::vector<Real>& crossedEnergy;
@@ -110,22 +109,22 @@ public:
     std::vector<Real>& massScale;
     PetscInt& nScale;
 
-    std::vector<Cons>& momentsCache;      // -> ws.moments (name preserved)
-    bool& momentsValid;                   // -> ws.momentsFresh (name preserved)
+    std::vector<ConservedState>& cachedMoments;      // -> particleWorkspace.moments (name preserved)
+    bool& momentsCacheValid;                   // -> particleWorkspace.momentsFresh (name preserved)
 
-    std::vector<PetscInt>& reweightHead;
-    std::vector<PetscInt>& reweightNext;
+    std::vector<PetscInt>& reweightCellHead;
+    std::vector<PetscInt>& reweightCellNext;
 
     std::vector<Migrant>& outbox;
-    std::vector<PetscInt>& procRank;
-    std::unordered_map<std::uint64_t, PetscInt>& procFaceById;
-    bool& procFaceMapReady;
+    std::vector<PetscInt>& processorRank;
+    std::unordered_map<std::uint64_t, PetscInt>& processorFaceById;
+    bool& processorFaceMapReady;
 
-    PetscInt& nAbsorbed;
-    PetscInt& nSymHits;
-    PetscInt& nDiffuseHits;
-    PetscInt& nVacuumEscape;
-    Real& pSymImpulse;
+    PetscInt& nRelaxationSink;
+    PetscInt& nSymmetryHits;
+    PetscInt& nDiffuseWallHits;
+    PetscInt& nVacuumEscapes;
+    Real& pSymmetryImpulse;
     PetscInt& nMigratedOut;
     PetscInt& nMigratedIn;
 
@@ -147,7 +146,7 @@ private:
 
     PetscErrorCode collideWall(PetscInt ip, Rng& rng, const PetscInt face);
 
-    //- Ported algorithm bodies (bodies live in the per-topic .C files).
+    //- Algorithm bodies live in the per-topic .C files.
     PetscErrorCode evolve(const Real dt, const PetscInt step);
     PetscErrorCode applySurvival
     (
@@ -165,9 +164,9 @@ private:
         const std::vector<Real>&     alpha,
         const std::vector<Real>&     horizonTimeRate,
         const std::vector<Vec3>&     horizonTimeGrad,
-        const std::vector<Cons>&     tot,
+        const std::vector<ConservedState>&     tot,
         const std::vector<RelaxTarget>& target,
-        const std::vector<CellGrad>& grad,
+        const std::vector<CellGradient>& grad,
         const std::vector<Real>&     mParcel,
         const bool                   initial
     );
@@ -177,7 +176,6 @@ private:
     (
         const Real               dt,
         const PetscInt           step,
-        const std::vector<Cons>& tot,
         const std::vector<Real>& betaCell,
         const std::vector<Real>& mParcel
     );
@@ -188,18 +186,19 @@ private:
     );
 
     PetscBool initialPending = PETSC_TRUE;
-    const StepFrame* fr = nullptr;
+    const StepFrame* stepFrame = nullptr;
+    PetscInt migrationRoundLimit = 50;
 };
 
 //- Heat flux (and optional pressure tensor) of the particle ensemble
 //- against the given macroscopic state.  Free function: Kinetics::prepare
 //- consumes it BEFORE the particle pass of the same step, from the
-//- start-of-step population.  (Was ParticleCloud::heatFlux.)
+//- start-of-step population.
 PetscErrorCode particleHeatFlux
 (
     const ParticlePopulation& pop,
     const Mesh&               mesh,
-    const std::vector<Cons>&  tot,
+    const std::vector<ConservedState>&  tot,
     std::vector<Vec3>&        q,
     std::vector<SymTensor>*   pi = nullptr
 );

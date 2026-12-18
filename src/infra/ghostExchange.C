@@ -6,8 +6,8 @@ namespace wpd
 
 GhostExchange::GhostExchange()
 :
-    mesh(nullptr), gsec(nullptr), lsec(nullptr), ncomp(0),
-    W(nullptr), Wloc(nullptr)
+    mesh(nullptr), globalSection(nullptr), localSection(nullptr), nComponents(0),
+    globalField(nullptr), localField(nullptr)
 {}
 
 GhostExchange::~GhostExchange()
@@ -18,53 +18,53 @@ GhostExchange::~GhostExchange()
 PetscErrorCode GhostExchange::create(Mesh& meshIn, const PetscInt ncompIn)
 {
     mesh  = &meshIn;
-    ncomp = ncompIn;
+    nComponents = ncompIn;
 
     LOG
     (
         1, "[fields] creating %d-component fields on %d local cells "
            "(%d owned)",
-        static_cast<int>(ncomp), static_cast<int>(mesh->nCells),
+        static_cast<int>(nComponents), static_cast<int>(mesh->nCells),
         static_cast<int>(mesh->nOwnedCells)
     );
 
     //- Global section: owned cells only.
-    PetscCall(PetscSectionCreate(mesh->comm, &gsec));
-    PetscCall(PetscSectionSetChart(gsec, mesh->cellStart, mesh->cellEnd));
+    PetscCall(PetscSectionCreate(mesh->comm, &globalSection));
+    PetscCall(PetscSectionSetChart(globalSection, mesh->cellStart, mesh->cellEnd));
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
         PetscCall(PetscSectionSetDof
         (
-            gsec, mesh->cellPoint(c),
-            mesh->owned(c) ? ncomp : 0
+            globalSection, mesh->cellDmPointId(c),
+            mesh->isOwned(c) ? nComponents : 0
         ));
     }
-    PetscCall(PetscSectionSetUp(gsec));
+    PetscCall(PetscSectionSetUp(globalSection));
 
     //- Local section: owned + ghost cells.
-    PetscCall(PetscSectionCreate(mesh->comm, &lsec));
-    PetscCall(PetscSectionSetChart(lsec, mesh->cellStart, mesh->cellEnd));
+    PetscCall(PetscSectionCreate(mesh->comm, &localSection));
+    PetscCall(PetscSectionSetChart(localSection, mesh->cellStart, mesh->cellEnd));
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
-        PetscCall(PetscSectionSetDof(lsec, mesh->cellPoint(c), ncomp));
+        PetscCall(PetscSectionSetDof(localSection, mesh->cellDmPointId(c), nComponents));
     }
-    PetscCall(PetscSectionSetUp(lsec));
+    PetscCall(PetscSectionSetUp(localSection));
 
-    PetscCall(DMSetGlobalSection(mesh->dm, gsec));
-    PetscCall(DMSetLocalSection(mesh->dm, lsec));
+    PetscCall(DMSetGlobalSection(mesh->dm, globalSection));
+    PetscCall(DMSetLocalSection(mesh->dm, localSection));
 
-    PetscCall(DMCreateGlobalVector(mesh->dm, &W));
+    PetscCall(DMCreateGlobalVector(mesh->dm, &globalField));
 
-    PetscCall(DMGetLocalVector(mesh->dm, &Wloc));
+    PetscCall(DMGetLocalVector(mesh->dm, &localField));
 
-    PetscCall(PetscObjectSetName(reinterpret_cast<PetscObject>(W), "W_tot"));
+    PetscCall(PetscObjectSetName(reinterpret_cast<PetscObject>(globalField), "W_tot"));
 
     goffset.assign(mesh->nCells, -1);
     loffset.assign(mesh->nCells, -1);
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
         PetscInt off = -1;
-        PetscCall(PetscSectionGetOffset(lsec, mesh->cellPoint(c), &off));
+        PetscCall(PetscSectionGetOffset(localSection, mesh->cellDmPointId(c), &off));
         PetscCheck
         (
             off >= 0, mesh->comm, PETSC_ERR_PLIB,
@@ -72,9 +72,9 @@ PetscErrorCode GhostExchange::create(Mesh& meshIn, const PetscInt ncompIn)
         );
         loffset[c] = off;
 
-        if (mesh->owned(c))
+        if (mesh->isOwned(c))
         {
-            PetscCall(PetscSectionGetOffset(gsec, mesh->cellPoint(c), &off));
+            PetscCall(PetscSectionGetOffset(globalSection, mesh->cellDmPointId(c), &off));
             PetscCheck
             (
                 off >= 0, mesh->comm, PETSC_ERR_PLIB,
@@ -85,19 +85,19 @@ PetscErrorCode GhostExchange::create(Mesh& meshIn, const PetscInt ncompIn)
         }
     }
 
-    PetscCall(VecZeroEntries(W));
-    PetscCall(VecZeroEntries(Wloc));
+    PetscCall(VecZeroEntries(globalField));
+    PetscCall(VecZeroEntries(localField));
 
     PetscInt nglobal = 0, nlocal = 0, nlocalOwned = 0;
-    PetscCall(VecGetSize(W, &nglobal));
-    PetscCall(VecGetLocalSize(Wloc, &nlocal));
-    PetscCall(VecGetLocalSize(W, &nlocalOwned));
+    PetscCall(VecGetSize(globalField, &nglobal));
+    PetscCall(VecGetLocalSize(localField, &nlocal));
+    PetscCall(VecGetLocalSize(globalField, &nlocalOwned));
     PetscCheck
     (
-        nlocalOwned == mesh->nOwnedCells*ncomp, mesh->comm, PETSC_ERR_PLIB,
-        "local owned field size %d != nOwned*ncomp %d",
+        nlocalOwned == mesh->nOwnedCells*nComponents, mesh->comm, PETSC_ERR_PLIB,
+        "local owned field size %d != owned cells * components %d",
         static_cast<int>(nlocalOwned),
-        static_cast<int>(mesh->nOwnedCells*ncomp)
+        static_cast<int>(mesh->nOwnedCells*nComponents)
     );
 
     LOG
@@ -111,35 +111,35 @@ PetscErrorCode GhostExchange::create(Mesh& meshIn, const PetscInt ncompIn)
 
 PetscErrorCode GhostExchange::destroy()
 {
-    if (W)     { PetscCall(VecDestroy(&W)); }
-    if (Wloc)  { PetscCall(DMRestoreLocalVector(mesh->dm, &Wloc)); }
-    if (lsec)  { PetscCall(PetscSectionDestroy(&lsec)); }
-    if (gsec)  { PetscCall(PetscSectionDestroy(&gsec)); }
+    if (globalField)     { PetscCall(VecDestroy(&globalField)); }
+    if (localField)  { PetscCall(DMRestoreLocalVector(mesh->dm, &localField)); }
+    if (localSection)  { PetscCall(PetscSectionDestroy(&localSection)); }
+    if (globalSection)  { PetscCall(PetscSectionDestroy(&globalSection)); }
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode GhostExchange::refresh(std::vector<Cons>& tot)
+PetscErrorCode GhostExchange::refresh(std::vector<ConservedState>& tot)
 {
     PetscCall(DMGlobalToLocal
     (
-        mesh->dm, W, INSERT_VALUES, Wloc
+        mesh->dm, globalField, INSERT_VALUES, localField
     ));
 
-    PetscCall(toConsLocal(Wloc, tot));
+    PetscCall(localVectorToConserved(localField, tot));
 
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode GhostExchange::commit(const std::vector<Cons>& tot)
+PetscErrorCode GhostExchange::commit(const std::vector<ConservedState>& tot)
 {
-    PetscCall(fromConsGlobal(W, tot));
+    PetscCall(conservedToGlobalVector(globalField, tot));
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode GhostExchange::toConsLocal
+PetscErrorCode GhostExchange::localVectorToConserved
 (
     Vec localVec,
-    std::vector<Cons>& out
+    std::vector<ConservedState>& out
 ) const
 {
     out.resize(mesh->nCells);
@@ -150,7 +150,7 @@ PetscErrorCode GhostExchange::toConsLocal
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
         const PetscInt o = loffset[c];
-        Cons& w = out[c];
+        ConservedState& w = out[c];
         w.rho  = static_cast<Real>(arr[o]);
         w.rhoU = Vec3
         (
@@ -165,17 +165,17 @@ PetscErrorCode GhostExchange::toConsLocal
     return PETSC_SUCCESS;
 }
 
-PetscErrorCode GhostExchange::fromConsGlobal
+PetscErrorCode GhostExchange::conservedToGlobalVector
 (
     Vec globalVec,
-    const std::vector<Cons>& in
+    const std::vector<ConservedState>& in
 ) const
 {
     PetscCheck
     (
         static_cast<PetscInt>(in.size()) == mesh->nCells,
         mesh->comm, PETSC_ERR_ARG_SIZ,
-        "fromConsGlobal size mismatch"
+        "conservedToGlobalVector size mismatch"
     );
 
     PetscScalar* arr = nullptr;
@@ -183,9 +183,9 @@ PetscErrorCode GhostExchange::fromConsGlobal
 
     for (PetscInt c = 0; c < mesh->nCells; ++c)
     {
-        if (!mesh->owned(c)) continue;
+        if (!mesh->isOwned(c)) continue;
         const PetscInt o = goffset[c];
-        const Cons& w = in[c];
+        const ConservedState& w = in[c];
         arr[o] = w.rho;
         for (PetscInt a = 0; a < mesh->dim; ++a)
         {

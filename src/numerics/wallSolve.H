@@ -17,16 +17,16 @@ namespace wpd
 //- Ghost state and particle-position correction for one boundary face.
 struct WallFace
 {
-    Cons  ghost;                        //- imposed ghost state (sanitised)
+    ConservedState  ghost;                        //- imposed ghost state (sanitised)
     Real  rhoGhost = 0;                 //- recorded only on wall faces
     Real  Tghost   = 0;
     Vec3  Ughost   = Vec3(0, 0, 0);     //- wall ghost velocity (slip), GLOBAL
-    Real  dn       = 0;                 //- |(x_c - x_f).n| span of d/dn
-    PetscBool bcIsWall = PETSC_FALSE;   //- the BC solved a wall state
-    PetscBool isWall   = PETSC_FALSE;   //- isothermalWall / adiabaticWall
+    Real  normalDistance       = 0;                 //- |(x_c - x_f).n| span of d/normalDistance
+    PetscBool boundaryConditionIsWall = PETSC_FALSE;   //- the BC solved a wall state
+    PetscBool isWall   = PETSC_FALSE;   //- isothermalWall
     PetscBool mirror   = PETSC_FALSE;   //- symmetry / wedge / slipWall
-    Vec3  corrMom      = Vec3(0, 0, 0); //- one-sided particle correction
-    Real  corrEnergy   = 0;
+    Vec3  particleMomentumCorrection      = Vec3(0, 0, 0); //- one-sided particle correction
+    Real  particleEnergyCorrection   = 0;
 };
 
 class WallSolve
@@ -38,9 +38,9 @@ public:
         const Mesh&           meshIn,
         const Props&          propsIn,
         const GasModel&       gasIn,
-        const BcSet&          bcsIn,
-        StepWorkspace&        wsIn,
-        BoundaryRuntime&      brIn
+        const BoundaryConditionSet&          boundaryConditionsIn,
+        StepWorkspace&        stepWorkspaceIn,
+        BoundaryRuntime&      boundaryRuntimeIn
     );
 
     //- `face` is a boundary face of an owned cell; `primL` is the interior
@@ -48,7 +48,7 @@ public:
     PetscErrorCode solve
     (
         const PetscInt face,
-        const Prim&    primL,
+        const PrimitiveState&    primL,
         const Vec3     e[3],
         WallFace&      out
     ) const;
@@ -58,10 +58,10 @@ private:
     const Mesh&                  mesh;
     const Props&                 props;
     const GasModel&              gas;
-    const BcSet&                 bcs;
-    const std::vector<Cons>&     particleBook;
+    const BoundaryConditionSet&                 boundaryConditions;
+    const std::vector<ConservedState>&     particleBook;
     //- Frozen per-step arrays of StepWorkspace.
-    const std::vector<CellGrad>& cgrad;
+    const std::vector<CellGradient>& cellGradients;
     //- Per-step mutable boundary state (the solved wall temperatures).
     BoundaryRuntime&             boundary;
 };

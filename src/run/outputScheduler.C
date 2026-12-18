@@ -1,12 +1,13 @@
 #include "run/outputScheduler.H"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 
 namespace wpd
 {
 
-std::string OutputScheduler::stamped
+std::string OutputScheduler::stampedFilename
 (
     const std::string& f,
     const PetscInt     step
@@ -24,7 +25,14 @@ std::string OutputScheduler::stamped
     return f.substr(0, dot) + buf + f.substr(dot);
 }
 
-bool OutputScheduler::due(const PetscInt step, const Real time)
+std::string OutputScheduler::collectionStem(const std::string& f) const
+{
+    std::filesystem::path p(f);
+    p.replace_extension("");
+    return p.string();
+}
+
+bool OutputScheduler::isDue(const PetscInt step, const Real time)
 {
     if (props.writeEverySteps > 0)
     {

@@ -19,8 +19,8 @@ namespace wpd
 struct CommitResult
 {
     UpdateStepDiagnostics update;
-    Real vacLedgerMass   = 0;
-    Real vacLedgerEnergy = 0;
+    Real vacuumLedgerMass   = 0;
+    Real vacuumLedgerEnergy = 0;
 };
 
 //- Stage 4 of the step: Eq.(51) conservative update of U with F_W + F_P.
@@ -28,7 +28,7 @@ struct CommitResult
 //-   * apply         : U += dU, with the no-threshold vacuum projection
 //-                     (empty / non-realizable cells fall back to their
 //-                     particle moments; the discarded mass/energy is booked);
-//-   * updateWaveBooks: U_W = U - U_P (Eq.80) on owned cells, zero on ghosts.
+//-   * updateWaveMoments: U_W = U - U_P (Eq.80) on owned cells, zero on ghosts.
 class Committer
 {
 public:
@@ -41,17 +41,17 @@ public:
 
     PetscErrorCode apply
     (
-        RunState&                  st,
-        const std::vector<Cons>&   increment,
-        const std::vector<Cons>&   particleMoments,
+        RunState&                  state,
+        const std::vector<ConservedState>&   increment,
+        const std::vector<ConservedState>&   particleMoments,
         const PetscInt             step,
-        CommitResult&              res
+        CommitResult&              result
     );
 
-    void updateWaveBooks
+    void updateWaveMoments
     (
-        RunState&                  st,
-        const std::vector<Cons>&   particleMoments
+        RunState&                  state,
+        const std::vector<ConservedState>&   particleMoments
     );
 
 private:

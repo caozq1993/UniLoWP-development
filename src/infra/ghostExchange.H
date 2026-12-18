@@ -14,17 +14,17 @@ namespace wpd
 //- Global Vec publication + ghost synchronization: owns the global/local
 //- PETSc sections and the global (owned) / local (owned + ghost) vectors;
 //- commit() publishes the owned state to the global Vec, refresh() scatters
-//- it to the local Vec and unpacks it into Cons form.
+//- it to the local Vec and unpacks it into ConservedState form.
 class GhostExchange
 {
 public:
 
     Mesh* mesh;
-    PetscSection gsec, lsec;
-    PetscInt     ncomp;
+    PetscSection globalSection, localSection;
+    PetscInt     nComponents;
 
-    Vec W;          // global (owned)
-    Vec Wloc;       // local (owned + ghost)
+    Vec globalField;          // global (owned)
+    Vec localField;       // local (owned + ghost)
 
     std::vector<PetscInt> goffset;   // per cell-local index, -1 for ghosts
     std::vector<PetscInt> loffset;   // per cell-local index
@@ -38,17 +38,17 @@ public:
     PetscErrorCode create(Mesh& meshIn, const PetscInt ncompIn);
     PetscErrorCode destroy();
 
-    PetscErrorCode refresh(std::vector<Cons>& tot);
+    PetscErrorCode refresh(std::vector<ConservedState>& tot);
 
     //- Write owned-cell states to the global vector (publishes U for the
     //- next refresh).
-    PetscErrorCode commit(const std::vector<Cons>& tot);
+    PetscErrorCode commit(const std::vector<ConservedState>& tot);
 
-    PetscErrorCode toConsLocal(Vec localVec, std::vector<Cons>& out) const;
-    PetscErrorCode fromConsGlobal
+    PetscErrorCode localVectorToConserved(Vec localVec, std::vector<ConservedState>& out) const;
+    PetscErrorCode conservedToGlobalVector
     (
         Vec globalVec,
-        const std::vector<Cons>& in
+        const std::vector<ConservedState>& in
     ) const;
 };
 

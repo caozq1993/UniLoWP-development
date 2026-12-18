@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=1: quad mesh plot.
 
-Read:  cylinder_M5_r0p01_quad80x60.msh
+Read:  cylinder_M5_Kn1.msh
 Write: figures/cylinder_mesh.png
 """
 import os
@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 #- read: node coordinates and quad-edge segments from the Gmsh file
 nodes = {}
 quads = []
-with open(os.path.join(HERE, "cylinder_M5_r0p01_quad80x60.msh")) as f:
+with open(os.path.join(HERE, "cylinder_M5_Kn1.msh")) as f:
     lines = f.read().splitlines()
 i = 0
 sec = None

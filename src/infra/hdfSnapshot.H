@@ -30,7 +30,7 @@ public:
     PetscErrorCode write
     (
         const std::string&                  filename,
-        const std::vector<Cons>&            src,
+        const std::vector<ConservedState>&            src,
         double                              time,
         PetscBool                           useDouble,
         PetscInt                            deflate,
@@ -39,9 +39,10 @@ public:
         //- and the owning rank of every cell (ghost cells carry -1).  When
         //- given, /Fields/{rhoW,uW,vW,wW,TW,rhoP,uP,vP,wP,TP,rank} are
         //- written and added to the XDMF collection.
-        const std::vector<Cons>*            waveSt = nullptr,
-        const std::vector<Cons>*            partSt = nullptr,
-        const std::vector<PetscInt>*        cellRank = nullptr
+        const std::vector<ConservedState>*            waveMoments = nullptr,
+        const std::vector<ConservedState>*            particleMoments = nullptr,
+        const std::vector<PetscInt>*        cellRank = nullptr,
+        const std::string*                  collectionStem = nullptr
     ) const;
 
     //- True when the mesh has a single cell shape that XDMF can describe with
@@ -49,6 +50,10 @@ public:
     bool supported() const;
 
 private:
+
+    //- Global cell vertex count shared by all ranks, or -1 when the mesh is
+    //- not representable by a single XDMF topology.
+    PetscInt globalVerticesPerCell() const;
 
     const Mesh&     mesh;
     const GasModel& gas;

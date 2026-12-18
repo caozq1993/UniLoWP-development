@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=0.1: T/T_inf field contour (cool-to-warm colormap).
 
-Read:  output/cyl_m5_r0p01_kn01_quad.h5, coolToWarm_colorMap.json
+Read:  output/cyl_m5_r0p01_kn01_quad_mean.h5, coolToWarm_colorMap.json
 Write: figures/cylinder_temp_kn01.png
 """
 import json
@@ -22,7 +22,7 @@ R = 0.01
 TINF = 273.0
 
 #- read: cell-centred fields and the cool-to-warm colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5"))
 x = np.asarray(d["x"]) / R
 y = np.asarray(d["y"]) / R
 Tn = np.asarray(d["T"]) / TINF

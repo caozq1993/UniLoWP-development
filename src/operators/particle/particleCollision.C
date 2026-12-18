@@ -21,7 +21,7 @@ PetscErrorCode ParticleOperator::collideWall
 {
     const Vec3 n = mesh->faceNormal[face];   // owner-outward
     Vec3 v(vx[ip], vy[ip], vz[ip]);
-    Real eip = ei[ip];
+    Real eip = internalEnergy[ip];
 
     //- wall velocity from the patch; diffuse collisions are sampled in that frame
     Vec3 Uw(0, 0, 0);
@@ -39,15 +39,10 @@ PetscErrorCode ParticleOperator::collideWall
     }
     else
     {
-        Real Tw = (props->wallT > 0) ? props->wallT : props->Tref;
+        Real Tw = (props->wallT > 0) ? props->wallT : props->referenceTemperature;
         if (patch >= 0 && mesh->patches[patch].wallT > 0)
         {
             Tw = mesh->patches[patch].wallT;
-        }
-        if (patch >= 0 && mesh->patches[patch].kind == PatchKind::adiabaticWall
-            && boundary->twSolved(patch) > 0)
-        {
-            Tw = boundary->twSolved(patch);
         }
         const Real sig = std::sqrt(std::max(gas.R*Tw, VSMALL_));
         const Real un = sig*std::sqrt
@@ -67,9 +62,7 @@ PetscErrorCode ParticleOperator::collideWall
         vt += sig*rng.gaussNormal()*e3;
 
         vrel = -un*n + vt;
-        eip = 0.5*static_cast<Real>(
-                  std::max<PetscInt>(gas.nDOF - 3, 0))
-             *gas.R*Tw;
+        eip = 0.5*std::max(gas.dof() - 3.0, Real(0))*gas.R*Tw;
     }
 
     v = Uw + vrel;
@@ -77,7 +70,7 @@ PetscErrorCode ParticleOperator::collideWall
     vx[ip] = v.x;
     vy[ip] = v.y;
     vz[ip] = v.z;
-    ei[ip] = eip;
+    internalEnergy[ip] = eip;
 
     return PETSC_SUCCESS;
 }

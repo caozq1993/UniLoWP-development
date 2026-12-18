@@ -43,7 +43,7 @@ struct Token
     std::exit(PETSC_ERR_ARG_WRONG);   //- unreachable, silences [[noreturn]]
 }
 
-bool isReal(const std::string& txt, Real& value)
+bool parseReal(const std::string& txt, Real& value)
 {
     errno = 0;
     char* end = nullptr;
@@ -53,7 +53,7 @@ bool isReal(const std::string& txt, Real& value)
     return true;
 }
 
-std::vector<Token> tokenise(MPI_Comm comm, const std::string& file)
+std::vector<Token> tokenize(MPI_Comm comm, const std::string& file)
 {
     std::ifstream in(file);
     if (!in.is_open())
@@ -122,15 +122,6 @@ public:
 
     bool atEnd() const { return pos_ >= tokens_.size(); }
 
-    const Token& peek() const
-    {
-        if (atEnd())
-        {
-            parseError(comm_, file_, lastLine(), "unexpected end of file");
-        }
-        return tokens_[pos_];
-    }
-
     Token take(const char* what)
     {
         if (atEnd())
@@ -155,7 +146,7 @@ public:
     {
         const Token t = take(key);
         Real value = 0;
-        if (!isReal(t.text, value))
+        if (!parseReal(t.text, value))
         {
             parseError(comm_, file_, t.line,
                        "'" + std::string(key) + "' expects a number, got '"
@@ -173,7 +164,7 @@ public:
         while (!atEnd() && n < 3)
         {
             Real component = 0;
-            if (!isReal(tokens_[pos_].text, component)) break;
+            if (!parseReal(tokens_[pos_].text, component)) break;
             value[n] = component;
             ++pos_;
             ++n;
@@ -241,7 +232,7 @@ PetscErrorCode readInitFields
 )
 {
     regions.clear();
-    Parser p(comm, file, tokenise(comm, file));
+    Parser p(comm, file, tokenize(comm, file));
 
     LOG(0, "[initFields] reading '%s'", file.c_str());
 
@@ -643,7 +634,7 @@ bool regionContains
 
     case RegionShape::cylinder:
     {
-        const Vec3 a = normalised(region.axis);
+        const Vec3 a = normalized(region.axis);
         const Vec3 d = x - region.center;
 
         Real along = 0;
@@ -699,7 +690,7 @@ Real regionBlendDistance
 
     case RegionShape::cylinder:
     {
-        const Vec3 a = normalised(region.axis);
+        const Vec3 a = normalized(region.axis);
         const Vec3 d = x - region.center;
 
         Real along = 0;

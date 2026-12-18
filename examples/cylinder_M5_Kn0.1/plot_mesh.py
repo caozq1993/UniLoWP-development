@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=0.1: quad mesh plot.
 
-Read:  cylinder_M5_r0p01_h0216_h2p4_bl6_quad80x60.msh
+Read:  cylinder_M5_Kn0.1.msh
 Write: figures/cylinder_mesh.png
 """
 import os
@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 nodes = {}
 quads = []
 with open(os.path.join(HERE,
-                       "cylinder_M5_r0p01_h0216_h2p4_bl6_quad80x60.msh")) as f:
+                       "cylinder_M5_Kn0.1.msh")) as f:
     lines = f.read().splitlines()
 i = 0
 sec = None

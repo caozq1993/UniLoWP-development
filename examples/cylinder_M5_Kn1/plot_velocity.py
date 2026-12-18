@@ -1,6 +1,6 @@
 """Cylinder M5 Kn=1: stagnation-line velocity vs DUGKS and DSMC REF.
 
-Read:  output/cyl_m5_r0p01_kn1_quad.h5, REF/velocity.txt,
+Read:  output/cyl_m5_r0p01_kn1_quad_mean.h5, REF/velocity.txt,
        REF/velocity_dsmc.txt
 Write: figures/cylinder_stagline_kn1_u.png
 """
@@ -20,7 +20,7 @@ import wpd_io  # noqa: E402
 R0 = 0.01
 
 #- read: cell-centred fields and the two reference tables
-d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad_mean.h5"))
 spd = wpd_io.speed(d)
 ref_dugks = np.loadtxt(os.path.join(HERE, "REF/velocity.txt"), skiprows=1)
 ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/velocity_dsmc.txt"),
@@ -29,7 +29,7 @@ ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/velocity_dsmc.txt"),
 #- process: read the raw h5 mesh and reproduce ParaView's pipeline
 #- (CellDatatoPointData + shape-function probing on the exact line);
 #- speed from the probed velocity components.
-h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad.h5")
+h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn1_quad_mean.h5")
 line = wpd_io.paraview_line(h5_path, -0.11, -R0, y=0.0, n=400)
 spd = np.sqrt(line["u"]**2 + line["v"]**2 + line["w"]**2)
 

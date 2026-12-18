@@ -10,10 +10,8 @@
 namespace wpd
 {
 
-//- Snapshot/restart timing decision.  Extracted from the old main.C loop:
-//- step-indexed snapshots (writeEverySteps > 0) or time-interval snapshots,
-//- plus the '<stem>_%06d' stamping and the restart-in-step-with-snapshots
-//- rule.  Pure scheduling; the writing itself is SnapshotWriter's job.
+//- Snapshot/restart timing: step-indexed or time-interval snapshots,
+//- filename stamping and restart scheduling.  Writing is SnapshotWriter's job.
 class OutputScheduler
 {
 public:
@@ -29,11 +27,15 @@ public:
     {}
 
     //- '<stem>_%06d<ext>' snapshot name (interval snapshots carry the step).
-    std::string stamped(const std::string& f, const PetscInt step) const;
+    std::string stampedFilename(const std::string& f, const PetscInt step) const;
+
+    //- Collection base (path without the final extension), independent of
+    //- any trailing digits in the configured output stem.
+    std::string collectionStem(const std::string& f) const;
 
     //- True when a snapshot is due at (step, time); the time-based branch
     //- advances its internal schedule as a side effect.
-    bool due(const PetscInt step, const Real time);
+    bool isDue(const PetscInt step, const Real time);
 
     //- A final plain-name snapshot is still missing at endTime.
     bool finalSnapshotDue() const

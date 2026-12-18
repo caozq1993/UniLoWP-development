@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <initializer_list>
+#include <set>
 #include <sstream>
 
 namespace wpd
@@ -17,35 +18,35 @@ namespace wpd
 namespace
 {
 //- J/K, the exact SI value; the only place the gas constant enters.
-constexpr Real kBoltzmann = 1.380649e-23;
-constexpr Real kPi = 3.14159265358979323846;
+constexpr Real BoltzmannConstant = 1.380649e-23;
+constexpr Real Pi = 3.14159265358979323846;
 }
 
 Props::Props()
 :
     dim(2), meshFile(""),
-    R(1.0), omega(0.81), alpha(1.0), Tref(1.0), muRef(0.0),
-    dRef(0.0),
+    R(1.0), omega(0.81), alpha(1.0), referenceTemperature(1.0), referenceViscosity(0.0),
+    referenceDiameter(0.0),
     nDOF(3),
     //- The initial field is CASE DATA: it is read from the required region
     //- file (initFieldsFile) and has no built-in or default state.
-    initFieldsFile(""), initFieldsH5(""),
+    initFieldsFile(""), initFieldsHdf5(""),
     refParcelsPerCell(100), moleculeMass(0.0), seed(12345),
     CFL_l(1.0),
     defectTol(1.0e-8),
     //- P1-1 (M1): paper II solves with the Shakhov collision model, so it is
     //- the global default.  'bgk' remains available by name.
     collisionModel("shakhov"), prandtl(2.0/3.0),
-    limiter(LimiterKind::vanLeer),
-    endTime(0.0), adjustTimeStep(PETSC_FALSE), deltaT(0.0), maxCo(0.4),
+    limiter(LimiterKind::venkatakrishnan),
+    endTime(0.0), adjustTimeStep(PETSC_TRUE), deltaT(0.0), maxCo(0.4),
     reportInterval(20), writeInterval(0.15), writeEverySteps(0),
+    maxMigrationRounds(0),
     steadyCheck(PETSC_FALSE), steadyTol(1.0e-4), steadyWindow(200),
-    steadyMinSteps(1000),
-    steadyAverage(PETSC_FALSE), steadyAverageStart(0.0), steadyAverageEnd(0.0),
-    wallAccommodation(1.0), wallT(0.0), wallAverage(PETSC_TRUE),
-    wallAvgStart(0.2),
-    outputFile(""), outputDouble(PETSC_FALSE),
-    outputCompression(4), debug(0),
+    steadyMinSteps(1000), steadyConsecutive(3),
+    onlineAverage(PETSC_FALSE), averageStartTime(0.0), averageEndTime(0.0),
+    wallAccommodation(1.0), wallT(0.0),
+    outputFile(""), outputDoublePrecision(PETSC_FALSE),
+    outputCompression(4), debug(PETSC_FALSE), debugLevel(1),
     restartFile(""), restartWrite(PETSC_FALSE)
 {}
 
@@ -53,6 +54,7 @@ const char* limiterName(LimiterKind kind)
 {
     switch (kind)
     {
+        case LimiterKind::venkatakrishnan: return "venkatakrishnan";
         case LimiterKind::vanLeer:   return "vanleer";
         case LimiterKind::minmod:    return "minmod";
         case LimiterKind::mc:        return "mc";
@@ -61,7 +63,7 @@ const char* limiterName(LimiterKind kind)
         case LimiterKind::vanAlbada: return "vanalbada";
         case LimiterKind::none:      return "none";
     }
-    return "vanleer";
+    return "venkatakrishnan";
 }
 
 namespace
@@ -149,6 +151,14 @@ PetscErrorCode requireKeys
     return PETSC_SUCCESS;
 }
 
+[[noreturn]] void configParseError
+(
+    MPI_Comm          comm,
+    const std::string& key,
+    const char*        txt,
+    const char*        what
+);
+
 PetscInt getInt
 (
     const Dict& d,
@@ -159,17 +169,62 @@ PetscInt getInt
 {
     if (!has(d, key)) return def;
 
+    const char* txt = d.at(key)[0].c_str();
+    if (d.at(key).size() != 1)
+    {
+        configParseError(comm, key, txt, "a single integer value");
+    }
     //- comm is the error-reporting communicator: reject a malformed integer
     //- ("nDOF 3x") instead of letting strtol fall through as 0.
-    const char* txt = d.at(key)[0].c_str();
     char* end = nullptr;
     const long val = std::strtol(txt, &end, 10);
-    PetscCheck
-    (
-        end != txt && end && *end == '\0', comm, PETSC_ERR_ARG_WRONG,
-        "'%s' = '%s' is not an integer", key.c_str(), txt
-    );
+    if (end == txt || !end || *end != '\0')
+    {
+        configParseError(comm, key, txt, "an integer");
+    }
     return static_cast<PetscInt>(val);
+}
+
+PetscBool getBool
+(
+    const Dict& d,
+    const std::string& key,
+    const PetscBool def,
+    MPI_Comm comm
+)
+{
+    if (!has(d, key)) return def;
+
+    if (d.at(key).size() != 1)
+    {
+        configParseError
+        (
+            comm, key, d.at(key)[0].c_str(), "a single switch value"
+        );
+    }
+    std::string txt = d.at(key)[0];
+    std::transform
+    (
+        txt.begin(), txt.end(), txt.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); }
+    );
+    if (txt == "on")  return PETSC_TRUE;
+    if (txt == "off") return PETSC_FALSE;
+
+    //- PetscCheck returns an integer error code, which cannot be converted to
+    //- PetscBool in this value-returning parser; configParseError aborts.
+    configParseError
+    (
+        comm, key, d.at(key)[0].c_str(),
+        "valid switch; use 'on' or 'off' "
+        "(numeric 0/1 and true/false are not accepted)"
+    );
+    return PETSC_FALSE;
+}
+
+const char* onOffName(const PetscBool value)
+{
+    return value ? "on" : "off";
 }
 
 [[noreturn]] void configParseError
@@ -194,12 +249,16 @@ Real getReal
     const Dict& d,
     const std::string& key,
     const Real def,
-    MPI_Comm comm = PETSC_COMM_SELF
+    MPI_Comm comm = PETSC_COMM_WORLD
 )
 {
     if (!has(d, key)) return def;
 
     const char* txt = d.at(key)[0].c_str();
+    if (d.at(key).size() != 1)
+    {
+        configParseError(comm, key, txt, "a single real value");
+    }
     char* end = nullptr;
     const double val = std::strtod(txt, &end);
     if (end == txt || (end && *end != '\0') || !std::isfinite(val))
@@ -213,10 +272,18 @@ std::string getStr
 (
     const Dict& d,
     const std::string& key,
-    const std::string& def
+    const std::string& def,
+    MPI_Comm comm = PETSC_COMM_WORLD
 )
 {
     if (!has(d, key)) return def;
+    if (d.at(key).size() != 1)
+    {
+        configParseError
+        (
+            comm, key, d.at(key)[0].c_str(), "a single string value"
+        );
+    }
     return d.at(key)[0];
 }
 
@@ -235,8 +302,9 @@ PetscErrorCode getVec3
     const std::vector<std::string>& v = d.at(key);
     PetscCheck
     (
-        v.size() >= 3, comm, PETSC_ERR_ARG_WRONG,
-        "'%s' needs three components", key.c_str()
+        v.size() == 3, comm, PETSC_ERR_ARG_WRONG,
+        "'%s' needs exactly three components (got %d)",
+        key.c_str(), static_cast<int>(v.size())
     );
     Real comp[3];
     for (int k = 0; k < 3; ++k)
@@ -271,8 +339,8 @@ PetscErrorCode parsePatchKind
     if (s == "wedge")         { out = PatchKind::wedge;         return PETSC_SUCCESS; }
     if (s == "slipWall")      { out = PatchKind::slipWall;      return PETSC_SUCCESS; }
     if (s == "isothermalWall"){ out = PatchKind::isothermalWall; return PETSC_SUCCESS; }
-    if (s == "adiabaticWall") { out = PatchKind::adiabaticWall; return PETSC_SUCCESS; }
     if (s == "inlet")         { out = PatchKind::inlet;         return PETSC_SUCCESS; }
+    if (s == "subsonicInlet") { out = PatchKind::subsonicInlet; return PETSC_SUCCESS; }
     if (s == "reservoir")     { out = PatchKind::reservoir;     return PETSC_SUCCESS; }
     if (s == "outlet")        { out = PatchKind::outlet;        return PETSC_SUCCESS; }
     if (s == "vacuum")        { out = PatchKind::vacuum;        return PETSC_SUCCESS; }
@@ -282,8 +350,8 @@ PetscErrorCode parsePatchKind
     (
         false, comm, PETSC_ERR_ARG_WRONG,
         "unknown patch type '%s' "
-        "(symmetry|wedge|slipWall|isothermalWall|adiabaticWall|inlet|reservoir"
-        "|outlet|vacuum|periodic)",
+        "(symmetry|wedge|slipWall|isothermalWall|inlet|subsonicInlet"
+        "|reservoir|outlet|vacuum|periodic)",
         s.c_str()
     );
     return PETSC_SUCCESS;
@@ -358,8 +426,6 @@ PetscErrorCode readProperties
     Props&       props
 )
 {
-    LOG(0, "[properties] reading '%s'", filename);
-
     Dict d;
     PetscCall(loadDict(comm, filename, d));
 
@@ -408,7 +474,7 @@ PetscErrorCode readProperties
             "gas is defined by (moleculeMass, dRef, omega, nDOF) as in DSMC",
             filename
         );
-        props.R = kBoltzmann/props.moleculeMass;
+        props.R = BoltzmannConstant/props.moleculeMass;
     }
     PetscCheck
     (
@@ -420,10 +486,11 @@ PetscErrorCode readProperties
     PetscCall(requireKeys(comm, d, filename, {"omega", "nDOF"}));
     props.omega  = getReal(d, "omega", 0.0);
     props.alpha  = getReal(d, "alpha", props.alpha);
-    props.Tref   = getReal(d, "Tref", props.Tref);
-    props.muRef  = getReal(d, "muRef", 0.0);
-    props.dRef   = getReal(d, "dRef", 0.0);
+    props.referenceTemperature   = getReal(d, "Tref", props.referenceTemperature);
+    props.referenceViscosity  = getReal(d, "muRef", 0.0);
+    props.referenceDiameter   = getReal(d, "dRef", 0.0);
     props.nDOF   = getInt(d, "nDOF", 0, comm);
+    props.gammaOverride = getReal(d, "gamma", 0.0);
 
     PetscCall(requireKeys
     (
@@ -448,8 +515,8 @@ PetscErrorCode readProperties
     props.CFL_l = getReal(d, "CFL_l", props.CFL_l);
     PetscCheck
     (
-        props.CFL_l >= 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "CFL_l (local-horizon CFL number) must be >= 0 (got %g)",
+        props.CFL_l > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "CFL_l (local-horizon CFL number) must be positive (got %g)",
         static_cast<double>(props.CFL_l)
     );
 
@@ -481,12 +548,14 @@ PetscErrorCode readProperties
     );
     props.prandtl = getReal(d, "Pr", props.prandtl);
     {
-        std::string name = getStr(d, "limiter", "vanleer");
+        std::string name = getStr(d, "limiter", "venkatakrishnan");
         std::string lower(name);
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char ch)
                        { return static_cast<char>(std::tolower(ch)); });
-        if      (lower == "vanleer")   props.limiter = LimiterKind::vanLeer;
+        if      (lower == "venkatakrishnan" || lower == "venkat")
+            props.limiter = LimiterKind::venkatakrishnan;
+        else if (lower == "vanleer")   props.limiter = LimiterKind::vanLeer;
         else if (lower == "minmod")    props.limiter = LimiterKind::minmod;
         else if (lower == "mc")        props.limiter = LimiterKind::mc;
         else if (lower == "superbee")  props.limiter = LimiterKind::superbee;
@@ -498,8 +567,9 @@ PetscErrorCode readProperties
             PetscCheck
             (
                 PETSC_FALSE, comm, PETSC_ERR_ARG_WRONG,
-                "'%s': limiter '%s' is unknown (vanleer | minmod | mc | "
-                "superbee | koren | vanalbada | none)", filename, name.c_str()
+                "'%s': limiter '%s' is unknown (venkatakrishnan | vanleer | "
+                "minmod | mc | superbee | koren | vanalbada | none)",
+                filename, name.c_str()
             );
         }
     }
@@ -512,9 +582,8 @@ PetscErrorCode readProperties
         PetscCheck
         (
             lower == "vanleer", comm, PETSC_ERR_ARG_WRONG,
-            "'%s': reconstruction '%s' is no longer available -- the weighted "
-            "least-squares gradient was removed and 'vanleer' is the only "
-            "scheme", filename, name.c_str()
+            "'%s': reconstruction '%s' is not available -- 'vanleer' is the "
+            "only scheme", filename, name.c_str()
         );
     }
     PetscCheck
@@ -544,10 +613,9 @@ PetscErrorCode readProperties
     props.endTime        = getReal(d, "endTime", 0.0);
     //- OpenFOAM-style time control: a fixed global deltaT, or an adaptive
     //- deltaT limited by maxCo.  There is no maximum step count.
-    props.adjustTimeStep = static_cast<PetscBool>
+    props.adjustTimeStep = getBool
     (
-        getInt(d, "adjustTimeStep",
-               static_cast<PetscInt>(props.adjustTimeStep), comm)
+        d, "adjustTimeStep", props.adjustTimeStep, comm
     );
     props.deltaT         = getReal(d, "deltaT", props.deltaT);
     props.maxCo          = getReal(d, "maxCo", props.maxCo);
@@ -556,7 +624,7 @@ PetscErrorCode readProperties
         !has(d, "maxSteps") && !has(d, "maxDeltaT"),
         comm, PETSC_ERR_ARG_WRONG,
         "'%s': 'maxSteps'/'maxDeltaT' are retired -- time control is "
-        "'deltaT' (fixed step) or 'adjustTimeStep 1' + 'maxCo' (adaptive), "
+        "'deltaT' (fixed step) or 'adjustTimeStep on' + 'maxCo' (adaptive), "
         "with 'endTime' as the only termination time",
         filename
     );
@@ -574,7 +642,7 @@ PetscErrorCode readProperties
         PetscCheck
         (
             props.maxCo > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-            "adjustTimeStep=1 requires maxCo > 0 (got %g)",
+            "adjustTimeStep on requires maxCo > 0 (got %g)",
             static_cast<double>(props.maxCo)
         );
     }
@@ -583,20 +651,31 @@ PetscErrorCode readProperties
         PetscCheck
         (
             props.deltaT > 0, comm, PETSC_ERR_ARG_OUTOFRANGE,
-            "adjustTimeStep=0 requires deltaT > 0 (got %g); give either a "
-            "fixed 'deltaT' or 'adjustTimeStep 1' with 'maxCo'",
+            "adjustTimeStep off requires deltaT > 0 (got %g); give either a "
+            "fixed 'deltaT' or 'adjustTimeStep on' with 'maxCo'",
             static_cast<double>(props.deltaT)
         );
     }
     props.writeInterval  = getReal(d, "writeInterval", props.writeInterval);
+    PetscCheck
+    (
+        props.writeInterval >= 0 && std::isfinite(props.writeInterval),
+        comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "writeInterval must be a finite non-negative time (got %g)",
+        static_cast<double>(props.writeInterval)
+    );
     props.writeEverySteps = getInt
     (
         d, "writeEverySteps", props.writeEverySteps, comm
     );
-
-    props.steadyCheck = static_cast<PetscBool>
+    props.maxMigrationRounds = getInt
     (
-        getInt(d, "steadyCheck", static_cast<PetscInt>(props.steadyCheck), comm)
+        d, "maxMigrationRounds", props.maxMigrationRounds, comm
+    );
+
+    props.steadyCheck = getBool
+    (
+        d, "steadyCheck", props.steadyCheck, comm
     );
     props.steadyTol = getReal(d, "steadyTol", props.steadyTol);
     props.steadyWindow = getInt(d, "steadyWindow", props.steadyWindow, comm);
@@ -604,56 +683,91 @@ PetscErrorCode readProperties
     (
         d, "steadyMinSteps", props.steadyMinSteps, comm
     );
+    props.steadyConsecutive = getInt
+    (
+        d, "steadyConsecutive", props.steadyConsecutive, comm
+    );
     PetscCheck
     (
         props.steadyTol > 0 && props.steadyWindow > 0
-        && props.steadyMinSteps >= 0,
+        && props.steadyMinSteps >= 0 && props.steadyConsecutive >= 1,
         comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "steadyTol/steadyWindow must be positive and steadyMinSteps >= 0"
+        "steadyTol/steadyWindow must be positive, steadyMinSteps >= 0 and "
+        "steadyConsecutive >= 1"
     );
 
-    props.steadyAverage = static_cast<PetscBool>
+    PetscCheck
     (
-        getInt(d, "steadyAverage", static_cast<PetscInt>(props.steadyAverage), comm)
+        !has(d, "steadyAverage") && !has(d, "steadyAverageStart")
+        && !has(d, "steadyAverageEnd") && !has(d, "wallAverage")
+        && !has(d, "wallAvgStart"),
+        comm, PETSC_ERR_ARG_WRONG,
+        "'%s': steadyAverage/steadyAverageStart/steadyAverageEnd and "
+        "wallAverage/wallAvgStart are retired.  Use onlineAverage on with "
+        "averageStartTime and averageEndTime (both in seconds); cells and "
+        "wall faces share that window.  With onlineAverage off, omit the "
+        "window and write instantaneous snapshots only",
+        filename
     );
-    if (props.steadyAverage)
+    props.onlineAverage = getBool
+    (
+        d, "onlineAverage", props.onlineAverage, comm
+    );
+    if (props.onlineAverage)
     {
-        props.steadyAverageStart = getReal(d, "steadyAverageStart", 0.0);
-        props.steadyAverageEnd   = getReal
+        PetscCall(requireKeys
         (
-            d, "steadyAverageEnd", props.endTime
+            comm, d, filename, {"averageStartTime", "averageEndTime"}
+        ));
+        props.averageStartTime = getReal(d, "averageStartTime", 0.0);
+        props.averageEndTime   = getReal(d, "averageEndTime", 0.0);
+        PetscCheck
+        (
+            props.averageStartTime >= 0
+            && props.averageEndTime > props.averageStartTime,
+            comm, PETSC_ERR_ARG_OUTOFRANGE,
+            "onlineAverage requires 0 <= averageStartTime < averageEndTime "
+            "(got %g, %g)", static_cast<double>(props.averageStartTime),
+            static_cast<double>(props.averageEndTime)
         );
         PetscCheck
         (
-            props.steadyAverageStart >= 0
-            && props.steadyAverageEnd > props.steadyAverageStart,
+            props.averageEndTime <= props.endTime*(1.0 + 1.0e-12),
             comm, PETSC_ERR_ARG_OUTOFRANGE,
-            "steadyAverage requires 0 <= steadyAverageStart < steadyAverageEnd "
-            "(got %g, %g)", static_cast<double>(props.steadyAverageStart),
-            static_cast<double>(props.steadyAverageEnd)
-        );
-        PetscCheck
-        (
-            props.steadyAverageEnd <= props.endTime*(1.0 + 1.0e-12),
-            comm, PETSC_ERR_ARG_OUTOFRANGE,
-            "steadyAverageEnd (%g) must not exceed endTime (%g): the window "
+            "averageEndTime (%g) must not exceed endTime (%g): the window "
             "cannot contain steps the run never takes",
-            static_cast<double>(props.steadyAverageEnd),
+            static_cast<double>(props.averageEndTime),
             static_cast<double>(props.endTime)
         );
     }
-    props.wallT = getReal(d, "wallT", props.Tref);
+    else
+    {
+        PetscCheck
+        (
+            !has(d, "averageStartTime") && !has(d, "averageEndTime"),
+            comm, PETSC_ERR_ARG_WRONG,
+            "'%s': averageStartTime/averageEndTime require onlineAverage on",
+            filename
+        );
+    }
+    props.wallT = getReal(d, "wallT", props.referenceTemperature);
 
     PetscCall(requireKeys(comm, d, filename, {"output"}));
     props.outputFile = getStr(d, "output", "");
-    props.outputDouble = static_cast<PetscBool>
+    props.outputDoublePrecision = getBool
     (
-        getInt(d, "output.precision.double",
-               static_cast<PetscInt>(props.outputDouble), comm)
+        d, "output.precision.double", props.outputDoublePrecision, comm
     );
     props.outputCompression = getInt
     (
         d, "output.compression", props.outputCompression, comm
+    );
+    PetscCheck
+    (
+        props.outputCompression >= 0 && props.outputCompression <= 9,
+        comm, PETSC_ERR_ARG_OUTOFRANGE,
+        "output.compression must be in [0,9] (got %d)",
+        static_cast<int>(props.outputCompression)
     );
     PetscCheck
     (
@@ -663,19 +777,20 @@ PetscErrorCode readProperties
         "xdmf (parallel HDF5 + XDMF)",
         filename
     );
-    props.debug      = getInt(d, "debug", props.debug, comm);
+    props.debug      = getBool(d, "debug", props.debug, comm);
+    props.debugLevel = getInt(d, "debug.level", props.debugLevel, comm);
     props.restartFile = getStr(d, "restart.file", props.restartFile);
     //- The field state comes either from the h5 hot-start snapshot or from
     //- the required region file.
-    props.initFieldsH5 = getStr(d, "initFields.h5", props.initFieldsH5);
+    props.initFieldsHdf5 = getStr(d, "initFields.h5", props.initFieldsHdf5);
     PetscCheck
     (
-        props.initFieldsH5.empty() || !has(d, "initFieldsFile"),
+        props.initFieldsHdf5.empty() || !has(d, "initFieldsFile"),
         comm, PETSC_ERR_ARG_WRONG,
         "'%s': 'initFields.h5' and 'initFieldsFile' are mutually exclusive",
         filename
     );
-    if (props.initFieldsH5.empty())
+    if (props.initFieldsHdf5.empty())
     {
         PetscCall(requireKeys(comm, d, filename, {"initFieldsFile"}));
         props.initFieldsFile = getStr
@@ -686,11 +801,22 @@ PetscErrorCode readProperties
     resolvePath(props.outputFile);
     resolvePath(props.restartFile);
     resolvePath(props.initFieldsFile);
-    resolvePath(props.initFieldsH5);
-    props.restartWrite = static_cast<PetscBool>
+    resolvePath(props.initFieldsHdf5);
+    props.restartWrite = getBool
     (
-        getInt(d, "restart.write", static_cast<PetscInt>(props.restartWrite),
-               comm)
+        d, "restart.write", props.restartWrite, comm
+    );
+    PetscCheck
+    (
+        !props.restartWrite || !props.restartFile.empty(),
+        comm, PETSC_ERR_ARG_WRONG,
+        "'restart.write on' requires 'restart.file'"
+    );
+    PetscCheck
+    (
+        !props.restartWrite || PetscGlobalSize == 1,
+        comm, PETSC_ERR_SUP,
+        "binary restart writing is serial-only (run with -np 1)"
     );
 
     //- Boundary patches: gmsh.<id|name> <kind>, keyed by the physical groups.
@@ -733,9 +859,66 @@ PetscErrorCode readProperties
 
         PatchSpec spec;
         spec.kind = kind;
-        spec.rho = getReal(d, key + ".rho", 1.0);
-        spec.T   = getReal(d, key + ".T", 1.0);
+        //- 0 marks an unconfigured patch state (zero-gradient outlet).
+        spec.rho = getReal(d, key + ".rho", 0.0);
+        spec.T   = getReal(d, key + ".T", 0.0);
         PetscCall(getVec3(d, key + ".U", spec.U, comm, spec.U));
+        PetscCheck
+        (
+            spec.rho >= 0.0 && spec.T >= 0.0,
+            comm, PETSC_ERR_ARG_WRONG,
+            "%s: .rho and .T must be positive (or both omitted)", key.c_str()
+        );
+        if (kind == PatchKind::inlet || kind == PatchKind::subsonicInlet
+            || kind == PatchKind::reservoir)
+        {
+            PetscCheck
+            (
+                spec.rho > 0.0 && spec.T > 0.0, comm, PETSC_ERR_ARG_WRONG,
+                "%s (%s) requires positive .rho and .T", key.c_str(),
+                patchKindName(kind)
+            );
+        }
+        if (kind == PatchKind::inlet || kind == PatchKind::subsonicInlet)
+        {
+            const Real gamma = (props.gammaOverride > 0.0)
+                ? props.gammaOverride
+                : 1.0 + 2.0/static_cast<Real>(props.nDOF);
+            const Real soundSpeed = std::sqrt
+            (
+                std::max(gamma*props.R*spec.T, VSMALL_)
+            );
+            const Real patchMach = mag(spec.U)/std::max(soundSpeed, VSMALL_);
+            if (kind == PatchKind::inlet)
+            {
+                PetscCheck
+                (
+                    patchMach >= 1.0, comm, PETSC_ERR_ARG_WRONG,
+                    "%s (inlet) has patch Mach %.4f < 1; use 'subsonicInlet' "
+                    "for subsonic boundaries", key.c_str(),
+                    static_cast<double>(patchMach)
+                );
+            }
+            else
+            {
+                PetscCheck
+                (
+                    patchMach < 1.0, comm, PETSC_ERR_ARG_WRONG,
+                    "%s (subsonicInlet) has patch Mach %.4f >= 1; use 'inlet' "
+                    "for supersonic boundaries", key.c_str(),
+                    static_cast<double>(patchMach)
+                );
+            }
+        }
+        if (kind == PatchKind::outlet)
+        {
+            PetscCheck
+            (
+                (spec.rho > 0.0) == (spec.T > 0.0), comm, PETSC_ERR_ARG_WRONG,
+                "%s: give both .rho and .T for a pressure outlet, or neither "
+                "for a zero-gradient outlet", key.c_str()
+            );
+        }
         spec.accommodation = getReal
         (
             d, key + ".accommodation", spec.accommodation
@@ -764,12 +947,66 @@ PetscErrorCode readProperties
         "at least one 'gmsh.<group> <kind>' entry is required"
     );
 
+    //- Reject unknown/typo keys instead of silently falling back to defaults.
+    {
+        static const std::set<std::string> knownKeys =
+        {
+            "dim", "mesh.file", "moleculeMass", "omega", "alpha", "Tref",
+            "muRef", "dRef", "nDOF", "gamma", "refParcelsPerCell", "seed",
+            "CFL_l", "defectTol", "collisionModel", "Pr", "limiter",
+            "reconstruction", "endTime", "adjustTimeStep", "deltaT", "maxCo",
+            "reportInterval", "writeInterval", "writeEverySteps",
+            "maxMigrationRounds", "steadyCheck", "steadyTol", "steadyWindow",
+            "steadyMinSteps", "steadyConsecutive", "onlineAverage",
+            "averageStartTime", "averageEndTime", "wallT", "wallAccommodation",
+            "output", "output.precision.double", "output.compression",
+            "debug", "debug.level", "restart.file", "restart.write",
+            "initFieldsFile", "initFields.h5"
+        };
+        const std::set<std::string> patchSubkeys =
+        {
+            "rho", "T", "U", "accommodation", "wallT"
+        };
+        for (const auto& kv : d)
+        {
+            const std::string& key = kv.first;
+            if (key.rfind("gmsh.", 0) == 0)
+            {
+                const std::string rest = key.substr(5);
+                const std::size_t dot = rest.find('.');
+                if (dot == std::string::npos) continue;
+                const std::string base = rest.substr(0, dot);
+                const std::string sub = rest.substr(dot + 1);
+                PetscCheck
+                (
+                    d.find("gmsh." + base) != d.end(),
+                    comm, PETSC_ERR_ARG_WRONG,
+                    "'%s' has no matching 'gmsh.%s <kind>' entry",
+                    key.c_str(), base.c_str()
+                );
+                PetscCheck
+                (
+                    patchSubkeys.count(sub) == 1,
+                    comm, PETSC_ERR_ARG_WRONG,
+                    "unknown patch option '%s'", key.c_str()
+                );
+                continue;
+            }
+            PetscCheck
+            (
+                knownKeys.count(key) == 1,
+                comm, PETSC_ERR_ARG_WRONG,
+                "unknown configuration key '%s' in '%s'",
+                key.c_str(), filename
+            );
+        }
+    }
+
     PetscBool hasDiffuseWall = PETSC_FALSE;
     for (const auto& idSpec : props.gmshPatches)
     {
         const PatchKind kind = idSpec.second.kind;
-        if (kind == PatchKind::isothermalWall
-            || kind == PatchKind::adiabaticWall)
+        if (kind == PatchKind::isothermalWall)
         {
             hasDiffuseWall = PETSC_TRUE;
             break;
@@ -790,22 +1027,6 @@ PetscErrorCode readProperties
         "wallAccommodation must be in [0,1] (got %g)",
         static_cast<double>(props.wallAccommodation)
     );
-    //- Wall-flux time averaging is ON by default; 'wallAverage 0' reports the
-    //- instantaneous final-step values instead.
-    props.wallAverage = static_cast<PetscBool>
-    (
-        getInt(d, "wallAverage", static_cast<PetscInt>(props.wallAverage), comm)
-    );
-    props.wallAvgStart = getReal(d, "wallAvgStart", props.wallAvgStart);
-    PetscCheck
-    (
-        props.wallAvgStart >= 0 && props.wallAvgStart < 1,
-        comm, PETSC_ERR_ARG_OUTOFRANGE,
-        "wallAvgStart is the fraction of endTime where the averaging window "
-        "opens and must be in [0,1) (got %g)",
-        static_cast<double>(props.wallAvgStart)
-    );
-
     PetscCheck
     (
         !has(d, "Kn"), comm, PETSC_ERR_ARG_WRONG,
@@ -830,43 +1051,54 @@ PetscErrorCode readProperties
     );
 
     const Real Cw =
-        15.0*std::sqrt(kPi)
+        15.0*std::sqrt(Pi)
        /(2.0*(5.0 - 2.0*props.omega)*(7.0 - 2.0*props.omega));
 
     if (hasD)
     {
         PetscCheck
         (
-            props.dRef > 0 && props.Tref > 0 && props.R > 0, comm,
+            props.referenceDiameter > 0 && props.referenceTemperature > 0 && props.R > 0, comm,
             PETSC_ERR_ARG_WRONG,
             "'%s': dRef=%g m needs positive Tref and R to define mu_ref",
-            filename, static_cast<double>(props.dRef)
+            filename, static_cast<double>(props.referenceDiameter)
         );
         //- m = k_B/R, so sqrt(m k_B T_ref) = k_B sqrt(T_ref/R).
-        props.muRef = Cw*kBoltzmann*std::sqrt(props.Tref/props.R)
-                    /(kPi*props.dRef*props.dRef);
+        props.referenceViscosity = Cw*BoltzmannConstant*std::sqrt(props.referenceTemperature/props.R)
+                    /(Pi*props.referenceDiameter*props.referenceDiameter);
     }
     PetscCheck
     (
-        props.muRef > 0, comm, PETSC_ERR_ARG_WRONG,
+        props.referenceViscosity > 0, comm, PETSC_ERR_ARG_WRONG,
         "'%s': muRef=%g must be positive",
-        filename, static_cast<double>(props.muRef)
+        filename, static_cast<double>(props.referenceViscosity)
     );
 
     PetscCheck(props.dim == 2 || props.dim == 3, comm,
                PETSC_ERR_ARG_WRONG, "dim must be 2 or 3");
-    PetscCheck(props.R > 0 && props.nDOF >= props.dim, comm,
-               PETSC_ERR_ARG_WRONG, "invalid gas model");
+    PetscCheck(props.R > 0 && props.nDOF >= 3 && props.nDOF <= 5, comm,
+               PETSC_ERR_ARG_WRONG,
+               "invalid gas model: nDOF must be in [3,5] (total degrees of "
+               "freedom; 3 monatomic, 5 diatomic)");
+    PetscCheck(props.gammaOverride == 0.0 || props.gammaOverride > 1.0, comm,
+               PETSC_ERR_ARG_WRONG,
+               "invalid gas model: gamma override must be > 1 (or omit it)");
     PetscCheck(props.writeEverySteps >= 0, comm, PETSC_ERR_ARG_WRONG,
                "writeEverySteps must be non-negative");
+    PetscCheck(props.maxMigrationRounds >= 0, comm, PETSC_ERR_ARG_WRONG,
+               "maxMigrationRounds must be non-negative (0 = auto)");
     PetscCheck(props.endTime > 0, comm, PETSC_ERR_ARG_WRONG,
                "endTime must be positive");
     PetscCheck(props.maxCo > 0, comm, PETSC_ERR_ARG_WRONG,
                "maxCo must be positive");
+    PetscCheck(props.debugLevel >= 1 && props.debugLevel <= 2, comm,
+               PETSC_ERR_ARG_WRONG,
+               "debug.level must be 1 (diagnostics) or 2 (detailed)");
 
-    debugLevel() = static_cast<int>(props.debug);
+    debugLevel() = props.debug ? static_cast<int>(props.debugLevel) : 0;
 
-    PetscCall(printProperties(props));
+    PetscCall(props.validate());
+    PetscCall(printProperties(props, filename));
     return PETSC_SUCCESS;
 }
 
@@ -875,103 +1107,117 @@ Real Props::meanFreePath(const Real rho) const
     if (!(rho > 0)) return Real(0);
 
     const Real lamVss = 0.5*(alpha + 1.0);
-    if (dRef > 0)
+    if (referenceDiameter > 0)
     {
-        return lamVss*kBoltzmann
-             /(std::sqrt(2.0)*rho*R*kPi*dRef*dRef);
+        return lamVss*BoltzmannConstant
+             /(std::sqrt(2.0)*rho*R*Pi*referenceDiameter*referenceDiameter);
     }
     const Real Cw =
-        15.0*std::sqrt(kPi)
+        15.0*std::sqrt(Pi)
        /(2.0*(5.0 - 2.0*omega)*(7.0 - 2.0*omega));
-    return lamVss*muRef/(std::sqrt(2.0)*Cw*rho*std::sqrt(R*Tref));
+    return lamVss*referenceViscosity/(std::sqrt(2.0)*Cw*rho*std::sqrt(R*referenceTemperature));
 }
 
-PetscErrorCode printProperties(const Props& props)
+PetscErrorCode printProperties(const Props& props, const char* configFile)
 {
-    if (props.dRef > 0)
+    const std::string cfgName = (configFile && *configFile)
+        ? configFile : "input.conf";
+    std::filesystem::path casePath = std::filesystem::path(cfgName).parent_path();
+    if (casePath.empty())
     {
-        LOG
-        (
-            0,
-            "[properties] gas m0=%.9e kg -> R=%.6f J/(kg K) nDOF=%d omega=%g "
-            "alpha=%g d_ref=%.6e m Tref=%g -> muRef=%.6e",
-            static_cast<double>(props.moleculeMass),
-            static_cast<double>(props.R), static_cast<int>(props.nDOF),
-            static_cast<double>(props.omega), static_cast<double>(props.alpha),
-            static_cast<double>(props.dRef),
-            static_cast<double>(props.Tref), static_cast<double>(props.muRef)
-        );
+        casePath = std::filesystem::current_path();
+    }
+    std::string caseName = casePath.filename().string();
+    if (caseName.empty()) caseName = "case";
+
+    RAW("================================================================");
+    RAW("  ##    ##            ##  ##                  ##    ##  ########");
+    RAW("  ##    ##  ######        ##         ######   ##    ##  ##    ##");
+    RAW("  ##    ##  ##    ##  ##  ##        ##    ##  ##    ##  ##    ##");
+    RAW("  ##    ##  ##    ##  ##  ##        ##    ##  ## ## ##  ########");
+    RAW("   ######   ##    ##  ##  ########   ######    ##  ##   ##      ");
+    RAW("================================================================");
+    RAW("Case        : %s", caseName.c_str());
+    RAW("Config      : %s", cfgName.c_str());
+    RAW("Mesh        : %s", props.meshFile.c_str());
+    RAW("Output      : %s", props.outputFile.c_str());
+    RAW("Build       : UniLoWP-redesign");
+    RAW("--------------------------------------------------------------------------------");
+
+    RAW("[ GAS ]");
+    RAW("  m0              = %.9e kg", static_cast<double>(props.moleculeMass));
+    RAW("  R               = %.6f J/(kg K)", static_cast<double>(props.R));
+    RAW("  nDOF            = %d", static_cast<int>(props.nDOF));
+    RAW("  omega           = %g", static_cast<double>(props.omega));
+    RAW("  alpha           = %g", static_cast<double>(props.alpha));
+    RAW("  Tref            = %g K", static_cast<double>(props.referenceTemperature));
+    if (props.referenceDiameter > 0)
+    {
+        RAW("  dRef            = %.6e m", static_cast<double>(props.referenceDiameter));
+        RAW("  muRef           = %.6e Pa s", static_cast<double>(props.referenceViscosity));
     }
     else
     {
-        LOG
-        (
-            0,
-            "[properties] gas m0=%.9e kg -> R=%.6f J/(kg K) nDOF=%d omega=%g "
-            "alpha=%g muRef=%.6e (input)",
-            static_cast<double>(props.moleculeMass),
-            static_cast<double>(props.R), static_cast<int>(props.nDOF),
-            static_cast<double>(props.omega), static_cast<double>(props.alpha),
-            static_cast<double>(props.muRef)
-        );
+        RAW("  muRef           = %.6e Pa s (input)",
+            static_cast<double>(props.referenceViscosity));
     }
-    LOG
-    (
-        0, "[properties] collision model=%s Pr=%g reconstruction=vanleer "
-        "(limiter=%s)",
-        props.collisionModel.c_str(), static_cast<double>(props.prandtl),
-        limiterName(props.limiter)
-    );
-    LOG
-    (
-        0, "[properties] wall closure=ghost-cell Eq.(45)-(46) "
-        "(A0 equilibrium + A1 NS/Shakhov + time moment, particle MC reflection)"
-    );
-    LOG
-    (
-        0,
-        "[properties] particles refParcelsPerCell=%d (relative "
-        "statistical error ~%.4g per free-molecular cell), m_mol=%.6e kg "
-        "seed=%d",
-        static_cast<int>(props.refParcelsPerCell),
-        1.0/std::sqrt(static_cast<double>(props.refParcelsPerCell)),
-        static_cast<double>(props.moleculeMass),
-        static_cast<int>(props.seed)
-    );
-    LOG
-    (
-        0, "[properties] time endTime=%g adjustTimeStep=%d deltaT=%g maxCo=%g "
-        "writeEverySteps=%d",
-        static_cast<double>(props.endTime),
-        static_cast<int>(props.adjustTimeStep),
-        static_cast<double>(props.deltaT),
-        static_cast<double>(props.maxCo),
-        static_cast<int>(props.writeEverySteps)
-    );
-    if (!props.restartFile.empty() || props.restartWrite)
+    RAW("  collisionModel  = %s", props.collisionModel.c_str());
+    RAW("  Pr              = %g", static_cast<double>(props.prandtl));
+
+    RAW("");
+    RAW("[ NUMERICS ]");
+    RAW("  reconstruction  = vanleer");
+    RAW("  limiter         = %s", limiterName(props.limiter));
+    RAW("  wallClosure     = ghost-cell Eq.(45)-(46)");
+    RAW("  wallT           = %g K", static_cast<double>(props.wallT));
+    RAW("  wallAccommodation = %g",
+        static_cast<double>(props.wallAccommodation));
+
+    RAW("");
+    RAW("[ PARTICLES ]");
+    RAW("  refParcelsPerCell = %d", static_cast<int>(props.refParcelsPerCell));
+    RAW("  moleculeMass      = %.6e kg",
+        static_cast<double>(props.moleculeMass));
+    RAW("  seed              = %d", static_cast<int>(props.seed));
+
+    RAW("");
+    RAW("[ TIME CONTROL ]");
+    RAW("  endTime          = %.6e s", static_cast<double>(props.endTime));
+    RAW("  adjustTimeStep   = %s", onOffName(props.adjustTimeStep));
+    RAW("  deltaT           = %g s", static_cast<double>(props.deltaT));
+    RAW("  maxCo            = %g", static_cast<double>(props.maxCo));
+    RAW("  writeEverySteps  = %d", static_cast<int>(props.writeEverySteps));
+    RAW("  maxMigrationRounds = %d (%s)",
+        static_cast<int>(props.maxMigrationRounds),
+        props.maxMigrationRounds == 0 ? "auto" : "fixed");
+    if (props.steadyCheck)
     {
-        LOG
-        (
-            0, "[properties] restart file='%s' write=%d",
-            props.restartFile.c_str(), static_cast<int>(props.restartWrite)
-        );
-    }
-    if (props.steadyCheck || props.steadyAverage)
-    {
-        LOG
-        (
-            0, "[properties] steady check=%d tol=%g window=%d minSteps=%d",
-            static_cast<int>(props.steadyCheck),
+        RAW("  steadyCheck      = on (tol=%g, window=%d, minSteps=%d, consecutive=%d)",
             static_cast<double>(props.steadyTol),
             static_cast<int>(props.steadyWindow),
-            static_cast<int>(props.steadyMinSteps)
-        );
+            static_cast<int>(props.steadyMinSteps),
+            static_cast<int>(props.steadyConsecutive));
     }
-    LOG
-    (
-        0, "[properties] mesh.file='%s' output='%s'",
-        props.meshFile.c_str(), props.outputFile.c_str()
-    );
+    else
+    {
+        RAW("  steadyCheck      = off");
+    }
+    if (props.onlineAverage)
+    {
+        RAW("  onlineAverage    = on ([%.6e, %.6e] s)",
+            static_cast<double>(props.averageStartTime),
+            static_cast<double>(props.averageEndTime));
+    }
+    else
+    {
+        RAW("  onlineAverage    = off");
+    }
+    if (!props.restartFile.empty() || props.restartWrite)
+    {
+        RAW("  restart          = file='%s', write=%s",
+            props.restartFile.c_str(), onOffName(props.restartWrite));
+    }
+    RAW("================================================================");
 
     for (const auto& kv : props.gmshPatches)
     {
@@ -1022,8 +1268,8 @@ PetscErrorCode Props::validate() const
     );
     PetscCheck
     (
-        nDOF >= 2 && nDOF <= 5, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONG,
-        "nDOF must be in [2,5]"
+        nDOF >= 3 && nDOF <= 5, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONG,
+        "nDOF must be in [3,5] (total degrees of freedom)"
     );
     PetscCheck
     (

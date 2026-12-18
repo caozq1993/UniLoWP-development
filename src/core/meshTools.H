@@ -12,13 +12,13 @@
 namespace wpd
 {
 
-struct Prim
+struct PrimitiveState
 {
     Real rho;
     Vec3 U;
     Real T;
 
-    Prim() : rho(0), U(0, 0, 0), T(0) {}
+    PrimitiveState() : rho(0), U(0, 0, 0), T(0) {}
 };
 
 
@@ -92,9 +92,18 @@ inline Real& identityQuantum()
     return q;
 }
 
+//- SplitMix64 finalizer used to spread stream/parcel hashes over all 64 bits.
+inline std::uint64_t mix64(std::uint64_t z)
+{
+    z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27))*0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
 //- Global cell identity from the centroid (mesh-independent, so a domain
-//- decomposition does not change the RNG stream).
-inline PetscInt cellIdentity(const Vec3& centroid)
+//- decomposition does not change the RNG stream).  Full 64-bit output avoids
+//- stream-key collisions on large meshes.
+inline std::uint64_t cellIdentity(const Vec3& centroid)
 {
     const Real qm = identityQuantum();
     std::uint64_t hashValue = 1469598103934665603ull;
@@ -112,38 +121,12 @@ inline PetscInt cellIdentity(const Vec3& centroid)
             static_cast<std::uint32_t>(
                 static_cast<std::uint64_t>(q) >> 32)));
     }
-    return static_cast<PetscInt>(
-        static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
+    return mix64(hashValue);
 }
 
-inline PetscInt faceIdentity(const Vec3& centroid)
-{
-    const Real qm = identityQuantum();
-    std::uint64_t hashValue = 1469598103934665603ull;
-    for (int d = 0; d < 3; ++d)
-    {
-        const Real c = (d == 0) ? centroid.x
-                     : ((d == 1) ? centroid.y : centroid.z);
-        const std::int64_t q = static_cast<std::int64_t>
-        (
-            std::llround(static_cast<double>(c)/static_cast<double>(qm))
-        );
-        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
-            static_cast<std::uint32_t>(static_cast<std::uint64_t>(q))));
-        hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
-            static_cast<std::uint32_t>(
-                static_cast<std::uint64_t>(q) >> 32)));
-    }
-    return static_cast<PetscInt>(
-        static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
-}
-
-//- Full-width face identity.  The 32-bit faceIdentity() is fine for a
-//- per-face lookup in one rank, but a rank-boundary exchange compares ids
-//- across ranks, where a collision would route a parcel to a wrong face, so
-//- the exchange uses all 64 bits.
+//- Full-width face identity.  Used both for rank-boundary exchanges and for
+//- per-face RNG streams / parcel keys, so collisions cannot route a parcel to
+//- a wrong face or correlate independent streams.
 inline std::uint64_t faceIdentity64(const Vec3& centroid)
 {
     const Real qm = identityQuantum();
@@ -182,44 +165,47 @@ inline std::uint64_t stepStreamSeed
     return z ^ (z >> 31);
 }
 
-inline PetscInt cellStreamSeed
+//- Per-cell / per-face stream seed.  Both arguments and the result are 64-bit
+//- so independent streams do not collide when the mesh or parcel count grows.
+inline std::uint64_t cellStreamSeed
 (
     const std::uint64_t baseSeed,
-    const PetscInt      identity
+    const std::uint64_t identity
 )
 {
-    std::uint64_t hashValue = hashMix
-    (
-        0x9e3779b97f4a7c15ull,
-        static_cast<std::uint64_t>(static_cast<std::uint32_t>(identity))
-    );
-    //- Both halves of the base seed take part, otherwise two streams whose
-    //- bases differ by a multiple of 2^32 are the same stream.
-    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
-        static_cast<std::uint32_t>(baseSeed)));
-    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
-        static_cast<std::uint32_t>(baseSeed >> 32)));
-    hashValue ^= hashValue >> 33;
-    return static_cast<PetscInt>(
-        static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
+    std::uint64_t hashValue = hashMix(0x9e3779b97f4a7c15ull, identity);
+    hashValue = hashMix(hashValue, baseSeed);
+    return mix64(hashValue);
 }
 
-inline PetscInt parcelKey(const PetscInt cellId, const PetscInt step, const PetscInt j)
+//- Full-width parcel stream key from a cell/face identity, step and index.
+inline std::uint64_t parcelKey
+(
+    const std::uint64_t base,
+    const PetscInt      step,
+    const PetscInt      j
+)
 {
-    std::uint64_t hashValue = hashMix
-    (
-        0x9e3779b97f4a7c15ull,
-        static_cast<std::uint64_t>(static_cast<std::uint32_t>(cellId))
-    );
+    std::uint64_t hashValue = hashMix(0x9e3779b97f4a7c15ull, base);
     hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(step)));
     hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(j)));
-    hashValue ^= hashValue >> 33;
-    return static_cast<PetscInt>(
-        static_cast<std::int32_t>(
-            static_cast<std::uint32_t>(hashValue ^ (hashValue >> 32))));
+    return mix64(hashValue);
+}
+
+//- Child key for a split parcel: hash the parent key and child index instead
+//- of adding a stride, which can collide across parents modulo the stride.
+inline std::uint64_t splitParcelKey
+(
+    const std::uint64_t parentKey,
+    const PetscInt      q
+)
+{
+    std::uint64_t hashValue = hashMix(0x9e3779b97f4a7c15ull, parentKey);
+    hashValue = hashMix(hashValue, static_cast<std::uint64_t>(
+        static_cast<std::uint32_t>(q)));
+    return mix64(hashValue);
 }
 
 }

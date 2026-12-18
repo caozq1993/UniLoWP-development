@@ -56,34 +56,45 @@ FaceWeights KineticHorizon::internalFace
 (
     const Real TL,
     const Real TR,
-    const Real nuL,
-    const Real nuR
+    const Real dL,
+    const Real dR,
+    const Real nuFace
 )
 {
     FaceWeights w;
-    //- nu_ij = 2 nuL nuR/(nuL+nuR), the harmonic mean; its reciprocal is the
-    //- arithmetic mean of tau, i.e. the paper's tau_ij = (tau_L+tau_R)/2.
-    w.nuFace = (nuL + nuR > VSMALL_)
-        ? 2.0*nuL*nuR/(nuL + nuR) : Real(0);
-    //- Eq.(17): eta_ij = T_ij/tau_ij with T_ij the mean horizon time.
-    w.etaFace = 0.5*(TL + TR)*w.nuFace;
+    //- WPD-II face closure: distance-weighted average of the cell horizons
+    //- and relaxation time of the face state (nuFace = p_face/mu(T_face)).
+    const Real denom = dL + dR;
+    const Real Tface = (denom > VSMALL_)
+        ? (dR*TL + dL*TR)/denom : 0.5*(TL + TR);
+    w.nuFace  = std::max(nuFace, Real(0));
+    w.etaFace = Tface*w.nuFace;
     horizonWeights(w.etaFace, w.A0Face, w.A1Face);
+    w.tauFace = (w.nuFace > SMALL_) ? 1.0/w.nuFace : Real(0);
+    return w;
+}
+
+FaceWeights KineticHorizon::singleSidedFace
+(
+    const Real cellEtaLive,
+    const Real nuLive
+)
+{
+    FaceWeights w;
+    w.etaFace = cellEtaLive;
+    horizonWeights(w.etaFace, w.A0Face, w.A1Face);
+    w.nuFace  = std::max(nuLive, Real(0));
     w.tauFace = (w.nuFace > SMALL_) ? 1.0/w.nuFace : Real(0);
     return w;
 }
 
 FaceWeights KineticHorizon::wallFace
 (
-    const Real etaCellOwner,
+    const Real cellEtaOwner,
     const Real nuOwner
 )
 {
-    FaceWeights w;
-    w.etaFace = etaCellOwner;
-    horizonWeights(w.etaFace, w.A0Face, w.A1Face);
-    w.nuFace  = nuOwner;
-    w.tauFace = (nuOwner > SMALL_) ? 1.0/nuOwner : Real(0);
-    return w;
+    return singleSidedFace(cellEtaOwner, nuOwner);
 }
 
 }

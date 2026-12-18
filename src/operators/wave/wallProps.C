@@ -4,9 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
 
 namespace wpd
 {
@@ -37,12 +34,12 @@ void WallProps::evaluate
 void WallProps::accumulate(Data& a, const Data& d, Real w)
 {
     //- Geometry is a property of the face, not a time average.
-    a.theta  = d.theta;
+    a.polarAngle  = d.polarAngle;
     a.area   = d.area;
-    a.centre = d.centre;
+    a.center = d.center;
     a.normal = d.normal;
-    a.hNorm  = d.hNorm;
-    a.aspect = d.aspect;
+    a.normalHeight  = d.normalHeight;
+    a.aspectRatio = d.aspectRatio;
 
     a.p     += w*d.p;        a.pWave     += w*d.pWave;
     a.pPart += w*d.pPart;
@@ -54,8 +51,8 @@ void WallProps::accumulate(Data& a, const Data& d, Real w)
     a.Tghost += w*d.Tghost;  a.rhoGhost  += w*d.rhoGhost;
     a.Ughost += w*d.Ughost;
     a.eta    += w*d.eta;     a.a0        += w*d.a0;
-    a.lambdaWall  += w*d.lambdaWall;
-    a.rOverLambda += w*d.rOverLambda;
+    a.wallMeanFreePath  += w*d.wallMeanFreePath;
+    a.radiusOverMeanFreePath += w*d.radiusOverMeanFreePath;
 }
 
 void WallProps::mean(Data& out, const Data& a, Real wAcc)
@@ -71,9 +68,11 @@ void WallProps::mean(Data& out, const Data& a, Real wAcc)
     out.Tghost  = a.Tghost*inv;   out.rhoGhost  = a.rhoGhost*inv;
     out.Ughost  = a.Ughost*inv;
     out.eta     = a.eta*inv;      out.a0       = a.a0*inv;
-    out.hNorm   = a.hNorm;        out.aspect   = a.aspect;
-    out.lambdaWall  = a.lambdaWall*inv;
-    out.rOverLambda = a.rOverLambda*inv;
+    out.normalHeight   = a.normalHeight;        out.aspectRatio   = a.aspectRatio;
+    out.wallMeanFreePath  = a.wallMeanFreePath*inv;
+    out.radiusOverMeanFreePath = a.radiusOverMeanFreePath*inv;
+    out.center = a.center;  out.normal = a.normal;
+    out.polarAngle = a.polarAngle;    out.area = a.area;
 }
 
 PetscErrorCode WallProps::checkAdmission
@@ -93,12 +92,12 @@ PetscErrorCode WallProps::checkAdmission
     Real worstAspect = 0, loRatio = 1.0e300, hiRatio = 0;
     for (const Data& d : diag)
     {
-        worstAspect = std::max(worstAspect, d.aspect);
-        if (d.aspect > 2.0) ++nBad;
-        if (d.rOverLambda > 0)
+        worstAspect = std::max(worstAspect, d.aspectRatio);
+        if (d.aspectRatio > 2.0) ++nBad;
+        if (d.radiusOverMeanFreePath > 0)
         {
-            loRatio = std::min(loRatio, d.rOverLambda);
-            hiRatio = std::max(hiRatio, d.rOverLambda);
+            loRatio = std::min(loRatio, d.radiusOverMeanFreePath);
+            hiRatio = std::max(hiRatio, d.radiusOverMeanFreePath);
         }
     }
 
@@ -147,129 +146,6 @@ PetscErrorCode WallProps::checkAdmission
         static_cast<double>(loAll), static_cast<double>(ratio[1])
     );
     PetscFunctionReturn(PETSC_SUCCESS);
-}
-
-PetscErrorCode WallProps::write
-(
-    MPI_Comm                 comm,
-    PetscInt                 rank,
-    const std::vector<Data>& diag,
-    const std::string&       filename
-)
-{
-    namespace fs = std::filesystem;
-
-    //- 26 columns: geometry, total p/tau/q (the wave/particle channel split
-    //- is kept in Data for internal diagnosis but no longer written), the
-    //- wall state (Tw, ghost rho/T/U with U the slip velocity), admission
-    //- metrics (eta, a0, h_n, aspect, lambda_w, r/lambda_w).
-    constexpr PetscInt nCols = 26;
-    std::vector<double> local;
-    local.reserve(static_cast<std::size_t>(diag.size()*nCols));
-    for (const Data& d : diag)
-    {
-        local.push_back(d.centre.x);
-        local.push_back(d.centre.y);
-        local.push_back(d.centre.z);
-        local.push_back(d.normal.x);
-        local.push_back(d.normal.y);
-        local.push_back(d.normal.z);
-        local.push_back(d.theta);
-        local.push_back(d.area);
-        local.push_back(d.p);
-        local.push_back(d.tau.x);
-        local.push_back(d.tau.y);
-        local.push_back(d.tau.z);
-        local.push_back(mag(d.tau));
-        local.push_back(d.q);
-        local.push_back(d.Tw);
-        local.push_back(d.Tghost);
-        local.push_back(d.rhoGhost);
-        local.push_back(d.Ughost.x);
-        local.push_back(d.Ughost.y);
-        local.push_back(d.Ughost.z);
-        local.push_back(d.eta);
-        local.push_back(d.a0);
-        local.push_back(d.hNorm);
-        local.push_back(d.aspect);
-        local.push_back(d.lambdaWall);
-        local.push_back(d.rOverLambda);
-    }
-
-    const int nLocal = static_cast<int>(local.size());
-    std::vector<int> counts(PetscGlobalSize, 0);
-    PetscCallMPI(MPI_Gather
-    (
-        &nLocal, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, comm
-    ));
-    std::vector<int> displs(PetscGlobalSize, 0);
-    int total = 0;
-    for (int r = 0; r < static_cast<int>(PetscGlobalSize); ++r)
-    {
-        displs[r] = total;
-        total += counts[r];
-    }
-
-    std::vector<double> all;
-    if (rank == 0) all.resize(static_cast<std::size_t>(total));
-    PetscCallMPI(MPI_Gatherv
-    (
-        local.data(), nLocal, MPI_DOUBLE,
-        all.data(), counts.data(), displs.data(), MPI_DOUBLE, 0, comm
-    ));
-
-    if (total == 0)
-    {
-        LOG(2, "[io] no wall faces, wall diagnostics skipped");
-        return PETSC_SUCCESS;
-    }
-    if (rank != 0) return PETSC_SUCCESS;
-
-    const PetscInt nRows = total/nCols;
-    std::vector<PetscInt> order(static_cast<std::size_t>(nRows));
-    for (PetscInt i = 0; i < nRows; ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](PetscInt a, PetscInt b)
-    {
-        if (all[nCols*a] != all[nCols*b]) return all[nCols*a] < all[nCols*b];
-        if (all[nCols*a + 1] != all[nCols*b + 1])
-            return all[nCols*a + 1] < all[nCols*b + 1];
-        return all[nCols*a + 2] < all[nCols*b + 2];
-    });
-
-    //- Admission check of the wall-adjacent cells (logged once per run).
-    PetscCall(checkAdmission(comm, rank, diag));
-
-    const fs::path path(filename);
-    if (path.has_parent_path())
-    {
-        std::error_code ec;
-        fs::create_directories(path.parent_path(), ec);
-        PetscCheck(!ec, comm, PETSC_ERR_FILE_OPEN,
-                   "cannot create wall output directory");
-    }
-
-    std::ofstream out(filename);
-    PetscCheck
-    (
-        out.good(), comm, PETSC_ERR_FILE_OPEN,
-        "cannot open wall output file '%s'", filename.c_str()
-    );
-    out << "x,y,z,nx,ny,nz,theta_deg,area,"
-           "p_w,tau_x,tau_y,tau_z,tau,"
-           "q_w,Tw,Tghost,rhoGhost,uGx,uGy,uGz,eta,a0,"
-           "h_n,aspect,lambda_w,r_over_lambda\n";
-    out << std::setprecision(17);
-    for (const PetscInt i : order)
-    {
-        for (PetscInt k = 0; k < nCols; ++k)
-        {
-            out << all[nCols*i + k];
-            out << ((k == nCols - 1) ? '\n' : ',');
-        }
-    }
-    LOG(2, "[io] wrote '%s' (%d wall faces)", filename.c_str(),
-        static_cast<int>(nRows));
-    return PETSC_SUCCESS;
 }
 
 } // namespace wpd

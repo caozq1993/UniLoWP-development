@@ -16,9 +16,9 @@ class WallProps
 public:
     struct Data
     {
-        Vec3     centre{0, 0, 0};
+        Vec3     center{0, 0, 0};
         Vec3     normal{0, 0, 0};
-        Real     theta = 0;        // polar angle of the face centre [deg]
+        Real     polarAngle = 0;        // polar angle of the face center [deg]
         Real     area = 0;
         Real     p = 0, pWave = 0, pPart = 0;
         Vec3     tau{0, 0, 0}, tauWave{0, 0, 0}, tauPart{0, 0, 0};
@@ -29,11 +29,11 @@ public:
         Real     eta = 0, a0 = 0;
         //- Admission metrics of the wall-adjacent cell.  The wall closure is
         //- only valid when the cell is quasi-isotropic and its hydraulic
-        //- radius is comparable to the local mean free path; `hNorm` is the
-        //- cell height over the wall face, `aspect` the tangential/normal
-        //- ratio, and `rOverLambda` = (V/sum A_f)/lambda_w.
-        Real     hNorm = 0, aspect = 0;
-        Real     lambdaWall = 0, rOverLambda = 0;
+        //- radius is comparable to the local mean free path; `normalHeight` is the
+        //- cell height over the wall face, `aspectRatio` the tangential/normal
+        //- ratio, and `radiusOverMeanFreePath` = (V/sum A_f)/lambda_w.
+        Real     normalHeight = 0, aspectRatio = 0;
+        Real     wallMeanFreePath = 0, radiusOverMeanFreePath = 0;
     };
 
     static void evaluate
@@ -58,16 +58,8 @@ public:
         const std::vector<Data>& diag
     );
 
-    //- out = weighted mean of a; geometry is taken from `out` as already set.
+    //- out = weighted mean of a, including geometry.
     static void mean(Data& out, const Data& a, Real wAcc);
-
-    static PetscErrorCode write
-    (
-        MPI_Comm               comm,
-        PetscInt               rank,
-        const std::vector<Data>& diag,
-        const std::string&     filename
-    );
 };
 
 } // namespace wpd

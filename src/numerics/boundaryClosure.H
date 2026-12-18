@@ -19,7 +19,7 @@ enum class InfluxLaw
 {
     none,              //- no injection
     halfMaxwellAtRest, //- U = 0: N = rho*sigma/sqrt(2*pi)
-    oneWayDrifting     //- N = rho*[sigma*phi(a) - Un*Phi(-a)]
+    oneWayDrifting     //- N = rho*[sigma*phi(a) - normalVelocity*Phi(-a)]
 };
 
 inline const char* influxLawName(const InfluxLaw law)
@@ -38,72 +38,71 @@ enum class ParticleAction
 {
     escape,    //- leaves the domain (outlet, vacuum, inlet, reservoir)
     specular,  //- elastic mirror reflection (symmetry, wedge, slipWall)
-    diffuse,   //- thermalised wall collision (isothermalWall, adiabaticWall)
+    diffuse,   //- thermalised wall collision (isothermalWall)
     periodic   //- re-enter at the opposite face of the same cell, same velocity
 };
 
 //- Everything a ghost state may depend on, channel (1).
 struct GhostIn
 {
-    const MeshPatch* mp = nullptr;
-    Real  rg = 0;                 //- interior density at the face
-    Vec3  Ug{0, 0, 0};            //- interior velocity, GLOBAL frame
-    Real  Tg = 0;                 //- interior temperature
+    const MeshPatch* patch = nullptr;
+    Real  interiorDensity = 0;                 //- interior density at the face
+    Vec3  interiorVelocity{0, 0, 0};            //- interior velocity, GLOBAL frame
+    Real  interiorTemperature = 0;                 //- interior temperature
     Vec3  n{0, 0, 0};             //- cell-outward face normal
     Vec3  e[3];                   //- face frame, e[0] = n
-    PetscInt nd = 2;
+    PetscInt dimension = 2;
     PetscInt nDOF = 3;
-    Real  Rgas = 1;
+    Real  dof = 3.0;
+    Real  gasConstant = 1;
     Real  wallT = 1;
-    Real  wallAcc = 1;
+    Real  wallAccommodation = 1;
 };
 
 struct GhostOut
 {
-    Cons state;
+    ConservedState state;
     bool isWall = false;
-    Real solvedTw = -1;   //- wall temperature solved by the adiabatic-wall
-                          //- closure (was the mutable mesh-patch field)
 };
 
 class BoundaryCondition
 {
 public:
     BoundaryCondition() = default;
-    explicit BoundaryCondition(const MeshPatch& mp);
+    explicit BoundaryCondition(const MeshPatch& patch);
 
     PatchKind kind() const { return kind_; }
     const std::string& name() const { return name_; }
-    InfluxLaw law() const { return law_; }
-    ParticleAction particleAction() const { return action_; }
+    InfluxLaw influxLaw() const { return influxLaw_; }
+    ParticleAction particleAction() const { return particleAction_; }
     //- Per-patch wall temperature; < 0 = the global wallT applies.
     Real wallT() const { return wallT_; }
 
     //- Channel (1): analytic ghost state.
-    void ghost(const GhostIn& in, GhostOut& out) const;
+    void computeGhostState(const GhostIn& in, GhostOut& out) const;
 
     struct Inflow
     {
         Real rho = 0;
         Real T = 0;
         //- SIGNED outward normal velocity (U.n), negative on inflow.
-        Real Un = 0;
+        Real normalVelocity = 0;
     };
-    Inflow inflow(const Vec3& n) const;
+    Inflow computeInflowState(const Vec3& n) const;
 
     //- Channel (3): one-way mass flux and the matching normal-velocity
     //- sample, so metering and sampling use the same law.
     Real influxMass
     (
-        const Real rho, const Real Un, const Real sig, const Real freeShare
+        const Real rho, const Real normalVelocity, const Real thermalSpeed, const Real freeShare
     ) const;
-    Real sampleNormal(const Real Un, const Real sig, Rng& rng) const;
+    Real sampleNormal(const Real normalVelocity, const Real thermalSpeed, Rng& rng) const;
 
 private:
     PatchKind   kind_   = PatchKind::undefined;
     std::string name_;
-    InfluxLaw   law_    = InfluxLaw::none;
-    ParticleAction action_ = ParticleAction::escape;
+    InfluxLaw   influxLaw_    = InfluxLaw::none;
+    ParticleAction particleAction_ = ParticleAction::escape;
 
     //- Reservoir / inlet state: the static state of the gas.
     Real rho_ = 0, T_ = 0;
@@ -113,19 +112,19 @@ private:
 };
 
 //- The whole boundary set, indexed like MeshPatch.
-class BcSet
+class BoundaryConditionSet
 {
 public:
-    PetscErrorCode initialize(const std::vector<MeshPatch>& mp);
+    PetscErrorCode initialize(const std::vector<MeshPatch>& patch);
 
     const BoundaryCondition& operator[](const PetscInt p) const
     {
-        return bc_[p];
+        return conditions_[p];
     }
-    BoundaryCondition& operator[](const PetscInt p) { return bc_[p]; }
+    BoundaryCondition& operator[](const PetscInt p) { return conditions_[p]; }
 
 private:
-    std::vector<BoundaryCondition> bc_;
+    std::vector<BoundaryCondition> conditions_;
 };
 
 }

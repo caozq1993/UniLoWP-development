@@ -15,8 +15,8 @@ struct RunDiagnostics
     //- Vacuum/positivity projection ledger of the Eq.(51) update.
     PetscInt vacuumProjections  = 0;
     PetscInt positivityFallbacks = 0;
-    Real     vacLedgerMass      = 0;
-    Real     vacLedgerEnergy    = 0;
+    Real     vacuumLedgerMass      = 0;
+    Real     vacuumLedgerEnergy    = 0;
 
     //- Extrema of the last step (progress row).
     Real lastDrho   = 0;
@@ -25,39 +25,39 @@ struct RunDiagnostics
     Real lastMinRho = 0;
 
     //- Cumulative wave-limiter activity (B3/B4).
-    PetscInt thetaCells  = 0;
-    PetscInt thetaFaces  = 0;
-    PetscInt backtracks  = 0;
-    PetscInt posCells    = 0;
-    PetscInt posFaces    = 0;
-    PetscInt ifFallbacks = 0;
-    PetscInt baseBad     = 0;
+    PetscInt thetaLimitedCells  = 0;
+    PetscInt thetaLimitedFaces  = 0;
+    PetscInt backtrackedCells  = 0;
+    PetscInt positivityLimitedCells    = 0;
+    PetscInt positivityLimitedFaces    = 0;
+    PetscInt interfaceFallbacks = 0;
+    PetscInt invalidBaseCells     = 0;
 
     //- Particle counters of the last step (progress row).
     ParticleStepDiagnostics lastParticle;
 
-    void accumulate(const StepResult& res)
+    void accumulate(const StepResult& result)
     {
-        const UpdateStepDiagnostics& u = res.diag.update;
+        const UpdateStepDiagnostics& u = result.diag.update;
         lastDrho  = u.maxDrho;
         lastDrhoU = u.maxDrhoU;
         lastDrhoE = u.maxDrhoE;
         lastMinRho = u.minRho;
-        vacuumProjections   += u.vacStep;
-        positivityFallbacks += u.posFallback;
-        vacLedgerMass   += res.vacLedgerMass;
-        vacLedgerEnergy += res.vacLedgerEnergy;
+        vacuumProjections   += u.vacuumProjectedCells;
+        positivityFallbacks += u.positivityFallback;
+        vacuumLedgerMass   += result.vacuumLedgerMass;
+        vacuumLedgerEnergy += result.vacuumLedgerEnergy;
 
-        const WaveStepDiagnostics& w = res.diag.wave;
-        thetaCells  += w.thetaCells;
-        thetaFaces  += w.thetaFaces;
-        backtracks  += w.backtrack;
-        posCells    += w.posCells;
-        posFaces    += w.posFaces;
-        ifFallbacks += w.ifFallback;
-        baseBad     += w.baseBad;
+        const WaveStepDiagnostics& w = result.diag.wave;
+        thetaLimitedCells  += w.thetaLimitedCells;
+        thetaLimitedFaces  += w.thetaLimitedFaces;
+        backtrackedCells  += w.backtrackedCells;
+        positivityLimitedCells    += w.positivityLimitedCells;
+        positivityLimitedFaces    += w.positivityLimitedFaces;
+        interfaceFallbacks += w.interfaceFallbacks;
+        invalidBaseCells     += w.invalidBaseCells;
 
-        lastParticle = res.diag.particle;
+        lastParticle = result.diag.particle;
     }
 };
 

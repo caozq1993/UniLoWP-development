@@ -13,30 +13,28 @@
 namespace wpd
 {
 
-//- Time-step choice.  Only selects dt from the already-built KineticFrame;
-//- the derived-quantity construction lives in Kinetics::build.  This splits
-//- the two responsibilities the old Solver::computeDeltaT fused together
-//- (selection + context building through the valid()/invalidate() cache).
+//- Selects dt from an already-built KineticFrame; context construction is
+//- handled by Kinetics::build.
 class TimeControl
 {
 public:
 
     //- CFL step from the macroscopic state (Eq.50), or the fixed deltaT.
-    PetscErrorCode select
+    PetscErrorCode selectTimeStep
     (
-        const KineticFrame& kf,
-        const RunState&     st,
+        const KineticFrame& kineticFrame,
+        const RunState&     state,
         const Mesh&         mesh,
         const Props&        props,
         const GasModel&     gas,
-        const Envelope&     env,
+        const Envelope&     envelope,
         Real&               dt
     );
 
 private:
 
     //- dt at which the CFL limiter was last reported (level 1 log).
-    Real lastCflLogDt = 0;
+    Real lastCflLogTimeStep = 0;
 };
 
 }

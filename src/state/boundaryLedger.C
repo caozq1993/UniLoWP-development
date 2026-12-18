@@ -22,9 +22,9 @@ void BoundaryLedger::reset()
     for (PetscInt k = 0; k < nKinds; ++k)
     {
         waveOut[k] = 0;
-        partOut[k] = 0;
+        particleOut[k] = 0;
         waveEnergyOut[k] = 0;
-        partEnergyOut[k] = 0;
+        particleEnergyOut[k] = 0;
     }
 }
 
@@ -37,7 +37,7 @@ void BoundaryLedger::addWave(const PatchKind kind, const Real mass)
 void BoundaryLedger::addParticle(const PatchKind kind, const Real mass)
 {
     const PetscInt k = slotOf(kind);
-    if (k >= 0) partOut[k] += mass;
+    if (k >= 0) particleOut[k] += mass;
 }
 
 void BoundaryLedger::addWaveEnergy(const PatchKind kind, const Real energy)
@@ -53,7 +53,7 @@ void BoundaryLedger::addParticleEnergy
 )
 {
     const PetscInt k = slotOf(kind);
-    if (k >= 0) partEnergyOut[k] += energy;
+    if (k >= 0) particleEnergyOut[k] += energy;
 }
 
 Real BoundaryLedger::waveTotal() const
@@ -66,7 +66,7 @@ Real BoundaryLedger::waveTotal() const
 Real BoundaryLedger::particleTotal() const
 {
     Real s = 0;
-    for (PetscInt k = 0; k < nKinds; ++k) s += partOut[k];
+    for (PetscInt k = 0; k < nKinds; ++k) s += particleOut[k];
     return s;
 }
 
@@ -80,7 +80,7 @@ Real BoundaryLedger::waveEnergyTotal() const
 Real BoundaryLedger::particleEnergyTotal() const
 {
     Real s = 0;
-    for (PetscInt k = 0; k < nKinds; ++k) s += partEnergyOut[k];
+    for (PetscInt k = 0; k < nKinds; ++k) s += particleEnergyOut[k];
     return s;
 }
 
@@ -92,7 +92,7 @@ PetscErrorCode BoundaryLedger::report(const MPI_Comm comm) const
     for (PetscInt k = 0; k < nKinds; ++k)
     {
         v[k]          = waveOut[k];
-        v[nKinds + k] = partOut[k];
+        v[nKinds + k] = particleOut[k];
     }
     PetscCallMPI(MPI_Allreduce
     (
@@ -109,7 +109,7 @@ PetscErrorCode BoundaryLedger::report(const MPI_Comm comm) const
         {
             LOG
             (
-                2, "[bc-mass] kind=%-14s waveOut=%.6e partOut=%.6e "
+                2, "[bc-mass] kind=%-14s waveOut=%.6e particleOut=%.6e "
                 "netOut=%.6e",
                 patchKindName(static_cast<PatchKind>(k)),
                 static_cast<double>(w), static_cast<double>(p),
@@ -119,7 +119,7 @@ PetscErrorCode BoundaryLedger::report(const MPI_Comm comm) const
     }
     LOG
     (
-        2, "[bc-mass] total waveOut=%.6e partOut=%.6e netOut=%.6e",
+        2, "[bc-mass] total waveOut=%.6e particleOut=%.6e netOut=%.6e",
         static_cast<double>(tw), static_cast<double>(tp),
         static_cast<double>(tw + tp)
     );

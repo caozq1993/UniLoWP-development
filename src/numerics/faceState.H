@@ -11,24 +11,24 @@ namespace wpd
 
 inline void fillTangentialGrad
 (
-    FaceGrad&          fgrad,
-    const FaceTanGrad& tg,
+    FaceGradient&          faceGradient,
+    const FaceTangentialGradient& tangentialGrad,
     const Vec3         e[3],
     const PetscInt     nd
 )
 {
     for (PetscInt d = 1; d < nd; ++d)
     {
-        fgrad.drho[d] = tg.rho & e[d];
-        fgrad.dT[d]   = tg.T   & e[d];
+        faceGradient.drho[d] = tangentialGrad.rho & e[d];
+        faceGradient.dT[d]   = tangentialGrad.T   & e[d];
     }
 
     Real dub[3][3] = {};
     for (PetscInt d = 1; d < nd; ++d)
     {
-        dub[d][0] = tg.u0 & e[d];
-        dub[d][1] = tg.u1 & e[d];
-        dub[d][2] = tg.u2 & e[d];
+        dub[d][0] = tangentialGrad.u0 & e[d];
+        dub[d][1] = tangentialGrad.u1 & e[d];
+        dub[d][2] = tangentialGrad.u2 & e[d];
     }
     for (PetscInt a = 0; a < nd; ++a)
     {
@@ -36,7 +36,7 @@ inline void fillTangentialGrad
         {
             Real dv = 0;
             for (PetscInt b = 0; b < nd; ++b) dv += dub[d][b]*e[a][b];
-            fgrad.du[a][d] = dv;
+            faceGradient.du[a][d] = dv;
         }
     }
 }
@@ -47,7 +47,7 @@ inline void fillTangentialGrad
 //-
 //- The two-point part already uses the over-relaxed coefficient
 //- A/(d.n), but that coefficient alone reproduces a linear field only when
-//- the centre line d is normal to the face.  On a skew face the remainder
+//- the center line d is normal to the face.  On a skew face the remainder
 //-
 //-     k_f = S_f - A d/(d.n) = -A tan(theta) t
 //-
@@ -62,7 +62,7 @@ inline void fillTangentialGrad
 //- fillTangentialGrad(), because the correction needs the tangential parts.
 inline void applySkewCorrection
 (
-    FaceGrad&      g,
+    FaceGradient&      g,
     const Vec3&    d,
     const Vec3     e[3],
     const PetscInt nd

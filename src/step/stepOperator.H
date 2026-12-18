@@ -21,20 +21,11 @@
 namespace wpd
 {
 
-//- The ONLY place in the code base that describes the sequence of one
-//- UniLoWP step.  The order is fixed by the data dependencies of the
-//- wave-particle decomposition and is not a configurable pipeline:
-//-
-//-   1. particle pass   : Eq.(73)-(75) transport of the parcels, source
-//-                        sampling, survival; produces U_P and the per-face
-//-                        parcel fluxes;
-//-   2. wave pass       : Eq.(57)-(59) wave flux on every face (consuming
-//-                        the parcel face fluxes of step 1 and the frozen
-//-                        frame);
-//-   3. commit          : Eq.(51) U += dU with the no-threshold vacuum
-//-                        projection, then U_W = U - U_P (Eq.80);
-//-   4. publish         : global Vec write so the next step's ghost sync
-//-                        sees the new state.
+//- Fixed UniLoWP step sequence:
+//-   1. particle transport/source/survival -> U_P and parcel face fluxes;
+//-   2. wave flux on all faces;
+//-   3. commit U += dU with vacuum projection, then U_W = U - U_P;
+//-   4. publish for the next ghost sync.
 class StepOperator
 {
 public:
@@ -44,44 +35,44 @@ public:
         Mesh&              meshIn,
         const Props&       propsIn,
         const GasModel&    gasIn,
-        const BcSet&       bcsIn,
+        const BoundaryConditionSet&       boundaryConditionsIn,
         BoundaryRuntime&   boundaryIn,
-        Reconstruction&    reconIn,
+        Reconstruction&    reconstructionIn,
         GhostExchange&     ghostIn,
         ParticleOperator&  particlesIn,
         WaveOperator&      waveIn,
         Committer&         committerIn,
-        StepWorkspace&     wsIn
+        StepWorkspace&     stepWorkspaceIn
     )
     :
         mesh(meshIn),
         props(propsIn),
         gas(gasIn),
-        bcs(bcsIn),
+        boundaryConditions(boundaryConditionsIn),
         boundary(boundaryIn),
-        recon(reconIn),
+        reconstruction(reconstructionIn),
         ghost(ghostIn),
         particles(particlesIn),
         wave(waveIn),
         committer(committerIn),
-        ws(wsIn)
+        stepWorkspace(stepWorkspaceIn)
     {}
 
-    PetscErrorCode advance(RunState& st, const StepFrame& fr, StepResult& res);
+    PetscErrorCode advance(RunState& state, const StepFrame& stepFrame, StepResult& result);
 
 private:
 
     Mesh&              mesh;
     const Props&       props;
     const GasModel&    gas;
-    const BcSet&       bcs;
+    const BoundaryConditionSet&       boundaryConditions;
     BoundaryRuntime&   boundary;
-    Reconstruction&    recon;
+    Reconstruction&    reconstruction;
     GhostExchange&     ghost;
     ParticleOperator&  particles;
     WaveOperator&      wave;
     Committer&         committer;
-    StepWorkspace&     ws;
+    StepWorkspace&     stepWorkspace;
 };
 
 }

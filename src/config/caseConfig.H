@@ -17,6 +17,7 @@ constexpr Real samplingMassFloor   = 0.0;
 
 enum class LimiterKind
 {
+    venkatakrishnan,
     vanLeer,
     minmod,
     mc,
@@ -44,9 +45,9 @@ struct Props
     Real R;
     Real omega;
     Real alpha;
-    Real Tref;
-    Real muRef;
-    Real dRef;
+    Real referenceTemperature;
+    Real referenceViscosity;
+    Real referenceDiameter;
     PetscInt nDOF;
 
     Real meanFreePath(Real rho) const;
@@ -56,7 +57,7 @@ struct Props
     //- Optional h5 snapshot for a hot start: when set, the field state is
     //- read from the snapshot's Fields (rho, u, v, w, T) with per-cell
     //- centroid matching, and initFieldsFile is not required.
-    std::string initFieldsH5;
+    std::string initFieldsHdf5;
 
     PetscInt refParcelsPerCell;  // N_r: reference parcels per cell
     Real moleculeMass;         // input: molecule mass [kg]; R = k_B/m follows
@@ -69,6 +70,10 @@ struct Props
 
     std::string collisionModel;// bgk | shakhov
     Real prandtl;              // Prandtl number
+    //- Optional explicit gamma (0 = derive from nDOF).  Diagnostic override
+    //- for cases with a fractional effective thermal DOF.
+    Real gammaOverride = 0.0;
+
     //- Slope limiter of the second-order reconstruction ('limiter' key,
     //- optional, default vanLeer = the paper's Eq.64).
     LimiterKind limiter;
@@ -81,33 +86,39 @@ struct Props
     Real writeInterval;
     //- Snapshot cadence in time steps (0 keeps the time-based writeInterval).
     PetscInt writeEverySteps;
+    //- Maximum processor-face migration rounds per particle step.
+    //- 0 = auto: max(50, number of MPI ranks).
+    PetscInt maxMigrationRounds;
 
     //- Optional steady-state monitor: compare the owned conserved state with
-    //- the state one window earlier.  0 disables the check.
+    //- the state one window earlier.  'off' disables the check.
     PetscBool steadyCheck;
     Real      steadyTol;
     PetscInt  steadyWindow;
     PetscInt  steadyMinSteps;
+    PetscInt  steadyConsecutive;
 
-    PetscBool steadyAverage;
-    Real      steadyAverageStart;
-    Real      steadyAverageEnd;
+    //- Optional dt-weighted online statistics.  Cells and wall faces share
+    //- the same absolute physical-time window and are written together.
+    PetscBool onlineAverage;
+    Real      averageStartTime;
+    Real      averageEndTime;
 
     //- Boundary conditions.  wallAccommodation is CASE DATA: it is required
-    //- whenever a diffuse wall (isothermalWall / adiabaticWall) exists.
+    //- whenever a diffuse isothermalWall exists.
     Real wallAccommodation;
     Real wallT;
-
-    PetscBool wallAverage;
-    Real      wallAvgStart;
 
     //- Output / debugging.
     std::string outputFile;
     //- HDF5 dataset precision: single (float32) | double.
-    PetscBool   outputDouble;
+    PetscBool   outputDoublePrecision;
     //- HDF5 deflate level (0 = no compression).
     PetscInt    outputCompression;
-    PetscInt debug;
+    //- 'debug' is the on/off switch; debugLevel selects the verbosity when
+    //- enabled (1 = diagnostics, 2 = per-cell/per-face detail).
+    PetscBool   debug;
+    PetscInt    debugLevel;
     std::string restartFile;
     PetscBool restartWrite;
 
@@ -122,7 +133,8 @@ inline GasModel makeGasModel(const Props& p)
     GasModel g;
     g.R    = p.R;
     g.nDOF = p.nDOF;
-    g.Pr   = (p.collisionModel == "shakhov") ? p.prandtl : Real(1);
+    g.gammaOverride = p.gammaOverride;
+    g.prandtl = (p.collisionModel == "shakhov") ? p.prandtl : Real(1);
     return g;
 }
 
@@ -134,7 +146,11 @@ PetscErrorCode readProperties
     Props&       props
 );
 
-PetscErrorCode printProperties(const Props& props);
+PetscErrorCode printProperties
+(
+    const Props& props,
+    const char*  configFile = nullptr
+);
 
 }
 #endif

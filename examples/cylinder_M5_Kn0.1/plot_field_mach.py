@@ -4,7 +4,7 @@ The mesh is a polar O-grid (60 rings x 80 sectors, radius 1..10.8 R), so the
 cell values are filled directly on the (ring, sector) topology -- no
 triangulation, no interpolation, every cell shows its own mean value.
 
-Read:  output/cyl_m5_r0p01_kn01_quad.h5, fast_colorMap.json
+Read:  output/cyl_m5_r0p01_kn01_quad_mean.h5, fast_colorMap.json
 Write: figures/cylinder_ma_kn01.png
 """
 import json
@@ -28,7 +28,7 @@ GAMMA = 5.0 / 3.0
 RGAS = 208.13
 
 #- read: cell-centred fields and the Fast colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5"))
 x = np.asarray(d["x"]) / R
 y = np.asarray(d["y"]) / R
 T = np.asarray(d["T"])

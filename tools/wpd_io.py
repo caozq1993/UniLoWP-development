@@ -5,7 +5,7 @@
 
     <stem>.h5         一个快照（节点、单元中心、六个单元场、壁面诊断）
     <stem>.xdmf       时间序列索引，ParaView 直接打开
-    <stem>_mean.h5    时均场（steadyAverage），独立一份
+    <stem>_mean.h5    在线时均场（onlineAverage），含 cell 与 wall，独立一份
 
 本模块给绘图脚本提供统一入口，同时兼容旧的 .csv 输出：
 
@@ -120,13 +120,15 @@ def load_fields(path, time=None):
     h5py = _h5py()
     with h5py.File(hp, "r") as f:
         c = np.asarray(f["Cells/Centers"][()], dtype=float)
+        names = ("rho", "u", "v", "w", "T", "p")
         vals = {k: np.asarray(f["Fields"][k][()], dtype=float)
-                for k in ("rho", "u", "v", "w", "T", "p")}
+                for k in names}
 
-    dtype = np.dtype([(n, "f8") for n in _FIELD_NAMES])
+    field_names = list(_FIELD_NAMES)
+    dtype = np.dtype([(n, "f8") for n in field_names])
     out = np.empty(c.shape[0], dtype=dtype)
     out["x"], out["y"], out["z"] = c[:, 0], c[:, 1], c[:, 2]
-    for k in ("rho", "u", "v", "w", "T", "p"):
+    for k in field_names[3:]:
         out[k] = vals[k]
     return out
 

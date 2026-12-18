@@ -2,113 +2,166 @@
 
 #include "config/initFields.H"
 #include "core/logging.H"
-#include "state/conservedBook.H"
+#include "state/conservedTotals.H"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <unordered_map>
 
 namespace wpd
 {
+
+namespace
+{
+
+struct CentroidBucket
+{
+    long long x, y, z;
+    bool operator==(const CentroidBucket& o) const
+    {
+        return x == o.x && y == o.y && z == o.z;
+    }
+};
+
+struct CentroidBucketHash
+{
+    std::size_t operator()(const CentroidBucket& k) const
+    {
+        std::size_t h = std::hash<long long>()(k.x);
+        h ^= std::hash<long long>()(k.y) + 0x9e3779b97f4a7c15ULL
+           + (h << 6) + (h >> 2);
+        h ^= std::hash<long long>()(k.z) + 0x9e3779b97f4a7c15ULL
+           + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+}
 
 RunLoop::RunLoop(Mesh& meshIn, const Props& propsIn)
 :
     mesh(meshIn),
     props(propsIn),
     gas(makeGasModel(propsIn)),
-    bcs(),
+    boundaryConditions(),
     boundary(),
     ghost(),
-    st(),
-    pws(),
-    ws(),
-    env(),
-    recon(meshIn, meshIn.dim, gas),
+    state(),
+    particleWorkspace(),
+    stepWorkspace(),
+    envelope(),
+    reconstruction(meshIn, meshIn.dim, gas),
     kinetics(meshIn, propsIn, gas),
-    timeCtl(),
-    particles(meshIn, propsIn, gas, bcs, boundary, st.particles, pws),
-    wave(meshIn, propsIn, gas, bcs, recon, st, ws, pws, boundary),
+    timeControl(),
+    particles(meshIn, propsIn, gas, boundaryConditions, boundary, state.particles, particleWorkspace),
+    wave(meshIn, propsIn, gas, boundaryConditions, reconstruction, state, stepWorkspace, particleWorkspace, boundary),
     committer(meshIn, gas),
-    stepper(meshIn, propsIn, gas, bcs, boundary, recon, ghost,
-            particles, wave, committer, ws),
-    writer(meshIn, gas, propsIn.outputDouble, propsIn.outputCompression),
-    restart(meshIn, st),
+    stepper(meshIn, propsIn, gas, boundaryConditions, boundary, reconstruction, ghost,
+            particles, wave, committer, stepWorkspace),
+    writer(meshIn, gas, propsIn.outputDoublePrecision, propsIn.outputCompression),
+    restart(meshIn, state),
     output(propsIn),
-    ncomp(meshIn.dim + 2),
-    wallStart(MPI_Wtime())
+    nComponents(meshIn.dim + 2),
+    wallStartTime(MPI_Wtime())
 {}
 
 PetscErrorCode RunLoop::initialize()
 {
     PetscCall(kinetics.initialize());
-    PetscCall(bcs.initialize(mesh.patches));
+    PetscCall(boundaryConditions.initialize(mesh.patches));
 
-    recon.limiter = props.limiter;
+    reconstruction.limiter = props.limiter;
     LOG
     (
-        0, "[solver] reconstruction=vanleer (limiter=%s)",
-        limiterName(recon.limiter)
+        1, "[solver] reconstruction=vanleer (limiter=%s)",
+        limiterName(reconstruction.limiter)
     );
 
-    pws.allocate(mesh.nCells, mesh.nFaces);
-    PetscCall(ghost.create(mesh, ncomp));
+    particleWorkspace.allocate(mesh.nCells, mesh.nFaces);
+    PetscCall(ghost.create(mesh, nComponents));
 
-    st.resize(mesh.nCells);
-    ws.resize(mesh.nCells);
-    boundary.resize(static_cast<PetscInt>(mesh.patches.size()));
-    PetscCall(makeEnvelope(mesh, props, gas, env));
-    PetscCall(kinetics.setEnvelope(env));
+    state.resize(mesh.nCells);
+    stepWorkspace.resize(mesh.nCells);
+    PetscCall(makeEnvelope(mesh, props, gas, envelope));
+    PetscCall(kinetics.setEnvelope(envelope));
     LOG
     (
         1, "[regime] envelope enthalpyTotalMax=%.6e J/kg uMax=%.6e m/s",
-        static_cast<double>(env.enthalpyTotalMax),
-        static_cast<double>(env.uMax)
+        static_cast<double>(envelope.enthalpyTotalMax),
+        static_cast<double>(envelope.uMax)
     );
     wave.initializeWallDiagnostics();
 
-    //- Steady-window average of the cell state: the two user times bound the
-    //- window, and every step inside it is one sample (dt weighted).
-    meanAccum.assign(mesh.nCells, Cons());
-    meanW = 0;
-    meanSteps = 0;
-    if (props.steadyAverage)
+    //- One online statistics window for BOTH cell states and wall faces.
+    //- Weights are the actual overlap of each time step with the window.
+    meanAccum.assign(mesh.nCells, ConservedState());
+    wallMeanAccum.assign(mesh.nFaces, WallProps::Data());
+    wallMeanWeight.assign(mesh.nFaces, Real(0));
+    meanWeight = 0;
+    meanSampleCount = 0;
+    meanComplete = false;
+    if (props.onlineAverage)
     {
         LOG
         (
-            0, "[steadyAvg] cell-state averaging over [%.4e, %.4e] s "
-            "(one sample per time step, written as <stem>_mean.xdmf)",
-            static_cast<double>(props.steadyAverageStart),
-            static_cast<double>(props.steadyAverageEnd)
+            1, "[onlineAverage] cells and walls over [%.6e, %.6e] s "
+            "(dt-weighted; written once as <stem>_mean.h5/.xdmf)",
+            static_cast<double>(props.averageStartTime),
+            static_cast<double>(props.averageEndTime)
         );
     }
 
     PetscCall(setInitialState());
 
+    bool referenceFromInlet = false;
+    Real rhoRef = 0, TRef = 0, lambdaRef = 0;
     {
-        Real ref[3] = {0, 0, 0};      // {has inlet, rho, T}
-        for (const MeshPatch& mp : mesh.patches)
+        Real localRho = 0, localT = 0;
+        bool localHas = false;
+        for (const MeshPatch& patch : mesh.patches)
         {
-            if (mp.kind == PatchKind::inlet && mp.rho > ref[1])
+            if ((patch.kind == PatchKind::inlet
+                 || patch.kind == PatchKind::subsonicInlet)
+                && patch.rho > localRho)
             {
-                ref[0] = 1;
-                ref[1] = mp.rho;
-                ref[2] = mp.T;
+                localHas = true;
+                localRho = patch.rho;
+                localT = patch.T;
             }
         }
+        struct RefCandidate { double rho; int rank; };
+        RefCandidate in
+        {
+            localHas ? static_cast<double>(localRho) : -1.0,
+            localHas ? static_cast<int>(PetscGlobalRank)
+                     : std::numeric_limits<int>::max()
+        };
+        RefCandidate out{-1.0, 0};
         PetscCallMPI(MPI_Allreduce
         (
-            MPI_IN_PLACE, ref, 3, MPIU_REAL, MPIU_MAX, mesh.comm
+            &in, &out, 1, MPI_DOUBLE_INT, MPI_MAXLOC, mesh.comm
         ));
-        const bool fromInlet = ref[0] > 0.5;
-        Real rhoRef = ref[1], TRef = ref[2];
-        if (!fromInlet)
+        referenceFromInlet = out.rho > 0.0;
+        if (referenceFromInlet)
+        {
+            rhoRef = static_cast<Real>(out.rho);
+            TRef = (static_cast<int>(PetscGlobalRank) == out.rank)
+                ? localT : Real(0);
+            PetscCallMPI(MPI_Bcast
+            (
+                &TRef, 1, MPIU_REAL, out.rank, mesh.comm
+            ));
+        }
+        else
         {
             Real rhoMax = 0;
             for (PetscInt c = 0; c < mesh.nCells; ++c)
             {
-                rhoMax = std::max(rhoMax, st.total[c].rho);
+                rhoMax = std::max(rhoMax, state.total[c].rho);
             }
             PetscCallMPI(MPI_Allreduce
             (
@@ -117,7 +170,7 @@ PetscErrorCode RunLoop::initialize()
             Real Tmax = 0;
             for (PetscInt c = 0; c < mesh.nCells; ++c)
             {
-                const Cons& w = st.total[c];
+                const ConservedState& w = state.total[c];
                 if (!(w.rho >= rhoMax) || !(w.rho > 0)) continue;
                 const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
                 if (eInt > 0)
@@ -125,7 +178,7 @@ PetscErrorCode RunLoop::initialize()
                     Tmax = std::max
                     (
                         Tmax, 2.0*eInt
-                        /(static_cast<Real>(gas.nDOF)*w.rho*gas.R)
+                        /(gas.dof()*w.rho*gas.R)
                     );
                 }
             }
@@ -137,57 +190,60 @@ PetscErrorCode RunLoop::initialize()
             TRef   = Tmax;
         }
         PetscCall(kinetics.setReference(rhoRef));
-
-        const Real lambdaRef = props.meanFreePath(rhoRef);
-        LOG
-        (
-            0, "[solver] reference state (from %s): rho=%.6e T=%.6e -> "
-            "lambda_ref=%.6e m",
-            fromInlet ? "the inlet" : "the densest initial cell",
-            static_cast<double>(rhoRef), static_cast<double>(TRef),
-            static_cast<double>(lambdaRef)
-        );
+        lambdaRef = props.meanFreePath(rhoRef);
     }
 
-    PetscCall(particles.particleMoments(ws.particleMoments));
+    PetscCall(particles.particleMoments(stepWorkspace.particleMoments));
 
-    //- Prime the kinetic context and the frozen step arrays on the initial
-    //- state before the first wave/particle exchange; no threshold is derived
-    //- here.  (Was the updateNu/computeHorizon/parcelResolution/recon.update
-    //- priming sequence of Solver::initialize.)
-    PetscCall(kinetics.build(ws.kinetic, st.total, st.step, st.time));
-    PetscCall(kinetics.prepare(ws, ws.kinetic, st, st.particles, recon, 0.0));
-    committer.updateWaveBooks(st, ws.particleMoments);
-    PetscCall(ghost.commit(st.total));
-    PetscCall(ghost.refresh(st.total));
+    //- Prime the kinetic context and frozen step arrays on the initial state
+    //- before the first wave/particle exchange.
+    PetscCall(kinetics.build(stepWorkspace.kinetic, state.total, state.step, state.time));
+    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, state.particles, reconstruction, 0.0));
+    committer.updateWaveMoments(state, stepWorkspace.particleMoments);
+    PetscCall(ghost.commit(state.total));
+    PetscCall(ghost.refresh(state.total));
 
-    LOG
+    Real rhoMinLocal = GREAT_, rhoMaxLocal = 0;
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        if (!mesh.isOwned(c)) continue;
+        rhoMinLocal = std::min(rhoMinLocal, state.total[c].rho);
+        rhoMaxLocal = std::max(rhoMaxLocal, state.total[c].rho);
+    }
+    Real rhoMin = 0, rhoMax = 0;
+    PetscCallMPI(MPI_Allreduce
     (
-        0, "[solver] initial state: rho in [%.6e, %.6e]",
-        static_cast<double>((*std::min_element(
-            st.total.begin(), st.total.end(),
-            [](const Cons& a, const Cons& b) { return a.rho < b.rho; })).rho),
-        static_cast<double>((*std::max_element(
-            st.total.begin(), st.total.end(),
-            [](const Cons& a, const Cons& b) { return a.rho < b.rho; })).rho)
-    );
+        &rhoMinLocal, &rhoMin, 1, MPIU_REAL, MPI_MIN, mesh.comm
+    ));
+    PetscCallMPI(MPI_Allreduce
+    (
+        &rhoMaxLocal, &rhoMax, 1, MPIU_REAL, MPI_MAX, mesh.comm
+    ));
+    RAW("");
+    RAW("[ INITIAL STATE ]");
+    RAW("  reference       = %s",
+        referenceFromInlet ? "the inlet" : "the densest initial cell");
+    RAW("  rhoRef          = %.6e kg/m^3", static_cast<double>(rhoRef));
+    RAW("  TRef            = %.6e K", static_cast<double>(TRef));
+    RAW("  lambdaRef       = %.6e m", static_cast<double>(lambdaRef));
+    RAW("  rhoRange        = [%.6e, %.6e] kg/m^3",
+        static_cast<double>(rhoMin), static_cast<double>(rhoMax));
 
     return PETSC_SUCCESS;
 }
 
-//- Ported from Solver::setInitialState.
 PetscErrorCode RunLoop::setInitialState()
 {
     //- Hot start from an h5 snapshot: the region file path is skipped.
-    if (!props.initFieldsH5.empty())
+    if (!props.initFieldsHdf5.empty())
     {
         PetscCall(setInitialStateH5());
-        PetscCall(ghost.commit(st.total));
+        PetscCall(ghost.commit(state.total));
         return PETSC_SUCCESS;
     }
 
     const Real Rgas = gas.R;
-    const Real nDOF = static_cast<Real>(gas.nDOF);
+    const Real nDOF = gas.dof();
 
     std::vector<InitRegion> regions;
     PetscCall(readInitFields(mesh.comm, props.initFieldsFile, regions));
@@ -195,7 +251,7 @@ PetscErrorCode RunLoop::setInitialState()
     std::vector<unsigned char> covered(mesh.nCells, 0);
     for (const InitRegion& region : regions)
     {
-        PetscInt nOwned = 0;
+        PetscInt ownedCellCount = 0;
         for (PetscInt c = 0; c < mesh.nCells; ++c)
         {
             const Vec3 xc = mesh.cellCenter[c];
@@ -226,12 +282,12 @@ PetscErrorCode RunLoop::setInitialState()
 
             const Vec3 U = region.hasU ? region.U : Vec3(0, 0, 0);
 
-            Cons wNew;
+            ConservedState wNew;
             wNew.rho  = region.rho;
             wNew.rhoU = region.rho*U;
             wNew.rhoE = 0.5*region.rho*(magSqr(U) + nDOF*Rgas*region.T);
 
-            Cons& wc = st.total[c];
+            ConservedState& wc = state.total[c];
             if (weight < 1.0)
             {
                 const Real o = 1.0 - weight;
@@ -245,18 +301,18 @@ PetscErrorCode RunLoop::setInitialState()
             {
                 wc = wNew;
             }
-            st.waveMoments[c] = wc;
+            state.waveMoments[c] = wc;
             if (weight > 0.5)
             {
                 covered[c] = 1;
-                if (mesh.owned(c)) ++nOwned;
+                if (mesh.isOwned(c)) ++ownedCellCount;
             }
         }
 
         PetscInt nGlobal = 0;
         PetscCall(MPI_Allreduce
         (
-            &nOwned, &nGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
+            &ownedCellCount, &nGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
         ));
         LOG
         (
@@ -278,7 +334,7 @@ PetscErrorCode RunLoop::setInitialState()
     PetscInt nUncovered = 0;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        if (!covered[c] && mesh.owned(c)) ++nUncovered;
+        if (!covered[c] && mesh.isOwned(c)) ++nUncovered;
     }
     PetscInt nUncoveredGlobal = 0;
     PetscCall(MPI_Allreduce
@@ -293,36 +349,65 @@ PetscErrorCode RunLoop::setInitialState()
         props.initFieldsFile.c_str(), static_cast<int>(nUncoveredGlobal)
     );
 
-    PetscCall(ghost.commit(st.total));
+    PetscCall(ghost.commit(state.total));
 
     return PETSC_SUCCESS;
 }
 
-//- Ported from Solver::setInitialStateH5.
 PetscErrorCode RunLoop::setInitialStateH5()
 {
     std::vector<H5SnapshotCell> snap;
-    PetscCall(readInitFieldsH5(mesh.comm, props.initFieldsH5, snap));
+    PetscCall(readInitFieldsH5(mesh.comm, props.initFieldsHdf5, snap));
 
     //- Cells are matched by centroid: HdfWriter stores float64 centroids
     //- (bit-identical to mesh.cellCenter for the same mesh), so the match is
     //- exact and independent of the MPI partitioning of either run.
     const Real matchTol2 = 1.0e-12;               // (1e-6 m)^2
-    const Real nDOF = static_cast<Real>(gas.nDOF);
+    const Real nDOF = gas.dof();
+    const double bucketWidth = 1.0e-6;
+    auto bucketOf = [bucketWidth](const Vec3& x)
+    {
+        return CentroidBucket
+        {
+            static_cast<long long>(std::floor(x.x/bucketWidth)),
+            static_cast<long long>(std::floor(x.y/bucketWidth)),
+            static_cast<long long>(std::floor(x.z/bucketWidth))
+        };
+    };
 
-    PetscInt nOwned = 0;
+    std::unordered_map<CentroidBucket, std::vector<std::size_t>, CentroidBucketHash>
+        buckets;
+    buckets.reserve(snap.size()*2 + 1);
+    for (std::size_t k = 0; k < snap.size(); ++k)
+    {
+        buckets[bucketOf(snap[k].center)].push_back(k);
+    }
+
+    PetscInt ownedCellCount = 0;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
         const Vec3& xc = mesh.cellCenter[c];
         PetscInt best = -1;
         Real bestD2 = std::numeric_limits<Real>::max();
-        for (std::size_t k = 0; k < snap.size(); ++k)
+        const CentroidBucket b = bucketOf(xc);
+        for (long long dx = -1; dx <= 1; ++dx)
         {
-            const Real d2 = magSqr(xc - snap[k].center);
-            if (d2 < bestD2)
+            for (long long dy = -1; dy <= 1; ++dy)
             {
-                bestD2 = d2;
-                best = static_cast<PetscInt>(k);
+                for (long long dz = -1; dz <= 1; ++dz)
+                {
+                    const auto it = buckets.find(CentroidBucket{b.x + dx, b.y + dy, b.z + dz});
+                    if (it == buckets.end()) continue;
+                    for (const std::size_t k : it->second)
+                    {
+                        const Real d2 = magSqr(xc - snap[k].center);
+                        if (d2 < bestD2)
+                        {
+                            bestD2 = d2;
+                            best = static_cast<PetscInt>(k);
+                        }
+                    }
+                }
             }
         }
         PetscCheck
@@ -338,52 +423,51 @@ PetscErrorCode RunLoop::setInitialStateH5()
         );
 
         const H5SnapshotCell& s = snap[static_cast<std::size_t>(best)];
-        Cons& wc = st.total[c];
+        ConservedState& wc = state.total[c];
         wc.rho  = s.rho;
         wc.rhoU = s.rho*s.U;
         wc.rhoE = 0.5*s.rho*(magSqr(s.U) + nDOF*gas.R*s.T);
-        st.waveMoments[c] = wc;
-        if (mesh.owned(c)) ++nOwned;
+        state.waveMoments[c] = wc;
+        if (mesh.isOwned(c)) ++ownedCellCount;
     }
 
-    PetscInt nOwnedGlobal = 0;
+    PetscInt globalOwnedCellCount = 0;
     PetscCallMPI(MPI_Allreduce
     (
-        &nOwned, &nOwnedGlobal, 1, MPIU_INT, MPI_SUM, mesh.comm
+        &ownedCellCount, &globalOwnedCellCount, 1, MPIU_INT, MPI_SUM, mesh.comm
     ));
     LOG
     (
         0, "[solver] h5 hot start from '%s': %d cells matched (%d in the "
         "snapshot); the particle cloud is reseeded from the rebuilt field",
-        props.initFieldsH5.c_str(), static_cast<int>(nOwnedGlobal),
+        props.initFieldsHdf5.c_str(), static_cast<int>(globalOwnedCellCount),
         static_cast<int>(snap.size())
     );
     PetscCheck
     (
-        nOwnedGlobal == static_cast<PetscInt>(snap.size()), mesh.comm,
+        globalOwnedCellCount == static_cast<PetscInt>(snap.size()), mesh.comm,
         PETSC_ERR_ARG_WRONG,
         "h5 hot start: %d snapshot cells were not referenced by an owned "
         "cell; the snapshot must come from the same mesh",
-        static_cast<int>(snap.size()) - static_cast<int>(nOwnedGlobal)
+        static_cast<int>(snap.size()) - static_cast<int>(globalOwnedCellCount)
     );
 
-    PetscCall(ghost.commit(st.total));
+    PetscCall(ghost.commit(state.total));
 
     return PETSC_SUCCESS;
 }
 
-//- Ported from Solver::checkSteady.
 PetscErrorCode RunLoop::checkSteady()
 {
     if (!props.steadyCheck) return PETSC_SUCCESS;
 
     if (totRef.empty())
     {
-        totRef = st.total;
-        steadyRefStep = st.step;
+        totRef = state.total;
+        steadyReferenceStep = state.step;
         return PETSC_SUCCESS;
     }
-    if (st.step - steadyRefStep < props.steadyWindow)
+    if (state.step - steadyReferenceStep < props.steadyWindow)
     {
         return PETSC_SUCCESS;
     }
@@ -391,9 +475,9 @@ PetscErrorCode RunLoop::checkSteady()
     Real num[3] = {0, 0, 0}, den[3] = {0, 0, 0};
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        if (!mesh.owned(c)) continue;
-        const Cons& a = st.total[c];
-        const Cons& b = totRef[c];
+        if (!mesh.isOwned(c)) continue;
+        const ConservedState& a = state.total[c];
+        const ConservedState& b = totRef[c];
         const Real dr = a.rho - b.rho;
         const Vec3 dm = a.rhoU - b.rhoU;
         const Real de = a.rhoE - b.rhoE;
@@ -420,105 +504,131 @@ PetscErrorCode RunLoop::checkSteady()
     LOG
     (
         2, "[solver] steady residual: step=%d t=%.6e rel=%.3e",
-        static_cast<int>(st.step), static_cast<double>(st.time),
+        static_cast<int>(state.step), static_cast<double>(state.time),
         static_cast<double>(rel)
     );
-    const bool windowOpen =
-        (props.steadyAverage
-         && st.time < props.steadyAverageEnd*(1.0 - 1.0e-12));
-    if (!windowOpen && st.step >= props.steadyMinSteps
-        && rel < props.steadyTol)
+    if (rel < props.steadyTol) ++steadyConsecutiveCount;
+    else steadyConsecutiveCount = 0;
+
+    if (state.step >= props.steadyMinSteps
+        && steadyConsecutiveCount >= props.steadyConsecutive)
     {
-        steadyFlag = PETSC_TRUE;
+        steadyReachedFlag = PETSC_TRUE;
         LOG
         (
-            0, "[solver] steady state reached at step=%d t=%.6e rel=%.3e",
-            static_cast<int>(st.step), static_cast<double>(st.time),
-            static_cast<double>(rel)
+            0, "[solver] steady state reached at step=%d t=%.6e rel=%.3e "
+            "consecutive=%d/%d",
+            static_cast<int>(state.step), static_cast<double>(state.time),
+            static_cast<double>(rel),
+            static_cast<int>(steadyConsecutiveCount),
+            static_cast<int>(props.steadyConsecutive)
         );
     }
+    else if (steadyConsecutiveCount < props.steadyConsecutive)
+    {
+        steadyReachedFlag = PETSC_FALSE;
+    }
 
-    totRef = st.total;
-    steadyRefStep = st.step;
+    totRef = state.total;
+    steadyReferenceStep = state.step;
     return PETSC_SUCCESS;
 }
 
-//- Ported from Solver::accumulateSteadyWindow.
-PetscErrorCode RunLoop::accumulateSteadyWindow(const Real dt)
+PetscErrorCode RunLoop::accumulateOnlineAverage(const Real dt)
 {
-    if (props.steadyAverage
-        && st.time > props.steadyAverageStart - 1.0e-14
-        && st.time <= props.steadyAverageEnd + 1.0e-14)
+    if (!props.onlineAverage) return PETSC_SUCCESS;
+
+    //- stepOnce() advances state.time before calling this function.  The state
+    //- being averaged is therefore the step-end state over [t-dt,t].  Only
+    //- the intersection with [averageStartTime,averageEndTime] is counted.
+    const Real t1 = state.time;
+    const Real t0 = t1 - dt;
+    const Real w = std::min(t1, props.averageEndTime)
+                 - std::max(t0, props.averageStartTime);
+    if (w <= 0) return PETSC_SUCCESS;
+
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        for (PetscInt c = 0; c < mesh.nCells; ++c)
-        {
-            if (!mesh.owned(c)) continue;
-            meanAccum[c].rho    += dt*st.total[c].rho;
-            meanAccum[c].rhoU.x += dt*st.total[c].rhoU.x;
-            meanAccum[c].rhoU.y += dt*st.total[c].rhoU.y;
-            meanAccum[c].rhoU.z += dt*st.total[c].rhoU.z;
-            meanAccum[c].rhoE   += dt*st.total[c].rhoE;
-        }
-        meanW += dt;
-        ++meanSteps;
+        if (!mesh.isOwned(c)) continue;
+        meanAccum[c].rho    += w*state.total[c].rho;
+        meanAccum[c].rhoU.x += w*state.total[c].rhoU.x;
+        meanAccum[c].rhoU.y += w*state.total[c].rhoU.y;
+        meanAccum[c].rhoU.z += w*state.total[c].rhoU.z;
+        meanAccum[c].rhoE   += w*state.total[c].rhoE;
+    }
+    meanWeight += w;
+    ++meanSampleCount;
+
+    for (std::size_t k = 0; k < wave.wallDiag.size(); ++k)
+    {
+        const PetscInt f = wave.wallDiagFace[k];
+        if (f < 0 || f >= mesh.nFaces) continue;
+        WallProps::accumulate(wallMeanAccum[f], wave.wallDiag[k], w);
+        wallMeanWeight[f] += w;
     }
 
+    if (state.time >= props.averageEndTime*(1.0 - 1.0e-12))
+    {
+        meanComplete = true;
+    }
     return PETSC_SUCCESS;
 }
 
 //- One time step: sync, build, select, prepare, advance, steady checks.
 PetscErrorCode RunLoop::stepOnce()
 {
-    //- Publish W -> total (owned identical, ghosts refreshed).  Was the
-    //- Fields::refresh at the top of Solver::prepareStep.
-    PetscCall(ghost.refresh(st.total));
+    //- Publish W -> total and refresh ghosts.
+    PetscCall(ghost.refresh(state.total));
 
     //- Stage 1 (unified): the start-of-step kinetic context of THIS state.
     //- Replaces the computeDeltaT/prepareStep valid() cache handshake.
-    PetscCall(kinetics.build(ws.kinetic, st.total, st.step, st.time));
+    PetscCall(kinetics.build(stepWorkspace.kinetic, state.total, state.step, state.time));
 
     //- Time-step selection from the fresh context.
     Real dt = 0;
     PetscCall
     (
-        timeCtl.select(ws.kinetic, st, mesh, props, gas, env, dt)
+        timeControl.selectTimeStep(stepWorkspace.kinetic, state, mesh, props, gas, envelope, dt)
     );
-    const Real remaining = props.endTime - st.time;
+    const Real remaining = props.endTime - state.time;
     if (dt > remaining) dt = remaining;
     PetscCheck
     (
         dt > 1.0e-14 && std::isfinite(dt), mesh.comm, PETSC_ERR_FP,
         "invalid time step %.6e at t=%.6e",
-        static_cast<double>(dt), static_cast<double>(st.time)
+        static_cast<double>(dt), static_cast<double>(state.time)
     );
     lastDt = dt;
 
     //- Frozen per-step arrays + frame view.
-    PetscCall(kinetics.prepare(ws, ws.kinetic, st, st.particles, recon, dt));
-    const StepFrame fr = ws.frame(st.step, st.time, dt, st.total);
+    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, state.particles, reconstruction, dt));
+    const StepFrame stepFrame = stepWorkspace.frame(state.step, state.time, dt, state.total);
 
     //- Stages 2-4 in StepOperator::advance.
-    StepResult res;
-    PetscCall(stepper.advance(st, fr, res));
-    diag.accumulate(res);
+    StepResult result;
+    PetscCall(stepper.advance(state, stepFrame, result));
+    diag.accumulate(result);
 
     PetscCall(checkSteady());
 
-    st.time += dt;
-    ++st.step;
+    state.time += dt;
+    ++state.step;
 
-    PetscCall(accumulateSteadyWindow(dt));
+    PetscCall(accumulateOnlineAverage(dt));
 
     return PETSC_SUCCESS;
 }
 
-//- Ported from the main.C time loop.
 PetscErrorCode RunLoop::run()
 {
-    Totals book0;
-    PetscCall(bookTotals(mesh, st.total, book0));
-    mass0   = book0.mass;
-    energy0 = book0.energy;
+    ConservedTotals initialTotals;
+    PetscCall(sumConservedTotals(mesh, state.total, initialTotals));
+    initialMass   = initialTotals.mass;
+    initialEnergy = initialTotals.energy;
+
+    RAW("================================================================");
+    RAW("Starting time loop...");
+    RAW("================================================================");
 
     PetscCall(report("initial"));
 
@@ -526,13 +636,13 @@ PetscErrorCode RunLoop::run()
     //- before the first step; only in the step-based output mode.
     if (props.writeEverySteps > 0)
     {
-        PetscCall(writeState(output.stamped(props.outputFile, 0)));
+        PetscCall(writeState(output.stampedFilename(props.outputFile, 0)));
     }
 
     PetscInt stepGuard = 0;
     const PetscInt stepGuardLimit = 20000000;
 
-    while (st.time < props.endTime - 1.0e-14)
+    while (state.time < props.endTime - 1.0e-14)
     {
         ++stepGuard;
         if (stepGuard > stepGuardLimit)
@@ -544,7 +654,7 @@ PetscErrorCode RunLoop::run()
                 "time-step loop exceeded the internal safety guard of %d steps "
                 "at t=%.6e (endTime=%.6e); check deltaT/adjustTimeStep",
                 static_cast<int>(stepGuardLimit),
-                static_cast<double>(st.time),
+                static_cast<double>(state.time),
                 static_cast<double>(props.endTime)
             );
             PetscCall(wpd::fatal
@@ -555,16 +665,16 @@ PetscErrorCode RunLoop::run()
 
         PetscCall(stepOnce());
 
-        if (st.step % props.reportInterval == 0)
+        if (state.step % props.reportInterval == 0)
         {
             PetscCall(report("step"));
         }
 
-        if (output.due(st.step, st.time))
+        if (output.isDue(state.step, state.time))
         {
             PetscCall
             (
-                writeState(output.stamped(props.outputFile, st.step))
+                writeState(output.stampedFilename(props.outputFile, state.step))
             );
             //- Keep the restart in step with the snapshots: a crash between
             //- two snapshots then loses at most one write interval.
@@ -574,12 +684,45 @@ PetscErrorCode RunLoop::run()
             }
         }
 
-        if (steadyReached()) break;
+        //- A requested online-average window is a run completion contract:
+        //- steady detection may be satisfied earlier, but do not stop before
+        //- the requested samples have been collected.  With averaging off,
+        //- steady detection stops immediately as before.
+        const bool averagePending = props.onlineAverage
+            && state.time < props.averageEndTime - 1.0e-14;
+        if (steadyReached() && !averagePending) break;
     }
 
     if (output.finalSnapshotDue())
     {
         PetscCall(writeState(props.outputFile));
+    }
+
+    if (props.onlineAverage)
+    {
+        if (meanComplete && meanWeight > 0 && !meanRestartWarning)
+        {
+            PetscCall(writeMeanState(props.outputFile));
+        }
+        else if (meanRestartWarning)
+        {
+            LOG
+            (
+                0, "[onlineAverage] complete-window mean not written: this "
+                "restart began after averageStartTime and saved average "
+                "accumulators are not particleTotals of the restart format"
+            );
+        }
+        else
+        {
+            LOG
+            (
+                0, "[onlineAverage] mean not written: run ended before "
+                "averageEndTime=%.6e (t=%.6e, accumulated weight=%.6e)",
+                static_cast<double>(props.averageEndTime),
+                static_cast<double>(state.time), static_cast<double>(meanWeight)
+            );
+        }
     }
 
     if (props.restartWrite && !props.restartFile.empty())
@@ -592,32 +735,31 @@ PetscErrorCode RunLoop::run()
     return PETSC_SUCCESS;
 }
 
-//- Ported from Solver::report.
 PetscErrorCode RunLoop::report(const char* tag)
 {
-    Totals book, waveT, part;
+    ConservedTotals stateTotals, waveTotals, particleTotals;
     Real rhoMin = 0, rhoMax = 0, Tmax = 0, umax = 0;
 
     //- The ledgers, the extrema and the bc budget only feed debug-level-2
     //- lines, so their reductions are skipped when those cannot print.
     if (debugLevel() >= 2)
     {
-        PetscCall(bookTotals(mesh, st.total, book));
-        PetscCall(bookTotals(mesh, st.waveMoments, waveT));
-        PetscCall(bookTotals(mesh, ws.particleMoments, part));
+        PetscCall(sumConservedTotals(mesh, state.total, stateTotals));
+        PetscCall(sumConservedTotals(mesh, state.waveMoments, waveTotals));
+        PetscCall(sumConservedTotals(mesh, stepWorkspace.particleMoments, particleTotals));
 
         rhoMin = GREAT_;
         for (PetscInt c = 0; c < mesh.nCells; ++c)
         {
-            if (!mesh.owned(c)) continue;
-            const Cons& w = st.total[c];
+            if (!mesh.isOwned(c)) continue;
+            const ConservedState& w = state.total[c];
             rhoMin = std::min(rhoMin, w.rho);
             rhoMax = std::max(rhoMax, w.rho);
             if (isResolvable(w))
             {
                 const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
                 const Real T = (eInt > 0)
-                    ? 2.0*eInt/(static_cast<Real>(gas.nDOF)*w.rho*gas.R)
+                    ? 2.0*eInt/(gas.dof()*w.rho*gas.R)
                     : Real(0);
                 Tmax = std::max(Tmax, T);
                 umax = std::max(umax, mag(w.rhoU)/w.rho);
@@ -642,20 +784,20 @@ PetscErrorCode RunLoop::report(const char* tag)
         ));
     }
 
-    PetscInt nPar  = st.particles.count();
-    PetscInt nColl = diag.lastParticle.absorbed;
-    PetscInt nEsc  = diag.lastParticle.symHits;
+    PetscInt particleCount  = state.particles.count();
+    PetscInt relaxationSinkCount = diag.lastParticle.relaxationSink;
+    PetscInt symmetryHitCount  = diag.lastParticle.symmetryHits;
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &nPar, 1, MPIU_INT, MPIU_SUM, mesh.comm
+        MPI_IN_PLACE, &particleCount, 1, MPIU_INT, MPIU_SUM, mesh.comm
     ));
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &nColl, 1, MPIU_INT, MPIU_SUM, mesh.comm
+        MPI_IN_PLACE, &relaxationSinkCount, 1, MPIU_INT, MPIU_SUM, mesh.comm
     ));
     PetscCallMPI(MPI_Allreduce
     (
-        MPI_IN_PLACE, &nEsc, 1, MPIU_INT, MPIU_SUM, mesh.comm
+        MPI_IN_PLACE, &symmetryHitCount, 1, MPIU_INT, MPIU_SUM, mesh.comm
     ));
 
     //- Global boundary mass budget (cumulative since t=0).  A rank only books
@@ -672,29 +814,29 @@ PetscErrorCode RunLoop::report(const char* tag)
     (
         2,
         "[report] %-10s step=%d t=%.6e particles=%d | "
-        "book m=%.12e e=%.12e | Wc m=%.6e e=%.6e | Wp m=%.6e "
+        "stateTotals m=%.12e e=%.12e | Wc m=%.6e e=%.6e | Wp m=%.6e "
         "|P|=%.3e |Pp|=%.3e | "
-        "rho[%.3e,%.3e] Tmax=%.6e |u|max=%.6e | absorbed=%d symHits=%d",
+        "rho[%.3e,%.3e] Tmax=%.6e |u|max=%.6e | relaxationSink=%d symmetryHits=%d",
         tag,
-        static_cast<int>(st.step), static_cast<double>(st.time),
-        static_cast<int>(nPar),
-        static_cast<double>(book.mass), static_cast<double>(book.energy),
-        static_cast<double>(waveT.mass), static_cast<double>(waveT.energy),
-        static_cast<double>(part.mass),
-        static_cast<double>(mag(book.mom)),
-        static_cast<double>(mag(part.mom)),
+        static_cast<int>(state.step), static_cast<double>(state.time),
+        static_cast<int>(particleCount),
+        static_cast<double>(stateTotals.mass), static_cast<double>(stateTotals.energy),
+        static_cast<double>(waveTotals.mass), static_cast<double>(waveTotals.energy),
+        static_cast<double>(particleTotals.mass),
+        static_cast<double>(mag(stateTotals.mom)),
+        static_cast<double>(mag(particleTotals.mom)),
         static_cast<double>(rhoMin), static_cast<double>(rhoMax),
         static_cast<double>(Tmax), static_cast<double>(umax),
-        static_cast<int>(nColl), static_cast<int>(nEsc)
+        static_cast<int>(relaxationSinkCount), static_cast<int>(symmetryHitCount)
     );
 
-    const double wallSec = MPI_Wtime() - wallStart;
+    const double wallSec = MPI_Wtime() - wallStartTime;
 
     char etaStr[32];
-    if (props.endTime > 0 && st.time > 0 && std::isfinite(wallSec))
+    if (props.endTime > 0 && state.time > 0 && std::isfinite(wallSec))
     {
-        double rem = static_cast<double>(props.endTime - st.time)
-                   / static_cast<double>(st.time)*wallSec;
+        double rem = static_cast<double>(props.endTime - state.time)
+                   / static_cast<double>(state.time)*wallSec;
         if (!(rem >= 0) || !std::isfinite(rem)) rem = 0;
         const long sec = static_cast<long>(rem + 0.5);
         std::snprintf
@@ -710,39 +852,45 @@ PetscErrorCode RunLoop::report(const char* tag)
 
     //- Header widths are taken from the data format string itself, so the
     //- two can never drift apart.
-    if (nReportRows % 50 == 0)
+    if (reportRowCount % 50 == 0)
     {
         std::printf
         (
-            "%7s %11s %10s %8s %10s %9s %9s %9s %9s %9s %9s %9s\n",
-            "step", "t [s]", "dt [s]", "wall[s]", "parcels", "ETA",
-            "|drho|", "|drhoU|", "|drhoE|", "minRho", "hits/stp", "abs/stp"
+            "%8s  %10s  %10s  %8s  %10s  %8s  %9s  %9s  %9s  %9s  %6s  %6s\n",
+            "step", "t[s]", "dt[s]", "wall[s]", "parcels", "ETA",
+            "|drho|", "|drhoU|", "|drhoE|", "minRho", "hits", "abs"
+        );
+        std::printf
+        (
+            "%8s  %10s  %10s  %8s  %10s  %8s  %9s  %9s  %9s  %9s  %6s  %6s\n",
+            "------", "----------", "----------", "--------", "----------",
+            "--------", "---------", "---------", "---------", "---------",
+            "------", "------"
         );
         std::fflush(stdout);
     }
     std::printf
     (
-        "%7d %11.4e %10.3e %8.1f %10.2e %9s %9.2e %9.2e %9.2e %9.2e %9d %9d\n",
-        static_cast<int>(st.step),
-        static_cast<double>(st.time),
+        "%8d  %10.4e  %10.4e  %8.1f  %10.4e  %8s  %9.3e  %9.3e  %9.3e  %9.3e  %6d  %6d\n",
+        static_cast<int>(state.step),
+        static_cast<double>(state.time),
         static_cast<double>(lastDt),
         wallSec,
-        static_cast<double>(nPar),
+        static_cast<double>(particleCount),
         etaStr,
         static_cast<double>(diag.lastDrho),
         static_cast<double>(diag.lastDrhoU),
         static_cast<double>(diag.lastDrhoE),
         static_cast<double>(diag.lastMinRho),
-        static_cast<int>(nEsc),
-        static_cast<int>(nColl)
+        static_cast<int>(symmetryHitCount),
+        static_cast<int>(relaxationSinkCount)
     );
     std::fflush(stdout);
-    ++nReportRows;
+    ++reportRowCount;
 
     return PETSC_SUCCESS;
 }
 
-//- Ported from Solver::writeState.
 PetscErrorCode RunLoop::writeState(const std::string& filename)
 {
     //- Audit fields: the decomposition U = U_W + U_P of the snapshot and the
@@ -750,89 +898,130 @@ PetscErrorCode RunLoop::writeState(const std::string& filename)
     std::vector<PetscInt> cellRank(mesh.nCells, -1);
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        if (mesh.owned(c))
+        if (mesh.isOwned(c))
         {
             cellRank[c] = static_cast<PetscInt>(PetscGlobalRank);
         }
     }
+    const std::string base = output.collectionStem(props.outputFile);
     PetscCall
     (
         writer.writeSnapshot
         (
-            filename, st.total, wave.wallDiag, st.time,
-            &st.waveMoments, &ws.particleMoments, &cellRank
+            filename, state.total, wave.wallDiag, state.time,
+            &state.waveMoments, &stepWorkspace.particleMoments, &cellRank, &base
         )
     );
 
-    if (props.steadyAverage && meanW > 0
-        && st.time >= props.steadyAverageEnd*(1.0 - 1.0e-12))
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode RunLoop::writeMeanState(const std::string& filename)
+{
+    std::vector<ConservedState> mean(mesh.nCells, ConservedState());
+    const Real inv = 1.0/meanWeight;
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        std::vector<Cons> mean(mesh.nCells, Cons());
-        const Real inv = 1.0/meanW;
-        for (PetscInt c = 0; c < mesh.nCells; ++c)
-        {
-            if (!mesh.owned(c)) continue;
-            mean[c].rho    = meanAccum[c].rho*inv;
-            mean[c].rhoU.x = meanAccum[c].rhoU.x*inv;
-            mean[c].rhoU.y = meanAccum[c].rhoU.y*inv;
-            mean[c].rhoU.z = meanAccum[c].rhoU.z*inv;
-            mean[c].rhoE   = meanAccum[c].rhoE*inv;
-        }
-        std::string meanFile = filename;
-        const std::size_t dot = meanFile.rfind('.');
-        if (dot != std::string::npos) meanFile.insert(dot, "_mean");
-        PetscCall(writer.writeState(meanFile, mean));
+        if (!mesh.isOwned(c)) continue;
+        mean[c].rho    = meanAccum[c].rho*inv;
+        mean[c].rhoU.x = meanAccum[c].rhoU.x*inv;
+        mean[c].rhoU.y = meanAccum[c].rhoU.y*inv;
+        mean[c].rhoU.z = meanAccum[c].rhoU.z*inv;
+        mean[c].rhoE   = meanAccum[c].rhoE*inv;
     }
 
+    std::vector<WallProps::Data> wallMean;
+    for (PetscInt f = 0; f < mesh.nFaces; ++f)
+    {
+        if (mesh.faceKind[f] != FaceKind::boundary) continue;
+        const PetscInt o = mesh.faceOwner[f];
+        if (o < 0 || !mesh.isOwned(o)) continue;
+        if (wallMeanWeight[f] <= VSMALL_) continue;
+        WallProps::Data d = wallMeanAccum[f];
+        WallProps::mean(d, wallMeanAccum[f], wallMeanWeight[f]);
+        wallMean.push_back(d);
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path inPath(filename);
+    fs::path meanPath = inPath;
+    if (inPath.has_extension())
+    {
+        meanPath = inPath.parent_path()
+                 / (inPath.stem().string() + "_mean" + inPath.extension().string());
+    }
+    else
+    {
+        meanPath = inPath.parent_path()
+                 / (inPath.filename().string() + "_mean");
+    }
+    const std::string meanFile = meanPath.string();
+    const std::string meanBase = output.collectionStem(meanFile);
+    PetscCall(writer.writeSnapshot
+    (
+        meanFile, mean, wallMean,
+        static_cast<double>(props.averageEndTime),
+        nullptr, nullptr, nullptr, &meanBase
+    ));
+    LOG
+    (
+        0, "[onlineAverage] wrote complete mean over [%.6e, %.6e] s "
+        "(%d step samples, cell weight %.6e s, %zu local wall faces)",
+        static_cast<double>(props.averageStartTime),
+        static_cast<double>(props.averageEndTime), meanSampleCount,
+        static_cast<double>(meanWeight), wallMean.size()
+    );
     return PETSC_SUCCESS;
 }
 
 PetscErrorCode RunLoop::writeRestart(const std::string& filename)
 {
-    return restart.write(filename, st.step, st.time);
+    return restart.write(filename, state.step, state.time);
 }
 
-//- Ported from Solver::readRestart.
 PetscErrorCode RunLoop::readRestart(const std::string& filename)
 {
-    PetscCall(restart.read(filename, st.step, st.time));
+    PetscCall(restart.read(filename, state.step, state.time));
+
+    //- Online mean accumulators are deliberately not in the v3 restart.  Do
+    //- not label a post-start fragment as a complete requested-window mean.
+    meanRestartWarning = props.onlineAverage
+        && state.time > props.averageStartTime + 1.0e-14;
 
     //- The restart carries the parcel population of the saved step, so the
     //- channel must not seed P^0 from a fresh Maxwellian.
     particles.skipInitialSample();
 
-    //- Rebuild the kinetic context and the frozen step arrays on the restored
-    //- state (was derived.invalidate() + the priming sequence).  The stored
-    //- wave book is superseded by the residual wave = tot - wp of Eq.(80).
-    PetscCall(particles.particleMoments(ws.particleMoments));
-    PetscCall(kinetics.build(ws.kinetic, st.total, st.step, st.time));
-    PetscCall(kinetics.prepare(ws, ws.kinetic, st, st.particles, recon, 0.0));
-    committer.updateWaveBooks(st, ws.particleMoments);
-    PetscCall(ghost.commit(st.total));
+    //- Rebuild the kinetic context and frozen step arrays on the restored
+    //- state; the stored wave stateTotals is superseded by Eq.(80).
+    PetscCall(particles.particleMoments(stepWorkspace.particleMoments));
+    PetscCall(kinetics.build(stepWorkspace.kinetic, state.total, state.step, state.time));
+    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, state.particles, reconstruction, 0.0));
+    committer.updateWaveMoments(state, stepWorkspace.particleMoments);
+    PetscCall(ghost.commit(state.total));
 
     LOG
     (
         0, "[io] read restart '%s' (step %d, t=%.6e, %d parcels)",
-        filename.c_str(), static_cast<int>(st.step),
-        static_cast<double>(st.time),
-        static_cast<int>(st.particles.count())
+        filename.c_str(), static_cast<int>(state.step),
+        static_cast<double>(state.time),
+        static_cast<int>(state.particles.count())
     );
 
     return PETSC_SUCCESS;
 }
 
-//- Ported from the end-of-run audit of main.C.
 PetscErrorCode RunLoop::finalAudit()
 {
-    Totals book, part;
-    PetscCall(bookTotals(mesh, st.total, book));
-    PetscCall(bookTotals(mesh, ws.particleMoments, part));
+    ConservedTotals stateTotals, particleTotals;
+    PetscCall(sumConservedTotals(mesh, state.total, stateTotals));
+    PetscCall(sumConservedTotals(mesh, stepWorkspace.particleMoments, particleTotals));
 
-    const double seconds = MPI_Wtime() - wallStart;
+    const double seconds = MPI_Wtime() - wallStartTime;
 
     //- count() is the RANK-LOCAL population; the summary must not quote it
     //- as the global parcel count.
-    PetscInt nParG = st.particles.count();
+    PetscInt nParG = state.particles.count();
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, &nParG, 1, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
@@ -841,8 +1030,8 @@ PetscErrorCode RunLoop::finalAudit()
     (
         0,
         "[main] done: steps=%d t=%.6e particles=%d wall=%.3f s",
-        static_cast<int>(st.step),
-        static_cast<double>(st.time),
+        static_cast<int>(state.step),
+        static_cast<double>(state.time),
         static_cast<int>(nParG),
         seconds
     );
@@ -850,21 +1039,21 @@ PetscErrorCode RunLoop::finalAudit()
     (
         0,
         "[main] drift: mass=%.12e energy=%.12e (initial m=%.12e e=%.12e)",
-        static_cast<double>(book.mass - mass0),
-        static_cast<double>(book.energy - energy0),
-        static_cast<double>(mass0), static_cast<double>(energy0)
+        static_cast<double>(stateTotals.mass - initialMass),
+        static_cast<double>(stateTotals.energy - initialEnergy),
+        static_cast<double>(initialMass), static_cast<double>(initialEnergy)
     );
     //- The particle channel against the macroscopic ledger: the wave
-    //- channel is book - particle, so this line is the split audit.
+    //- channel is stateTotals - particle, so this line is the split audit.
     LOG
     (
         0,
-        "[main] particle channel: m=%.12e e=%.12e (book m=%.12e "
+        "[main] particle channel: m=%.12e e=%.12e (stateTotals m=%.12e "
         "e=%.12e)",
-        static_cast<double>(part.mass),
-        static_cast<double>(part.energy),
-        static_cast<double>(book.mass),
-        static_cast<double>(book.energy)
+        static_cast<double>(particleTotals.mass),
+        static_cast<double>(particleTotals.energy),
+        static_cast<double>(stateTotals.mass),
+        static_cast<double>(stateTotals.energy)
     );
     //- B3 vacuum projection ledger (an event is one cell-step).
     PetscInt nProj = diag.vacuumProjections;
@@ -872,7 +1061,7 @@ PetscErrorCode RunLoop::finalAudit()
     (
         MPI_IN_PLACE, &nProj, 1, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
     ));
-    Real vac[2] = {diag.vacLedgerMass, diag.vacLedgerEnergy};
+    Real vac[2] = {diag.vacuumLedgerMass, diag.vacuumLedgerEnergy};
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, vac, 2, MPIU_REAL, MPI_SUM, PETSC_COMM_WORLD
@@ -887,8 +1076,8 @@ PetscErrorCode RunLoop::finalAudit()
     //- B4 wave-limiter activity.
     PetscInt lim[5] =
     {
-        diag.thetaCells, diag.thetaFaces, diag.backtracks,
-        diag.posCells, diag.posFaces
+        diag.thetaLimitedCells, diag.thetaLimitedFaces, diag.backtrackedCells,
+        diag.positivityLimitedCells, diag.positivityLimitedFaces
     };
     PetscCallMPI(MPI_Allreduce
     (
@@ -896,8 +1085,8 @@ PetscErrorCode RunLoop::finalAudit()
     ));
     LOG
     (
-        0, "[main] wave limiter: thetaCells=%d thetaFaces=%d "
-        "backtrack=%d posCells=%d posFaces=%d",
+        0, "[main] wave limiter: thetaLimitedCells=%d thetaLimitedFaces=%d "
+        "backtrack=%d positivityLimitedCells=%d positivityLimitedFaces=%d",
         static_cast<int>(lim[0]), static_cast<int>(lim[1]),
         static_cast<int>(lim[2]), static_cast<int>(lim[3]),
         static_cast<int>(lim[4])
@@ -914,14 +1103,14 @@ PetscErrorCode RunLoop::finalAudit()
     );
     //- interfaceState fallbacks (must be zero in healthy runs) and B4
     //- base states the factor cannot repair.
-    PetscInt ifb[2] = {diag.ifFallbacks, diag.baseBad};
+    PetscInt ifb[2] = {diag.interfaceFallbacks, diag.invalidBaseCells};
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, ifb, 2, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
     ));
     LOG
     (
-        0, "[main] interface fallback: events=%d baseBad=%d",
+        0, "[main] interface fallback: events=%d invalidBaseCells=%d",
         static_cast<int>(ifb[0]), static_cast<int>(ifb[1])
     );
     //- B4 envelope-clamp activity (cell visits).
@@ -941,6 +1130,7 @@ PetscErrorCode RunLoop::finalAudit()
         0, "[main] envelope clamps: T=%d |U|=%d (cell visits)",
         static_cast<int>(cl[0]), static_cast<int>(cl[1])
     );
+
     //- B4 conservation audit.  Both channels are metered at the
     //- boundary (wave + parcel mass and energy) as is the vacuum
     //- projection, so the residual is a genuine defect of the discrete
@@ -965,14 +1155,14 @@ PetscErrorCode RunLoop::finalAudit()
             PETSC_COMM_WORLD
         )
     );
-    const Real defectM = (book.mass - mass0) + vac[0] + boundOut;
+    const Real defectM = (stateTotals.mass - initialMass) + vac[0] + boundOut;
 
     //- No model term is subtracted here: the total state is advanced by the
     //- metered wave and parcel fluxes only, so both residuals are genuine
     //- defects of the discrete update.
-    const Real defectE = (book.energy - energy0) + vac[1] + boundEnergyOut;
-    const Real scaleM = std::max(Real(1.0), std::fabs(mass0));
-    const Real scaleE = std::max(Real(1.0), std::fabs(energy0));
+    const Real defectE = (stateTotals.energy - initialEnergy) + vac[1] + boundEnergyOut;
+    const Real scaleM = std::max(Real(1.0), std::fabs(initialMass));
+    const Real scaleE = std::max(Real(1.0), std::fabs(initialEnergy));
     const bool massOk = std::fabs(defectM) <= props.defectTol*scaleM;
     const bool energyOk = std::fabs(defectE) <= props.defectTol*scaleE;
     LOG

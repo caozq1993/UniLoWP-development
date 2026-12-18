@@ -27,7 +27,7 @@ struct StepFrame
     const KineticFrame* kinetic = nullptr;
 
     //- Start-of-step total state U^n (owned + ghost).
-    const std::vector<Cons>* total = nullptr;
+    const std::vector<ConservedState>* total = nullptr;
 
     //- Eq.(66) particle source factor and its finite-difference context.
     const std::vector<Real>* alphaSrc        = nullptr;
@@ -36,7 +36,7 @@ struct StepFrame
 
     //- Eq.(4) relaxation target and the limited in-cell gradient it uses.
     const std::vector<RelaxTarget>* target = nullptr;
-    const std::vector<CellGrad>*    cgrad  = nullptr;
+    const std::vector<CellGradient>*    cellGradients  = nullptr;
 
     //- Per-cell parcel mass and live-count targets.
     const std::vector<Real>* parcelMassCell    = nullptr;
