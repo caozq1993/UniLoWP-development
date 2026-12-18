@@ -1,20 +1,9 @@
 """Nozzle: near-axis density profile vs the digitised Bykov 2023 DSMC data.
 
-The REF/n-n0.txt second column IS the linear n/n0; the "log(y)" header is
-the extractor's mislabel and must NOT be decoded with 10**(y-1) (that would
-double-log the curve and inflate the x/dp > 3 tail from 0.052 to 0.113).
-
-Axis data come from the raw solver h5 (time-averaged mean field) read
-through wpd_io.paraview_line, which reproduces the ParaView plot-over-line
-pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
-y=z=0 ray) - the exact pipeline the reference figures use.
-
-Read:  output_ghostcell160/<stem>_mean.h5 (latest), REF/n-n0.txt
+Read:  results_mean.csv, REF/n-n0.txt
 Write: figures/nozzle_axial_density.png
 """
-import glob
 import os
-import sys
 
 import numpy as np
 import matplotlib
@@ -23,18 +12,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
-import wpd_io  # noqa: E402
 
 DP = 1.0e-3
 RHO0 = 0.104011046284
 
-#- read: the latest time-averaged mean field and the reference n/n0 table
-MEAN = sorted(glob.glob(os.path.join(HERE, "output_ghostcell160", "*_mean.h5")))[-1]
+#- read: ParaView profile CSV and the reference n/n0 table
+data = np.genfromtxt(os.path.join(HERE, "results_mean.csv"),
+                     delimiter=",", names=True)
 ref = np.loadtxt(os.path.join(HERE, "REF/n-n0.txt"), skiprows=1)
-line = wpd_io.paraview_line(MEAN, -2.0e-3, 7.5e-3, y=0.0, n=1001)
-xs = line["x"] / DP
-ns = line["rho"] / RHO0
+xs = np.asarray(data["Points_0"]) / DP
+ns = np.asarray(data["rho"]) / RHO0
 
 #- plot
 fig, ax = plt.subplots(figsize=(8, 8))

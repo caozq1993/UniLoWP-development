@@ -1,16 +1,9 @@
 """Nozzle: near-axis temperature profile vs the digitised Bykov 2023 DSMC data.
 
-Axis data come from the raw solver h5 (time-averaged mean field) read
-through wpd_io.paraview_line, which reproduces the ParaView plot-over-line
-pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
-y=z=0 ray) - the exact pipeline the reference figures use.
-
-Read:  output_ghostcell160/<stem>_mean.h5 (latest), REF/T-T0.txt
+Read:  results_mean.csv, REF/T-T0.txt
 Write: figures/nozzle_axial_temperature.png
 """
-import glob
 import os
-import sys
 
 import numpy as np
 import matplotlib
@@ -19,18 +12,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
-import wpd_io  # noqa: E402
 
 DP = 1.0e-3
 T0 = 309.5
 
-#- read: the latest time-averaged mean field and the reference T/T0 table
-MEAN = sorted(glob.glob(os.path.join(HERE, "output_ghostcell160", "*_mean.h5")))[-1]
+#- read: ParaView profile CSV and the reference T/T0 table
+data = np.genfromtxt(os.path.join(HERE, "results_mean.csv"),
+                     delimiter=",", names=True)
 ref = np.loadtxt(os.path.join(HERE, "REF/T-T0.txt"), skiprows=1)
-line = wpd_io.paraview_line(MEAN, -2.0e-3, 7.5e-3, y=0.0, n=1001)
-xs = line["x"] / DP
-ts = line["T"] / T0
+xs = np.asarray(data["Points_0"]) / DP
+ts = np.asarray(data["T"]) / T0
 
 #- plot
 fig, ax = plt.subplots(figsize=(8, 8))

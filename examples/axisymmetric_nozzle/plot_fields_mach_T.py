@@ -1,12 +1,10 @@
 """Nozzle: combined field contours (top: Mach / Fast, bottom: T/T0 / cool-to-warm).
 
-Cell-centred colouring: the h5 cells correspond one-to-one to the quads of
-the ax25 Gmsh mesh (matched by centroid), so every mesh cell is drawn as a
-filled polygon with the colour of its own value (discrete colour blocks).
-The black outline uses the true mesh boundary edges, so the nozzle wall is
-crisp; the two panels share the axis line r = 0 in the middle (temperature
-panel vertically flipped, no gap between the panels). Temperature is
-normalised by the inlet temperature T0 = 309.5 K.
+Cell fields are converted to point data with ParaView's CellDatatoPointData
+rule: each mesh node gets the mean of all cells sharing it.  The point
+values are then drawn as filled contours on the triangulated mesh.
+The black outline uses the true mesh boundary edges; the two panels share
+the axis line r = 0.  Temperature is normalised by T0 = 309.5 K.
 
 Read:  output_ghostcell160/*_mean.h5 (latest time-averaged snapshot),
        axisymmetric_nozzle_2d.msh, fast_colorMap.json,
@@ -22,7 +20,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.collections import PolyCollection  # noqa: E402
+from matplotlib.tri import Triangulation  # noqa: E402
 from matplotlib.colors import (BoundaryNorm, LinearSegmentedColormap)  # noqa: E402
 from matplotlib.cm import ScalarMappable  # noqa: E402
 
@@ -88,40 +86,32 @@ qc = np.array([np.mean([nodes[k] for k in q], axis=0) for q in quads])
 _, cell2quad = cKDTree(qc).query(np.column_stack([x, r]), k=1)
 verts = [[nodes[k] for k in q] for q in quads]
 
-#- process: remove isolated MC-noise outlier cells (a few low-density
-#- wall-adjacent cells carry unphysical spikes) with a k-nearest median filter,
-#- then a Mach-conditioned pass: slow cells (Ma < 0.5, plenum / quiescent
-#- chamber gas) carry ~0.3-3% sampling noise in the time mean that crosses
-#- the T/T0 = 1.0 contour-bin edge (dark speckles); physically these regions
-#- are flat reservoir gas, so two iterative median replacements flatten them.
-#- The shear layer and the lip heating (high local Mach) keep their real
-#- gradients untouched.
-pts_c = np.column_stack([x, r])
-_, nb = cKDTree(pts_c).query(pts_c, k=9)
-Tm = np.median(T[nb], axis=1)
-T = np.where(np.abs(T - Tm) > 60.0, Tm, T)
-for _ in range(2):
-    Tm = np.median(T[nb], axis=1)
-    T = np.where(mach < 0.5, Tm, T)
 Tn = T / T0                        # normalised temperature T/T0
 
-#- per-quad values in mesh order: ParaView-equivalent CellDatatoPointData.
-#- A node value is the mean of all cells sharing the node; the displayed
-#- quad value is the mean of its four node values.  This one-ring averaging
-#- is what makes the ParaView contour look smooth: per-cell noise halves at
-#- each node and the bilinear re-average smooths residual mottling, while
-#- smooth gradients (shear layer, lip heating) pass through unchanged.
-wsum = np.zeros(max(nodes) + 1)
-msum_m = np.zeros(max(nodes) + 1)
-msum_T = np.zeros(max(nodes) + 1)
+#- process: ParaView CellDatatoPointData: average the cell values onto the
+#- mesh nodes (each node gets the mean of all cells sharing it).
+node_ids = sorted(nodes)
+node_index = {nid: i for i, nid in enumerate(node_ids)}
+node_xy = np.array([nodes[nid] for nid in node_ids], dtype=float)
+node_mach = np.zeros(len(node_ids))
+node_Tn = np.zeros(len(node_ids))
+node_count = np.zeros(len(node_ids))
 for i in range(len(x)):
     for k in quads[cell2quad[i]]:
-        wsum[k] += 1
-        msum_m[k] += mach[i]
-        msum_T[k] += Tn[i]
-wsafe = np.maximum(wsum, 1)
-mach_q = np.array([np.mean((msum_m/wsafe)[q]) for q in quads])
-Tn_q = np.array([np.mean((msum_T/wsafe)[q]) for q in quads])
+        j = node_index[k]
+        node_mach[j] += mach[i]
+        node_Tn[j] += Tn[i]
+        node_count[j] += 1.0
+node_mach /= np.maximum(node_count, 1.0)
+node_Tn /= np.maximum(node_count, 1.0)
+
+#- triangulate each quad into two triangles for contour drawing on point data
+tris = []
+for q in quads:
+    a, b, c, d = (node_index[k] for k in q)
+    tris.append((a, b, c))
+    tris.append((a, c, d))
+tri = Triangulation(node_xy[:, 0], node_xy[:, 1], np.asarray(tris))
 
 #- boundary edges belong to exactly one quad -> black outline segments
 cnt = {}
@@ -147,20 +137,18 @@ Tlev = np.array([0.1, 0.2, 0.3,0.4, 0.5, 0.6,0.7, 0.8, 0.9, 1.0, 1.1])
 mnorm = BoundaryNorm(mlev, fast.N, clip=True)
 Tnorm = BoundaryNorm(Tlev, c2w.N, clip=True)
 
-#- plot: filled mesh cells, Mach above the shared axis, T/T0 below (flipped)
+#- plot: point-data contours, Mach above the shared axis, T/T0 below (flipped)
 fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
-pc0 = PolyCollection(verts, facecolors=fast(mnorm(mach_q)),
-                     edgecolors="face", linewidths=0.3)
-axes[0].add_collection(pc0)
-pc1 = PolyCollection(verts, facecolors=c2w(Tnorm(Tn_q)),
-                     edgecolors="face", linewidths=0.3)
-axes[1].add_collection(pc1)
+axes[0].tricontourf(tri, node_mach, levels=mlev, cmap=fast, norm=mnorm,
+                    extend="both")
+axes[1].tricontourf(tri, node_Tn, levels=Tlev, cmap=c2w, norm=Tnorm,
+                    extend="both")
 #- crisp nozzle outline (true mesh boundary) on both panels
 for ax in axes:
     ax.plot(lseg_x, lseg_r, color="k", lw=1.2)
-for ax, val, lev, cm, norm, lab in (
-        (axes[0], mach_q, mlev, fast, mnorm, "Mach number"),
-        (axes[1], Tn_q, Tlev, c2w, Tnorm, "T / $T_0$")):
+for ax, lev, cm, norm, lab in (
+        (axes[0], mlev, fast, mnorm, "Mach number"),
+        (axes[1], Tlev, c2w, Tnorm, "T / $T_0$")):
     ax.set_aspect("equal")
     ax.set_ylabel("r/$d_p$", fontsize=16)
     ax.tick_params(labelsize=16)

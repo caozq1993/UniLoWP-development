@@ -1,16 +1,9 @@
 """Nozzle: near-axis Mach profile vs the digitised Bykov 2023 DSMC data.
 
-Axis data come from the raw solver h5 (time-averaged mean field) read
-through wpd_io.paraview_line, which reproduces the ParaView plot-over-line
-pipeline (CellDatatoPointData + shape-function probing, 1001 samples on the
-y=z=0 ray) - the exact pipeline the reference figures use.
-
-Read:  output_ghostcell160/<stem>_mean.h5 (latest), REF/Ma.txt
+Read:  results_mean.csv, REF/Ma.txt
 Write: figures/nozzle_axial_mach.png
 """
-import glob
 import os
-import sys
 
 import numpy as np
 import matplotlib
@@ -19,20 +12,21 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
-import wpd_io  # noqa: E402
 
 DP = 1.0e-3
 GAMMA = 5.0 / 3.0
 RGAS = 208.13
 
-#- read: the latest time-averaged mean field and the reference Mach table
-MEAN = sorted(glob.glob(os.path.join(HERE, "output_ghostcell160", "*_mean.h5")))[-1]
+#- read: ParaView profile CSV and the reference Mach table
+data = np.genfromtxt(os.path.join(HERE, "results_mean.csv"),
+                     delimiter=",", names=True)
 ref = np.loadtxt(os.path.join(HERE, "REF/Ma.txt"), skiprows=1)
-line = wpd_io.paraview_line(MEAN, -2.0e-3, 7.5e-3, y=0.0, n=1001)
-xs = line["x"] / DP
-spd = np.sqrt(line["u"]**2 + line["v"]**2 + line["w"]**2)
-ms = spd / np.sqrt(GAMMA*RGAS*np.maximum(line["T"], 1e-9))
+xs = np.asarray(data["Points_0"]) / DP
+u = np.asarray(data["u"])
+v = np.asarray(data["v"])
+T = np.asarray(data["T"])
+spd = np.hypot(u, v)
+ms = spd / np.sqrt(GAMMA * RGAS * np.maximum(T, 1e-9))
 
 #- plot
 fig, ax = plt.subplots(figsize=(8, 8))
