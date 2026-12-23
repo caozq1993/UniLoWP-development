@@ -61,7 +61,7 @@ def main():
     fig, ax = plt.subplots(figsize=(6.4, 6.4), dpi=160)
     ax.plot(x, sim, "-", color="#b2182b", lw=1.6, label="UniLoWP")
     ax.plot(ref[:, 0], ref[:, 1], "s", ms=6.0, ls="none", color="#2166ac",
-            label="Reference")
+            label="UGKWP")
     ax.set_xlabel(r"$x$", fontsize=16)
     ax.set_ylabel("Normalized density", fontsize=16)
     ax.set_xlim(-25.0, 25.0)

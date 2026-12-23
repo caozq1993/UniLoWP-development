@@ -6,7 +6,7 @@ values are then drawn as filled contours on the triangulated mesh.
 The black outline uses the true mesh boundary edges; the two panels share
 the axis line r = 0.  Temperature is normalised by T0 = 309.5 K.
 
-Read:  output_ghostcell160/*_mean.h5 (latest time-averaged snapshot),
+Read:  output_redesign120/*_mean.h5 (latest time-averaged snapshot),
        axisymmetric_nozzle_2d.msh, fast_colorMap.json,
        coolToWarm_colorMap.json
 Write: figures/nozzle_field_mach_T.png
@@ -35,7 +35,7 @@ T0 = 309.5
 
 #- read: mean fields and the two colormaps (latest time-averaged snapshot)
 import glob
-MEAN = sorted(glob.glob(os.path.join(HERE, "output_ghostcell160", "*_mean.h5")))[-1]
+MEAN = sorted(glob.glob(os.path.join(HERE, "output_redesign120", "*_mean.h5")))[-1]
 d = wpd_io.load_fields(MEAN)
 x = np.asarray(d["x"]) / DP
 r = np.hypot(np.asarray(d["y"]), np.asarray(d["z"])) / DP

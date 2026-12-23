@@ -14,6 +14,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+OUTDIR = os.environ.get("WPD_OUTPUT_DIR", "output")
+FIGDIR = os.environ.get("WPD_FIGURE_DIR", "figures")
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 import wpd_io  # noqa: E402
 
@@ -27,7 +29,7 @@ ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/temperature_dsmc.txt"),
 
 #- read the raw h5 mesh and reproduce ParaView's pipeline
 #- (CellDatatoPointData + shape-function probing on the stagnation line)
-h5_path = os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5")
+h5_path = os.path.join(HERE, OUTDIR, "cyl_m5_r0p01_kn01_quad_mean.h5")
 line = wpd_io.paraview_line(h5_path, -0.1, -R0, y=0.0, n=400)
 xs = line["x"]
 
@@ -45,8 +47,8 @@ ax.tick_params(labelsize=16)
 ax.grid(alpha=0.5)
 ax.legend(fontsize=16)
 ax.set_xlim(-0.1,)
-os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures",
+os.makedirs(os.path.join(HERE, FIGDIR), exist_ok=True)
+fig.savefig(os.path.join(HERE, FIGDIR,
             "cylinder_stagline_kn01_T.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_stagline_kn01_T.png")
+print("wrote " + FIGDIR + "/cylinder_stagline_kn01_T.png")

@@ -20,6 +20,8 @@ from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+OUTDIR = os.environ.get("WPD_OUTPUT_DIR", "output")
+FIGDIR = os.environ.get("WPD_FIGURE_DIR", "figures")
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 import wpd_io  # noqa: E402
 
@@ -28,7 +30,7 @@ GAMMA = 5.0 / 3.0
 RGAS = 208.13
 
 #- read: cell-centred fields and the Fast colormap
-d = wpd_io.load_fields(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5"))
+d = wpd_io.load_fields(os.path.join(HERE, OUTDIR, "cyl_m5_r0p01_kn01_quad_mean.h5"))
 x = np.asarray(d["x"]) / R
 y = np.asarray(d["y"]) / R
 T = np.asarray(d["T"])
@@ -57,12 +59,14 @@ far = np.hypot(x, y) > 5.0
 Mm = np.where(far, Mm29, Mm9)
 mach = np.where(np.abs(mach - Mm) > 0.2, Mm, mach)
 
-#- rebuild the O-grid topology: 60 rings x 80 sectors of 4.5 deg
+#- rebuild the O-grid topology: detect the ring/sector counts from the mesh
 r = np.hypot(x, y)
 th = np.degrees(np.arctan2(y, x))                 # (-180, 180]
-ring_r = np.sort(np.unique(np.round(r, 3)))       # 60 ring radii
-NR, NS = len(ring_r), 80
-iring = np.searchsorted(ring_r, np.round(r, 3))
+ring_r = np.sort(np.unique(np.round(r, 8)))       # distinct ring radii
+NR = len(ring_r)
+NS = len(r) // NR
+assert NR * NS == len(r), "O-grid cell count is not ring*sector"
+iring = np.searchsorted(ring_r, np.round(r, 8))
 isec = np.floor((th + 180.0) / 360.0 * NS).astype(int)   # 0..79
 assert iring.max() == NR - 1 and isec.min() >= 0 and isec.max() <= NS - 1
 
@@ -110,8 +114,8 @@ ax.set_ylabel("$y/R$", fontsize=16)
 ax.tick_params(labelsize=16)
 cb = fig.colorbar(cf, ax=ax, extend='both', ticks=[0, 1.25, 2.5, 3.75, 5])
 cb.ax.tick_params(labelsize=16)
-os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures",
+os.makedirs(os.path.join(HERE, FIGDIR), exist_ok=True)
+fig.savefig(os.path.join(HERE, FIGDIR,
             "cylinder_ma_kn01.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_ma_kn01.png")
+print("wrote " + FIGDIR + "/cylinder_ma_kn01.png")

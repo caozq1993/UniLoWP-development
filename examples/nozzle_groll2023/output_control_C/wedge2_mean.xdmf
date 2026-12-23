@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="wedge2_mean" GridType="Collection" CollectionType="Temporal">
+      <Grid Name="t0.0015" GridType="Uniform">
+        <Time Value="0.0015"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="8050">
+          <DataItem Dimensions="8050 8" NumberType="Int" Precision="4" Format="HDF">wedge2_mean.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="16688 3" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="8050" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="8050" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="8050" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="8050" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="8050" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="8050" NumberType="Float" Precision="4" Format="HDF">wedge2_mean.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+    </Grid>
+  </Domain>
+</Xdmf>

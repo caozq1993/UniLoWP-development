@@ -114,7 +114,7 @@ inline bool conservedToPrimitive
         return false;
     }
 
-    const Real eInt = W.rhoE - 0.5*magSqr(W.rhoU)/W.rho;
+    const Real eInt = internalEnergyDensity(W);
     if (!(eInt > 0) || !std::isfinite(eInt)) return false;
 
     const Real T = (gas.gamma() - 1.0)*eInt/(W.rho*gas.R);

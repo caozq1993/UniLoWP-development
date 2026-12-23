@@ -65,7 +65,8 @@ public:
         const PetscInt           stepIn,
         const Real               timeIn,
         const Real               dtIn,
-        const std::vector<ConservedState>& total
+        const std::vector<ConservedState>& total,
+        const std::vector<CellMode>& cellMode
     ) const
     {
         StepFrame stepFrame;
@@ -74,6 +75,7 @@ public:
         stepFrame.dt   = dtIn;
         stepFrame.kinetic            = &kinetic;
         stepFrame.total              = &total;
+        stepFrame.cellMode           = &cellMode;
         stepFrame.alphaSrc           = &alphaSrc;
         stepFrame.horizonTimeRate    = &horizonTimeRate;
         stepFrame.horizonTimeGrad    = &horizonTimeGrad;

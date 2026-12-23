@@ -9,7 +9,7 @@
 #include "infra/mesh.H"
 #include "numerics/boundaryClosure.H"
 #include "numerics/reconstruction.H"
-#include "operators/particle/particleOperator.H"
+#include "operators/particle/particleBackend.H"
 #include "operators/wave/waveOperator.H"
 #include "state/boundaryRuntime.H"
 #include "state/runState.H"
@@ -39,7 +39,7 @@ public:
         BoundaryRuntime&   boundaryIn,
         Reconstruction&    reconstructionIn,
         GhostExchange&     ghostIn,
-        ParticleOperator&  particlesIn,
+        ParticleBackend&   particlesIn,
         WaveOperator&      waveIn,
         Committer&         committerIn,
         StepWorkspace&     stepWorkspaceIn
@@ -69,7 +69,7 @@ private:
     BoundaryRuntime&   boundary;
     Reconstruction&    reconstruction;
     GhostExchange&     ghost;
-    ParticleOperator&  particles;
+    ParticleBackend&   particles;
     WaveOperator&      wave;
     Committer&         committer;
     StepWorkspace&     stepWorkspace;

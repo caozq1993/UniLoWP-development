@@ -337,21 +337,21 @@ PetscErrorCode parsePatchKind
     out = PatchKind::undefined;
     if (s == "symmetry")      { out = PatchKind::symmetry;      return PETSC_SUCCESS; }
     if (s == "wedge")         { out = PatchKind::wedge;         return PETSC_SUCCESS; }
-    if (s == "slipWall")      { out = PatchKind::slipWall;      return PETSC_SUCCESS; }
+    if (s == "adiabaticSpecularWall")  { out = PatchKind::adiabaticSpecularWall;  return PETSC_SUCCESS; }
     if (s == "isothermalWall"){ out = PatchKind::isothermalWall; return PETSC_SUCCESS; }
     if (s == "inlet")         { out = PatchKind::inlet;         return PETSC_SUCCESS; }
     if (s == "subsonicInlet") { out = PatchKind::subsonicInlet; return PETSC_SUCCESS; }
     if (s == "reservoir")     { out = PatchKind::reservoir;     return PETSC_SUCCESS; }
-    if (s == "outlet")        { out = PatchKind::outlet;        return PETSC_SUCCESS; }
-    if (s == "vacuum")        { out = PatchKind::vacuum;        return PETSC_SUCCESS; }
-    if (s == "periodic")      { out = PatchKind::periodic;      return PETSC_SUCCESS; }
+    if (s == "outlet")             { out = PatchKind::outlet;             return PETSC_SUCCESS; }
+    if (s == "zeroGradientOutlet") { out = PatchKind::zeroGradientOutlet; return PETSC_SUCCESS; }
+    if (s == "periodic")           { out = PatchKind::periodic;           return PETSC_SUCCESS; }
 
     PetscCheck
     (
         false, comm, PETSC_ERR_ARG_WRONG,
         "unknown patch type '%s' "
-        "(symmetry|wedge|slipWall|isothermalWall|inlet|subsonicInlet"
-        "|reservoir|outlet|vacuum|periodic)",
+        "(symmetry|wedge|adiabaticSpecularWall|isothermalWall|inlet|subsonicInlet"
+        "|reservoir|outlet|zeroGradientOutlet|periodic)",
         s.c_str()
     );
     return PETSC_SUCCESS;
@@ -914,9 +914,21 @@ PetscErrorCode readProperties
         {
             PetscCheck
             (
-                (spec.rho > 0.0) == (spec.T > 0.0), comm, PETSC_ERR_ARG_WRONG,
-                "%s: give both .rho and .T for a pressure outlet, or neither "
-                "for a zero-gradient outlet", key.c_str()
+                spec.rho > 0.0 && spec.T > 0.0, comm, PETSC_ERR_ARG_WRONG,
+                "%s (outlet) requires positive .rho and .T for the ambient "
+                "pressure state; use zeroGradientOutlet for outflow "
+                "extrapolation", key.c_str()
+            );
+        }
+        if (kind == PatchKind::zeroGradientOutlet)
+        {
+            PetscCheck
+            (
+                !(spec.rho > 0.0) && !(spec.T > 0.0)
+                && spec.rho == 0.0 && spec.T == 0.0,
+                comm, PETSC_ERR_ARG_WRONG,
+                "%s (zeroGradientOutlet) does not accept .rho or .T",
+                key.c_str()
             );
         }
         spec.accommodation = getReal
@@ -1076,10 +1088,10 @@ PetscErrorCode readProperties
 
     PetscCheck(props.dim == 2 || props.dim == 3, comm,
                PETSC_ERR_ARG_WRONG, "dim must be 2 or 3");
-    PetscCheck(props.R > 0 && props.nDOF >= 3 && props.nDOF <= 5, comm,
+    PetscCheck(props.R > 0 && props.nDOF >= 3 && props.nDOF <= 6, comm,
                PETSC_ERR_ARG_WRONG,
-               "invalid gas model: nDOF must be in [3,5] (total degrees of "
-               "freedom; 3 monatomic, 5 diatomic)");
+               "invalid gas model: nDOF must be in [3,6] (total degrees of "
+               "freedom; 3 monatomic, 5 diatomic, 6 polyatomic)");
     PetscCheck(props.gammaOverride == 0.0 || props.gammaOverride > 1.0, comm,
                PETSC_ERR_ARG_WRONG,
                "invalid gas model: gamma override must be > 1 (or omit it)");
@@ -1268,8 +1280,8 @@ PetscErrorCode Props::validate() const
     );
     PetscCheck
     (
-        nDOF >= 3 && nDOF <= 5, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONG,
-        "nDOF must be in [3,5] (total degrees of freedom)"
+        nDOF >= 3 && nDOF <= 6, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONG,
+        "nDOF must be in [3,6] (total degrees of freedom)"
     );
     PetscCheck
     (

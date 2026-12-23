@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -57,7 +58,7 @@ RunLoop::RunLoop(Mesh& meshIn, const Props& propsIn)
     reconstruction(meshIn, meshIn.dim, gas),
     kinetics(meshIn, propsIn, gas),
     timeControl(),
-    particles(meshIn, propsIn, gas, boundaryConditions, boundary, state.particles, particleWorkspace),
+    particles(meshIn, propsIn, gas, state.particles, particleWorkspace),
     wave(meshIn, propsIn, gas, boundaryConditions, reconstruction, state, stepWorkspace, particleWorkspace, boundary),
     committer(meshIn, gas),
     stepper(meshIn, propsIn, gas, boundaryConditions, boundary, reconstruction, ghost,
@@ -67,7 +68,10 @@ RunLoop::RunLoop(Mesh& meshIn, const Props& propsIn)
     output(propsIn),
     nComponents(meshIn.dim + 2),
     wallStartTime(MPI_Wtime())
-{}
+{
+    //- Kinetics consumes the particle heat flux through the Rust backend.
+    kinetics.setParticleBackend(&particles);
+}
 
 PetscErrorCode RunLoop::initialize()
 {
@@ -172,7 +176,7 @@ PetscErrorCode RunLoop::initialize()
             {
                 const ConservedState& w = state.total[c];
                 if (!(w.rho >= rhoMax) || !(w.rho > 0)) continue;
-                const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+                const Real eInt = internalEnergyDensity(w);
                 if (eInt > 0)
                 {
                     Tmax = std::max
@@ -193,12 +197,14 @@ PetscErrorCode RunLoop::initialize()
         lambdaRef = props.meanFreePath(rhoRef);
     }
 
+    PetscCall(initializeQuietBackground(rhoRef, TRef));
+
     PetscCall(particles.particleMoments(stepWorkspace.particleMoments));
 
     //- Prime the kinetic context and frozen step arrays on the initial state
     //- before the first wave/particle exchange.
     PetscCall(kinetics.build(stepWorkspace.kinetic, state.total, state.step, state.time));
-    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, state.particles, reconstruction, 0.0));
+    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, reconstruction, 0.0));
     committer.updateWaveMoments(state, stepWorkspace.particleMoments);
     PetscCall(ghost.commit(state.total));
     PetscCall(ghost.refresh(state.total));
@@ -229,6 +235,294 @@ PetscErrorCode RunLoop::initialize()
     RAW("  rhoRange        = [%.6e, %.6e] kg/m^3",
         static_cast<double>(rhoMin), static_cast<double>(rhoMax));
 
+    return PETSC_SUCCESS;
+}
+
+PetscErrorCode RunLoop::initializeQuietBackground(const Real rhoRef, const Real TRef)
+{
+    const char* quietEnv = std::getenv("WPD_QUIET_BACKGROUND");
+    bool quietEnabled = true;
+    if (quietEnv != nullptr && *quietEnv != '\0')
+    {
+        const char c = quietEnv[0];
+        quietEnabled = !(c == '0' || c == 'f' || c == 'F'
+                      || c == 'n' || c == 'N' || c == 'o' || c == 'O');
+    }
+    if (!quietEnabled)
+    {
+        for (PetscInt cell = 0; cell < mesh.nCells; ++cell)
+        {
+            state.cellMode[cell] = CellMode::Active;
+            state.backgroundState[cell] = ConservedState();
+            state.backgroundMassScale[cell] = 0;
+            state.backgroundEnergyScale[cell] = 0;
+            state.backgroundMomentumScale[cell] = 0;
+        }
+        LOG(0, "[regime] quiet background disabled (WPD_QUIET_BACKGROUND=%s)",
+            quietEnv != nullptr ? quietEnv : "0");
+        return PETSC_SUCCESS;
+    }
+
+    //- Automatic quiet ambient background derived from the initial field
+    //- regions.  The ambient region is the lowest-pressure quiescent region
+    //- that (a) has a higher-pressure source either in another initial region
+    //- or in an inlet/reservoir boundary patch and (b) meets an initial state
+    //- on an open outlet boundary (outlet or zeroGradientOutlet).  This
+    //- selects a nozzle-to-vacuum ambient without a pressure-ratio threshold,
+    //- while rejecting a closed Sod shock tube (no open boundary) and a
+    //- uniform moving freestream.
+    const Real velocityScale = std::sqrt(std::max(gas.R*TRef, VSMALL_));
+    auto closeRelative = [](const Real lhs, const Real rhs, const Real scale) -> bool
+    {
+        const Real difference = std::fabs(lhs - rhs);
+        const Real magnitude = std::max
+        (
+            {std::fabs(lhs), std::fabs(rhs), std::fabs(scale),
+             Real(1.0e-300)}
+        );
+        return difference <= Real(1.0e-9)*magnitude;
+    };
+    auto matchesBackground = [&](const ConservedState& cellState,
+                                 const ConservedState& backgroundState,
+                                 const bool zeroBackground) -> bool
+    {
+        if (zeroBackground)
+        {
+            return isExactVacuum(cellState)
+                || (std::fabs(cellState.rho) <= Real(1.0e-300)
+                    && std::fabs(cellState.rhoE) <= Real(1.0e-300)
+                    && std::fabs(cellState.rhoU.x) <= Real(1.0e-300)
+                    && std::fabs(cellState.rhoU.y) <= Real(1.0e-300)
+                    && std::fabs(cellState.rhoU.z) <= Real(1.0e-300));
+        }
+        const Real energyScale = std::max
+        (
+            std::fabs(backgroundState.rhoE),
+            backgroundState.rho*std::max
+            (
+                gas.R*TRef,
+                magSqr(backgroundState.rhoU
+                    /std::max(backgroundState.rho, VSMALL_))
+            )
+        );
+        return closeRelative(cellState.rho, backgroundState.rho,
+                   backgroundState.rho)
+            && closeRelative(cellState.rhoE, backgroundState.rhoE, energyScale)
+            && closeRelative(cellState.rhoU.x, backgroundState.rhoU.x,
+                   backgroundState.rho*velocityScale)
+            && closeRelative(cellState.rhoU.y, backgroundState.rhoU.y,
+                   backgroundState.rho*velocityScale)
+            && closeRelative(cellState.rhoU.z, backgroundState.rhoU.z,
+                   backgroundState.rho*velocityScale);
+    };
+
+    bool hasBackground = false;
+    ConservedState background;
+    std::string backgroundRegionName;
+    if (props.initFieldsHdf5.empty())
+    {
+        std::vector<InitRegion> regions;
+        PetscCall(readInitFields(mesh.comm, props.initFieldsFile, regions));
+        PetscInt ambientRegionIndex = -1;
+        Real ambientPressure = GREAT_;
+        Real sourcePressureMax = 0;
+        for (PetscInt regionIndex = 0;
+             regionIndex < static_cast<PetscInt>(regions.size());
+             ++regionIndex)
+        {
+            const InitRegion& region = regions[regionIndex];
+            const Vec3 velocity = region.hasU ? region.U : Vec3(0, 0, 0);
+            const Real thermalSpeedSquared =
+                std::max(gas.R*region.T, Real(0));
+            const Real velocitySquared = magSqr(velocity);
+            const bool quiescent = (thermalSpeedSquared > 0)
+                ? (velocitySquared <= Real(1.0e-12)*thermalSpeedSquared)
+                : (velocitySquared == 0);
+            const Real pressure =
+                region.rho*gas.R*std::max(region.T, Real(0));
+            sourcePressureMax = std::max(sourcePressureMax, pressure);
+            if (quiescent && pressure < ambientPressure)
+            {
+                ambientRegionIndex = regionIndex;
+                ambientPressure = pressure;
+            }
+        }
+        //- The high-pressure source may be another initFields region or a
+        //- high-pressure inlet/reservoir boundary patch.  This covers the
+        //- common case where the initial field is a single uniform ambient
+        //- region and the chamber state is supplied only by the inlet BC.
+        Real localInletPressureMax = 0;
+        for (const MeshPatch& patch : mesh.patches)
+        {
+            const bool isHighPressureSource = (patch.kind == PatchKind::inlet
+                || patch.kind == PatchKind::subsonicInlet
+                || patch.kind == PatchKind::reservoir);
+            if (isHighPressureSource && patch.rho > 0 && patch.T > 0)
+            {
+                localInletPressureMax = std::max
+                (
+                    localInletPressureMax,
+                    patch.rho*gas.R*patch.T
+                );
+            }
+        }
+        Real inletPressureMax = 0;
+        PetscCallMPI(MPI_Allreduce
+        (
+            &localInletPressureMax, &inletPressureMax, 1,
+            MPIU_REAL, MPI_MAX, mesh.comm
+        ));
+        sourcePressureMax = std::max(sourcePressureMax, inletPressureMax);
+        if (ambientRegionIndex >= 0 && sourcePressureMax > ambientPressure)
+        {
+            const InitRegion& ambientRegion = regions[ambientRegionIndex];
+            const Vec3 ambientVelocity =
+                ambientRegion.hasU ? ambientRegion.U : Vec3(0, 0, 0);
+            ConservedState ambientConserved;
+            ambientConserved.rho  = ambientRegion.rho;
+            ambientConserved.rhoU = ambientRegion.rho*ambientVelocity;
+            ambientConserved.rhoE = 0.5*ambientRegion.rho
+                *(magSqr(ambientVelocity)
+                  + gas.dof()*gas.R*ambientRegion.T);
+            const bool zeroBackground = (ambientConserved.rho == 0.0
+                && ambientConserved.rhoE == 0.0);
+
+            bool matchesOpenBoundaryLocally = false;
+            for (PetscInt face = 0; face < mesh.nFaces; ++face)
+            {
+                if (mesh.faceKind[face] != FaceKind::boundary) continue;
+                const PetscInt patchIndex = mesh.facePatch[face];
+                if (patchIndex < 0) continue;
+                const PatchKind patchKind = mesh.patches[patchIndex].kind;
+                if (patchKind != PatchKind::outlet
+                    && patchKind != PatchKind::zeroGradientOutlet)
+                {
+                    continue;
+                }
+                const PetscInt owner = mesh.faceOwner[face];
+                if (!mesh.isOwned(owner)) continue;
+                if (matchesBackground(state.total[owner], ambientConserved,
+                        zeroBackground))
+                {
+                    matchesOpenBoundaryLocally = true;
+                    break;
+                }
+            }
+            const int localOpenFlag = matchesOpenBoundaryLocally ? 1 : 0;
+            int openBoundaryMatches = 0;
+            PetscCallMPI(MPI_Allreduce
+            (
+                &localOpenFlag, &openBoundaryMatches, 1,
+                MPI_INT, MPI_MAX, mesh.comm
+            ));
+            if (openBoundaryMatches)
+            {
+                hasBackground = true;
+                backgroundRegionName = ambientRegion.name;
+                background = ambientConserved;
+            }
+        }
+    }
+
+    for (PetscInt cell = 0; cell < mesh.nCells; ++cell)
+    {
+        state.cellMode[cell] = CellMode::Active;
+        state.backgroundState[cell] =
+            hasBackground ? background : ConservedState();
+    }
+    if (!hasBackground)
+    {
+        LOG(0, "[regime] quiet background: none (no quiescent low-pressure "
+               "region meeting an open outlet boundary in initFields)");
+        return PETSC_SUCCESS;
+    }
+
+    const bool zeroBackground = (background.rho == 0.0
+        && background.rhoE == 0.0);
+    PetscInt localQuietCellCount = 0, localOwnedCellCount = 0;
+    for (PetscInt cell = 0; cell < mesh.nCells; ++cell)
+    {
+        if (!mesh.isOwned(cell)) continue;
+        ++localOwnedCellCount;
+        if (matchesBackground(state.total[cell], background, zeroBackground))
+        {
+            state.cellMode[cell] = CellMode::QuietBackground;
+            state.backgroundState[cell] = background;
+            ++localQuietCellCount;
+        }
+    }
+    PetscInt quietCellCount = 0, ownedCellCount = 0;
+    PetscCallMPI(MPI_Allreduce
+    (
+        &localQuietCellCount, &quietCellCount, 1,
+        MPIU_INT, MPI_SUM, mesh.comm
+    ));
+    PetscCallMPI(MPI_Allreduce
+    (
+        &localOwnedCellCount, &ownedCellCount, 1,
+        MPIU_INT, MPI_SUM, mesh.comm
+    ));
+    if (quietCellCount == 0)
+    {
+        for (PetscInt cell = 0; cell < mesh.nCells; ++cell)
+        {
+            state.cellMode[cell] = CellMode::Active;
+            state.backgroundState[cell] = ConservedState();
+            state.backgroundMassScale[cell] = 0;
+            state.backgroundEnergyScale[cell] = 0;
+            state.backgroundMomentumScale[cell] = 0;
+        }
+        LOG(0, "[regime] quiet background: none (ambient region '%s' matches "
+               "no initial cells)", backgroundRegionName.c_str());
+        return PETSC_SUCCESS;
+    }
+
+    const Real referenceDensity = std::max(rhoRef, VSMALL_);
+    const Real tScale = std::max(TRef, Real(1.0e-300));
+    const Real eScale = zeroBackground
+        ? Real(0.5)*gas.dof()*gas.R*tScale
+        : std::max
+          (
+              std::fabs(background.rhoE)/std::max(background.rho, VSMALL_),
+              Real(0.5)*gas.dof()*gas.R*tScale
+          );
+    const Real uScale = zeroBackground
+        ? std::sqrt(gas.R*tScale)
+        : std::max
+          (
+              std::sqrt(gas.R*tScale),
+              mag(background.rhoU)/std::max(background.rho, VSMALL_)
+          );
+    const Real nRef = static_cast<Real>(
+        std::max<PetscInt>(props.refParcelsPerCell, 1));
+    for (PetscInt cell = 0; cell < mesh.nCells; ++cell)
+    {
+        const Real rhoScale = zeroBackground ? referenceDensity : background.rho;
+        const Real massScale = std::max(
+            rhoScale*mesh.cellVolume[cell]/nRef, VSMALL_);
+        state.backgroundMassScale[cell] = massScale;
+        state.backgroundEnergyScale[cell] = massScale*eScale;
+        state.backgroundMomentumScale[cell] = massScale*uScale;
+    }
+
+    LOG
+    (
+        0, "[regime] quiet background: rho=%.6e T=%.3f U=(%.3e,%.3e,%.3e) "
+        "quietCells=%d/%d exactZero=%d region='%s'",
+        static_cast<double>(background.rho),
+        static_cast<double>(background.rho > 0
+            ? 2.0*(background.rhoE
+                   - 0.5*magSqr(background.rhoU)/background.rho)
+              /(gas.dof()*background.rho*gas.R) : Real(0)),
+        static_cast<double>(background.rhoU.x
+            /std::max(background.rho, VSMALL_)),
+        static_cast<double>(background.rhoU.y
+            /std::max(background.rho, VSMALL_)),
+        static_cast<double>(background.rhoU.z
+            /std::max(background.rho, VSMALL_)),
+        static_cast<int>(quietCellCount), static_cast<int>(ownedCellCount),
+        static_cast<int>(zeroBackground), backgroundRegionName.c_str()
+    );
     return PETSC_SUCCESS;
 }
 
@@ -601,8 +895,11 @@ PetscErrorCode RunLoop::stepOnce()
     lastDt = dt;
 
     //- Frozen per-step arrays + frame view.
-    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, state.particles, reconstruction, dt));
-    const StepFrame stepFrame = stepWorkspace.frame(state.step, state.time, dt, state.total);
+    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, reconstruction, dt));
+    const StepFrame stepFrame = stepWorkspace.frame
+    (
+        state.step, state.time, dt, state.total, state.cellMode
+    );
 
     //- Stages 2-4 in StepOperator::advance.
     StepResult result;
@@ -757,7 +1054,7 @@ PetscErrorCode RunLoop::report(const char* tag)
             rhoMax = std::max(rhoMax, w.rho);
             if (isResolvable(w))
             {
-                const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+                const Real eInt = internalEnergyDensity(w);
                 const Real T = (eInt > 0)
                     ? 2.0*eInt/(gas.dof()*w.rho*gas.R)
                     : Real(0);
@@ -784,7 +1081,7 @@ PetscErrorCode RunLoop::report(const char* tag)
         ));
     }
 
-    PetscInt particleCount  = state.particles.count();
+    PetscInt particleCount  = particles.particleCount();
     PetscInt relaxationSinkCount = diag.lastParticle.relaxationSink;
     PetscInt symmetryHitCount  = diag.lastParticle.symmetryHits;
     PetscCallMPI(MPI_Allreduce
@@ -893,23 +1190,12 @@ PetscErrorCode RunLoop::report(const char* tag)
 
 PetscErrorCode RunLoop::writeState(const std::string& filename)
 {
-    //- Audit fields: the decomposition U = U_W + U_P of the snapshot and the
-    //- owning rank of every cell (ghost cells carry -1).
-    std::vector<PetscInt> cellRank(mesh.nCells, -1);
-    for (PetscInt c = 0; c < mesh.nCells; ++c)
-    {
-        if (mesh.isOwned(c))
-        {
-            cellRank[c] = static_cast<PetscInt>(PetscGlobalRank);
-        }
-    }
     const std::string base = output.collectionStem(props.outputFile);
     PetscCall
     (
         writer.writeSnapshot
         (
-            filename, state.total, wave.wallDiag, state.time,
-            &state.waveMoments, &stepWorkspace.particleMoments, &cellRank, &base
+            filename, state.total, wave.wallDiag, state.time, &base
         )
     );
 
@@ -960,8 +1246,7 @@ PetscErrorCode RunLoop::writeMeanState(const std::string& filename)
     PetscCall(writer.writeSnapshot
     (
         meanFile, mean, wallMean,
-        static_cast<double>(props.averageEndTime),
-        nullptr, nullptr, nullptr, &meanBase
+        static_cast<double>(props.averageEndTime), &meanBase
     ));
     LOG
     (
@@ -976,6 +1261,8 @@ PetscErrorCode RunLoop::writeMeanState(const std::string& filename)
 
 PetscErrorCode RunLoop::writeRestart(const std::string& filename)
 {
+    //- The Rust backend owns the live cloud; refresh the C++ restart mirror.
+    PetscCall(particles.exportPopulation());
     return restart.write(filename, state.step, state.time);
 }
 
@@ -983,20 +1270,22 @@ PetscErrorCode RunLoop::readRestart(const std::string& filename)
 {
     PetscCall(restart.read(filename, state.step, state.time));
 
-    //- Online mean accumulators are deliberately not in the v3 restart.  Do
+    //- Online mean accumulators are deliberately not in the v4 restart.  Do
     //- not label a post-start fragment as a complete requested-window mean.
     meanRestartWarning = props.onlineAverage
         && state.time > props.averageStartTime + 1.0e-14;
 
     //- The restart carries the parcel population of the saved step, so the
-    //- channel must not seed P^0 from a fresh Maxwellian.
+    //- channel must not seed P^0 from a fresh Maxwellian.  Hand the restored
+    //- SoA mirror to the Rust backend before any moments/heat-flux query.
+    PetscCall(particles.importPopulation());
     particles.skipInitialSample();
 
     //- Rebuild the kinetic context and frozen step arrays on the restored
     //- state; the stored wave stateTotals is superseded by Eq.(80).
     PetscCall(particles.particleMoments(stepWorkspace.particleMoments));
     PetscCall(kinetics.build(stepWorkspace.kinetic, state.total, state.step, state.time));
-    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, state.particles, reconstruction, 0.0));
+    PetscCall(kinetics.prepare(stepWorkspace, stepWorkspace.kinetic, state, reconstruction, 0.0));
     committer.updateWaveMoments(state, stepWorkspace.particleMoments);
     PetscCall(ghost.commit(state.total));
 
@@ -1021,7 +1310,7 @@ PetscErrorCode RunLoop::finalAudit()
 
     //- count() is the RANK-LOCAL population; the summary must not quote it
     //- as the global parcel count.
-    PetscInt nParG = state.particles.count();
+    PetscInt nParG = particles.particleCount();
     PetscCallMPI(MPI_Allreduce
     (
         MPI_IN_PLACE, &nParG, 1, MPIU_INT, MPI_SUM, PETSC_COMM_WORLD
@@ -1113,7 +1402,9 @@ PetscErrorCode RunLoop::finalAudit()
         0, "[main] interface fallback: events=%d invalidBaseCells=%d",
         static_cast<int>(ifb[0]), static_cast<int>(ifb[1])
     );
-    //- B4 envelope-clamp activity (cell visits).
+    //- Envelope activity (cell visits) of the unified admissible primitive
+    //- used by the kinetic context (CFL, nu, horizon, relaxation target and
+    //- source sampling).  The conserved total update itself is not clamped.
     PetscInt cl[2] =
     {
         kinetics.clampedTemperature(), kinetics.clampedVelocity()

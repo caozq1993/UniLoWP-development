@@ -168,7 +168,7 @@ examples/<case>/
 |---|---|
 | `mesh.file` | mesh file (Gmsh 2.2 `.msh`) |
 | `dim` | spatial dimension, 2 or 3 |
-| `gmsh.<patch> <type>` | maps a mesh physical group to a boundary type: `reservoir`, `inlet`, `outlet`, `isothermalWall`, `slipWall`, `symmetry`, `wedge`, `vacuum`, `periodic` |
+| `gmsh.<patch> <type>` | maps a mesh physical group to a boundary type: `reservoir`, `inlet`, `outlet`, `isothermalWall`, `adiabaticSpecularWall`, `symmetry`, `wedge`, `vacuum`, `periodic` |
 | `gmsh.<patch>.rho/U/T` | reservoir / inlet state on that patch |
 | `wallT`, `wallAccommodation` | isothermal wall temperature, Maxwell accommodation coefficient (1.0 = fully diffuse) |
 | `nDOF` | total degrees of freedom (3 monatomic, 5 diatomic; range 3–5) |

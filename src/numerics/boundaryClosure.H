@@ -37,7 +37,7 @@ inline const char* influxLawName(const InfluxLaw law)
 enum class ParticleAction
 {
     escape,    //- leaves the domain (outlet, vacuum, inlet, reservoir)
-    specular,  //- elastic mirror reflection (symmetry, wedge, slipWall)
+    specular,  //- elastic mirror reflection (symmetry, wedge, adiabaticSpecularWall)
     diffuse,   //- thermalised wall collision (isothermalWall)
     periodic   //- re-enter at the opposite face of the same cell, same velocity
 };

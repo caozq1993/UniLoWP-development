@@ -14,11 +14,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+OUTDIR = os.environ.get("WPD_OUTPUT_DIR", "output")
+FIGDIR = os.environ.get("WPD_FIGURE_DIR", "figures")
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 import wpd_io  # noqa: E402
 
 #- read: wall sampling and the two reference tables
-w = wpd_io.load_wall(os.path.join(HERE, "output/cyl_m5_r0p01_kn01_quad_mean.h5"))
+w = wpd_io.load_wall(os.path.join(HERE, OUTDIR, "cyl_m5_r0p01_kn01_quad_mean.h5"))
 ref_dugks = np.loadtxt(os.path.join(HERE, "REF/pressure_dugks.txt"),
                        skiprows=1)
 ref_dsmc = np.loadtxt(os.path.join(HERE, "REF/pressure_dsmc.txt"),
@@ -42,8 +44,8 @@ ax.tick_params(labelsize=16)
 ax.grid(alpha=0.5)
 ax.legend(fontsize=16)
 ax.set_xlim(0,180)
-os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures",
+os.makedirs(os.path.join(HERE, FIGDIR), exist_ok=True)
+fig.savefig(os.path.join(HERE, FIGDIR,
             "cylinder_wall_kn01_p.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_wall_kn01_p.png")
+print("wrote " + FIGDIR + "/cylinder_wall_kn01_p.png")

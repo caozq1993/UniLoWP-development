@@ -29,6 +29,9 @@ struct StepFrame
     //- Start-of-step total state U^n (owned + ghost).
     const std::vector<ConservedState>* total = nullptr;
 
+    //- Automatic quiet-background mode of each cell.
+    const std::vector<CellMode>* cellMode = nullptr;
+
     //- Eq.(66) particle source factor and its finite-difference context.
     const std::vector<Real>* alphaSrc        = nullptr;
     const std::vector<Real>* horizonTimeRate = nullptr;

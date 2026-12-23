@@ -352,19 +352,24 @@ PetscErrorCode readInitFields
         {
             PetscCheck
             (
-                region.rho > 0 && std::isfinite(region.rho),
+                region.rho >= 0 && std::isfinite(region.rho),
                 comm, PETSC_ERR_ARG_OUTOFRANGE,
-                "region '%s': rho must be positive, got %g",
+                "region '%s': rho must be non-negative, got %g",
                 region.name.c_str(), static_cast<double>(region.rho)
             );
         }
         if (region.hasT)
         {
+            //- Strict vacuum background is the exact zero state rho=T=0.
+            const bool exactZero = region.hasRho && region.rho == 0
+                && region.T == 0;
             PetscCheck
             (
-                region.T > 0 && std::isfinite(region.T),
+                (region.T > 0 && std::isfinite(region.T))
+                    || (exactZero && std::isfinite(region.T)),
                 comm, PETSC_ERR_ARG_OUTOFRANGE,
-                "region '%s': T must be positive, got %g",
+                "region '%s': T must be positive (or exactly 0 for an exact "
+                "zero vacuum with rho=0), got %g",
                 region.name.c_str(), static_cast<double>(region.T)
             );
         }

@@ -1,0 +1,331 @@
+<?xml version="1.0"?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="nf_h8_16_100_ax25" GridType="Collection" CollectionType="Temporal">
+      <Grid Name="t5.001779836264787e-06" GridType="Uniform">
+        <Time Value="5.001779836264787e-06"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_003090.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t1.0001396778216643e-05" GridType="Uniform">
+        <Time Value="1.0001396778216643e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_005324.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t1.500140897431578e-05" GridType="Uniform">
+        <Time Value="1.500140897431578e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_007354.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t2.0001513165047609e-05" GridType="Uniform">
+        <Time Value="2.0001513165047609e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_009369.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t2.5000536335175912e-05" GridType="Uniform">
+        <Time Value="2.5000536335175912e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_011378.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t3.0001379050739631e-05" GridType="Uniform">
+        <Time Value="3.0001379050739631e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_013392.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t3.5000444871318539e-05" GridType="Uniform">
+        <Time Value="3.5000444871318539e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_015405.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t4.0001072486047281e-05" GridType="Uniform">
+        <Time Value="4.0001072486047281e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_017418.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t4.5001381147846613e-05" GridType="Uniform">
+        <Time Value="4.5001381147846613e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_019431.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t5.0002243381287068e-05" GridType="Uniform">
+        <Time Value="5.0002243381287068e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_021444.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t5.500149420138031e-05" GridType="Uniform">
+        <Time Value="5.500149420138031e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_023459.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+      <Grid Name="t6.0000000000000002e-05" GridType="Uniform">
+        <Time Value="6.0000000000000002e-05"/>
+        <Topology TopologyType="Hexahedron" NumberOfElements="21336">
+          <DataItem Dimensions="21336 8" NumberType="Int" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Cells/Connectivity</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="43862 3" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Points/XYZ</DataItem>
+        </Geometry>
+        <Attribute Name="rho" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Fields/rho</DataItem>
+        </Attribute>
+        <Attribute Name="u" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Fields/u</DataItem>
+        </Attribute>
+        <Attribute Name="v" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Fields/v</DataItem>
+        </Attribute>
+        <Attribute Name="w" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Fields/w</DataItem>
+        </Attribute>
+        <Attribute Name="T" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Fields/T</DataItem>
+        </Attribute>
+        <Attribute Name="p" AttributeType="Scalar" Center="Cell">
+          <DataItem Dimensions="21336" NumberType="Float" Precision="4" Format="HDF">nf_h8_16_100_ax25_025473.h5:/Fields/p</DataItem>
+        </Attribute>
+      </Grid>
+    </Grid>
+  </Domain>
+</Xdmf>

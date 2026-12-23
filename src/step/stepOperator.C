@@ -36,12 +36,9 @@ PetscErrorCode StepOperator::advance
     );
     committer.updateWaveMoments(state, stepWorkspace.particleMoments);
 
-    //- Plan 2: the wave pass of the next step reconstructs its b0 inputs
-    //- from the wave book, so the ghost layer of U_W must be exchanged
-    //- here (the book was just recomputed on owned cells).  commit writes
-    //- the shared global vec W and refresh scatters it into the local
-    //!- ghosts; the pair must complete BEFORE the commit(state.total) below
-    //- overwrites W with the total state.
+    //- U_W is the bookkeeping complement U - U_P; it is exchanged here for
+    //- snapshots, restart and conservation audit.  The wave pass itself
+    //- reconstructs from the total state (see WaveOperator::computeFlux).
     PetscCall(ghost.commit(state.waveMoments));
     PetscCall(ghost.refresh(state.waveMoments));
 
@@ -52,16 +49,6 @@ PetscErrorCode StepOperator::advance
     //- Diagnostics of the particle pass.
     result.diag.particle.relaxationSink     = pp.relaxationSink;
     result.diag.particle.symmetryHits      = pp.symmetryHits;
-    result.diag.particle.diffuseWallHits  = pp.diffuseWallHits;
-    result.diag.particle.vacuumEscapes = pp.vacuumEscapes;
-    result.diag.particle.migratedOut  = pp.migratedOut;
-    result.diag.particle.migratedIn   = pp.migratedIn;
-    result.diag.particle.symmetryImpulse   = pp.symmetryImpulse;
-    result.diag.particle.parcelCount     = pp.parcelCount;
-
-    //- Views of the step's books for the output scheduler and the audit.
-    result.particleMoments = &stepWorkspace.particleMoments;
-    result.waveMoments     = &state.waveMoments;
 
     //- Publish U for the next step's ghost sync.
     PetscCall(ghost.commit(state.total));

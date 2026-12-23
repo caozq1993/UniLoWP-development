@@ -14,12 +14,20 @@ namespace wpd
 namespace
 {
 
-//- Guard against reading an older particle layout (no version byte since v3).
-constexpr std::int32_t kRestartMagic = 0x55474b59;
+//- Magic guards against reading an older layout.
+//-   v3: U, U_W and Eq.(73)-(75) parcels (no background metadata);
+//-   v4: adds per-cell cellMode, backgroundState and the three background
+//-       resolution scales so a hot restart restores the quiet-background
+//-       decomposition exactly.
+constexpr std::int32_t kRestartMagicV3 = 0x55474b59;
+constexpr std::int32_t kRestartMagicV4 = 0x55474b5a;
 
 constexpr std::size_t kHeaderBytes =
     sizeof(std::int32_t) + 3*sizeof(std::int64_t) + sizeof(double);
-constexpr std::size_t kCellBytes = 2*5*sizeof(double);
+constexpr std::size_t kCellBytesV3 = 2*5*sizeof(double);
+constexpr std::size_t kCellBytesV4 =
+    2*5*sizeof(double) + sizeof(std::uint8_t) + 5*sizeof(double)
+    + 3*sizeof(double);
 constexpr std::size_t kParticleBytes =
     8*sizeof(double) + sizeof(std::int64_t) + sizeof(std::uint64_t);
 
@@ -102,9 +110,10 @@ PetscErrorCode RestartSerializer::write
         "cannot open temporary restart file '%s'", tmpPath.string().c_str()
     );
 
-    //- Format v3: magic guards against reading an older layout.  Particles are
-    //- plain Eq.(73)-(75) parcels (no emission-state byte since v3).
-    const std::int32_t magic = kRestartMagic;
+    //- Format v4: magic guards against reading an older layout.  Particles are
+    //- plain Eq.(73)-(75) parcels; each cell also carries its quiet-background
+    //- metadata (mode, background state, resolution scales).
+    const std::int32_t magic = kRestartMagicV4;
     const std::int64_t cellCount = mesh.nCells;
     const std::int64_t particleCount = state.particles.count();
     const std::int64_t stepValue = step;
@@ -123,8 +132,21 @@ PetscErrorCode RestartSerializer::write
                              state.total[c].rhoU.z, state.total[c].rhoE};
         const double b[5] = {state.waveMoments[c].rho, state.waveMoments[c].rhoU.x, state.waveMoments[c].rhoU.y,
                              state.waveMoments[c].rhoU.z, state.waveMoments[c].rhoE};
+        const std::uint8_t mode =
+            static_cast<std::uint8_t>(state.cellMode[c]);
+        const double g[5] = {state.backgroundState[c].rho,
+                             state.backgroundState[c].rhoU.x,
+                             state.backgroundState[c].rhoU.y,
+                             state.backgroundState[c].rhoU.z,
+                             state.backgroundState[c].rhoE};
+        const double s[3] = {state.backgroundMassScale[c],
+                             state.backgroundEnergyScale[c],
+                             state.backgroundMomentumScale[c]};
         ok = ok && writeExact(out, a, sizeof(a));
         ok = ok && writeExact(out, b, sizeof(b));
+        ok = ok && writeExact(out, &mode, sizeof(mode));
+        ok = ok && writeExact(out, g, sizeof(g));
+        ok = ok && writeExact(out, s, sizeof(s));
     }
 
     for (std::size_t i = 0; i < state.particles.alive.size() && ok; ++i)
@@ -225,10 +247,12 @@ PetscErrorCode RestartSerializer::read
         "truncated restart header in '%s'", filename.c_str()
     );
 
+    const bool isV4 = (magic == kRestartMagicV4);
     PetscCheck
     (
-        magic == kRestartMagic, mesh.comm, PETSC_ERR_FILE_UNEXPECTED,
-        "'%s' is not a format-v3 WPD restart (older particle layouts are "
+        isV4 || magic == kRestartMagicV3,
+        mesh.comm, PETSC_ERR_FILE_UNEXPECTED,
+        "'%s' is not a format-v3/v4 WPD restart (older particle layouts are "
         "incompatible with Eq.(73)-(75))", filename.c_str()
     );
     PetscCheck
@@ -255,9 +279,10 @@ PetscErrorCode RestartSerializer::read
         "invalid restart time %.17g", t
     );
 
+    const std::size_t cellBytes = isV4 ? kCellBytesV4 : kCellBytesV3;
     const std::uintmax_t expectedSize =
         static_cast<std::uintmax_t>(kHeaderBytes)
-        + static_cast<std::uintmax_t>(cellCount)*kCellBytes
+        + static_cast<std::uintmax_t>(cellCount)*cellBytes
         + static_cast<std::uintmax_t>(particleCount)*kParticleBytes;
     PetscCheck
     (
@@ -288,6 +313,37 @@ PetscErrorCode RestartSerializer::read
         );
         state.total[c] = ConservedState(a[0], Vec3(a[1], a[2], a[3]), a[4]);
         state.waveMoments[c] = ConservedState(b[0], Vec3(b[1], b[2], b[3]), b[4]);
+
+        if (isV4)
+        {
+            std::uint8_t mode = 0;
+            double g[5] = {}, s[3] = {};
+            PetscCheck
+            (
+                readExact(in, &mode, sizeof(mode))
+                && readExact(in, g, sizeof(g))
+                && readExact(in, s, sizeof(s)),
+                mesh.comm, PETSC_ERR_FILE_UNEXPECTED,
+                "truncated restart background record %d in '%s'",
+                static_cast<int>(c), filename.c_str()
+            );
+            PetscCheck
+            (
+                mode <= static_cast<std::uint8_t>(CellMode::QuietBackground)
+                && finiteArray(g, 5) && finiteArray(s, 3)
+                && g[0] >= 0 && g[4] >= 0
+                && s[0] >= 0 && s[1] >= 0 && s[2] >= 0,
+                mesh.comm, PETSC_ERR_FILE_UNEXPECTED,
+                "invalid restart background record %d in '%s'",
+                static_cast<int>(c), filename.c_str()
+            );
+            state.cellMode[c] = static_cast<CellMode>(mode);
+            state.backgroundState[c] =
+                ConservedState(g[0], Vec3(g[1], g[2], g[3]), g[4]);
+            state.backgroundMassScale[c] = s[0];
+            state.backgroundEnergyScale[c] = s[1];
+            state.backgroundMomentumScale[c] = s[2];
+        }
     }
 
     const std::size_t n = static_cast<std::size_t>(particleCount);

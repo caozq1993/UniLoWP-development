@@ -12,12 +12,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MESH = os.environ.get("WPD_MESH_FILE", "cylinder_M5_Kn0.1.msh")
+FIGDIR = os.environ.get("WPD_FIGURE_DIR", "figures")
 
 #- read: node coordinates and quad-edge segments from the Gmsh file
 nodes = {}
 quads = []
-with open(os.path.join(HERE,
-                       "cylinder_M5_Kn0.1.msh")) as f:
+with open(os.path.join(HERE, MESH)) as f:
     lines = f.read().splitlines()
 i = 0
 sec = None
@@ -65,7 +66,7 @@ ax.set_aspect("equal")
 ax.set_xlabel("x (m)", fontsize=16)
 ax.set_ylabel("y (m)", fontsize=16)
 ax.tick_params(labelsize=16)
-os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
-fig.savefig(os.path.join(HERE, "figures", "cylinder_mesh.png"),
+os.makedirs(os.path.join(HERE, FIGDIR), exist_ok=True)
+fig.savefig(os.path.join(HERE, FIGDIR, "cylinder_mesh.png"),
             dpi=150, bbox_inches="tight")
-print("wrote figures/cylinder_mesh.png")
+print("wrote " + FIGDIR + "/cylinder_mesh.png")

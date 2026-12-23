@@ -143,16 +143,16 @@ inline bool finiteConserved(const ConservedState& w)
 //- boundary layers (kept here so mesh.H does not depend on properties.H).
 enum class PatchKind
 {
-    symmetry,      //- geometric alias of slipWall (a symmetry plane)
-    wedge,         //- geometric alias of slipWall (1-cell-thick cut plane)
-    slipWall,      //- ADIABATIC + SLIP: specular image, no mass/energy/shear
+    symmetry,      //- geometric alias of adiabaticSpecularWall (a symmetry plane)
+    wedge,         //- geometric alias of adiabaticSpecularWall (1-cell-thick cut plane)
+    adiabaticSpecularWall,  //- ADIABATIC + SPECULAR: specular image, no mass/energy/shear
     isothermalWall,//- ISOTHERMAL + NO-SLIP: Maxwell diffuse/specular mix at
                    //- wallT, accommodation from the patch or the global value
     inlet,         //- supersonic inlet: ghost = patch state (rho, U, T)
     subsonicInlet, //- subsonic inlet/outlet: ghost = patch state (rho, U, T)
     reservoir,
-    outlet,        //- zero-gradient copy of the owner state
-    vacuum,        //- zero-state ghost: open face, outflow only
+    outlet,        //- configured ambient pressure outlet: requires .rho and .T
+    zeroGradientOutlet, //- zero-gradient copy of the owner state
     periodic,      //- homogeneous-direction wrap (one cell layer; a periodic
                    //- face must be normal to a direction with one cell)
     //- Parse sentinel only; never a configuration keyword.
@@ -165,14 +165,14 @@ inline const char* patchKindName(const PatchKind kind)
     {
         case PatchKind::symmetry:      return "symmetry";
         case PatchKind::wedge:         return "wedge";
-        case PatchKind::slipWall:      return "slipWall";
+        case PatchKind::adiabaticSpecularWall:  return "adiabaticSpecularWall";
         case PatchKind::isothermalWall: return "isothermalWall";
         case PatchKind::inlet:         return "inlet";
         case PatchKind::subsonicInlet: return "subsonicInlet";
         case PatchKind::reservoir:     return "reservoir";
-        case PatchKind::outlet:        return "outlet";
-        case PatchKind::vacuum:        return "vacuum";
-        case PatchKind::periodic:      return "periodic";
+        case PatchKind::outlet:             return "outlet";
+        case PatchKind::zeroGradientOutlet: return "zeroGradientOutlet";
+        case PatchKind::periodic:           return "periodic";
         default:                       return "undefined";
     }
 }
@@ -192,13 +192,66 @@ struct PatchSpec
     Real      wallT = -1.0;
 };
 
+//- Cell-level representation mode for the automatic quiet-background layer.
+//- QuietBackground cells keep their exact equilibrium background state and do
+//- not sample random particles until an active neighbour sends a non-zero
+//- wave/particle flux into them.
+enum class CellMode : unsigned char
+{
+    Active = 0,
+    QuietBackground = 1
+};
+
+//- Strict vacuum zero state: rho = rho*U = rho*E = 0 exactly.  This is an
+//- algebraic zero state (not a density threshold); it must never enter a
+//- primitive reconstruction or a temperature division.
+inline bool isExactVacuum(const ConservedState& w)
+{
+    return w.rho == Real(0)
+        && w.rhoU.x == Real(0) && w.rhoU.y == Real(0) && w.rhoU.z == Real(0)
+        && w.rhoE == Real(0);
+}
+
+//- Stable internal energy density rho*e.  Near vacuum rhoE and |rhoU|^2/(2rho)
+//- can nearly cancel, so form 2*rho*rhoE - |rhoU|^2 and divide in long double.
+//- Returns -1 for a non-positive/non-finite state.
+inline Real internalEnergyDensity
+(
+    const Real rho,
+    const Vec3& mom,
+    const Real rhoE
+)
+{
+    if (!(rho > 0) || !std::isfinite(rho) || !std::isfinite(rhoE)
+        || !std::isfinite(mom.x) || !std::isfinite(mom.y)
+        || !std::isfinite(mom.z))
+    {
+        return Real(-1);
+    }
+    const long double r = static_cast<long double>(rho);
+    const long double mx = static_cast<long double>(mom.x);
+    const long double my = static_cast<long double>(mom.y);
+    const long double mz = static_cast<long double>(mom.z);
+    const long double num = 2.0L*r*static_cast<long double>(rhoE)
+        - (mx*mx + my*my + mz*mz);
+    if (!std::isfinite(num)) return Real(-1);
+    const long double e = num/(2.0L*r);
+    if (!std::isfinite(e)) return Real(-1);
+    return static_cast<Real>(e);
+}
+
+inline Real internalEnergyDensity(const ConservedState& w)
+{
+    return internalEnergyDensity(w.rho, w.rhoU, w.rhoE);
+}
+
 //- Realizability predicate of a conserved state:
 //- positive finite density and a positive finite internal energy.
 inline bool isResolvable(const ConservedState& w)
 {
     if (!(w.rho > 0) || !std::isfinite(w.rho)) return false;
     if (!std::isfinite(w.rhoE)) return false;
-    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    const Real eInt = internalEnergyDensity(w);
     return (eInt > 0) && std::isfinite(eInt);
 }
 

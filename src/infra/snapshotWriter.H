@@ -31,18 +31,14 @@ public:
         PetscInt        deflateIn
     );
 
-    //- One snapshot: fields, cell centroids and wall-face diagnostics.  The
-    //- optional audit pointers add the U_W / U_P moments and the owning rank
-    //- of every cell to the HDF5 file and the XDMF collection.
+    //- One snapshot: six physical fields, cell centroids and wall-face
+    //- diagnostics.
     PetscErrorCode writeSnapshot
     (
         const std::string&                  filename,
         const std::vector<ConservedState>&            src,
         const std::vector<WallProps::Data>& wallDiag,
         double                              time = 0.0,
-        const std::vector<ConservedState>*            waveMoments = nullptr,
-        const std::vector<ConservedState>*            particleMoments = nullptr,
-        const std::vector<PetscInt>*        cellRank = nullptr,
         const std::string*                  collectionStem = nullptr
     ) const;
 

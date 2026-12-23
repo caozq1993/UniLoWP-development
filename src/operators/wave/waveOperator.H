@@ -60,7 +60,6 @@ public:
         d.positivityLimitedFaces    = nPosFaces;
         d.interfaceFallbacks  = nInterfaceFallbacks;
         d.invalidBaseCells     = nInvalidBaseCells;
-        d.wallMassResidual = nWallMassResidual;
         return d;
     }
 
@@ -71,15 +70,16 @@ private:
     const GasModel&              gas;
     const BoundaryConditionSet&                 boundaryConditions;
     Reconstruction&              reconstruction;
-    //- Owned conserved book U and the particle moments U_P of this step.
+    //- Owned conserved book U.
     const std::vector<ConservedState>&     total;
-    const std::vector<ConservedState>&     particleBook;
+    //- Analytic background-component mask and equilibrium state.
+    const std::vector<CellMode>&           cellMode;
+    const std::vector<ConservedState>&     backgroundState;
     //- Eq.(51) per-step increment accumulator (StepWorkspace).
     std::vector<ConservedState>&           increment;
     //- Frozen start-of-step kinetic context (StepWorkspace::kinetic).
     const KineticHorizon&        horizon;
     const std::vector<Real>&     nu;
-    const std::vector<CellGradient>& cellGradients;
     //- Per-face parcel crossings of the current step.
     const ParticleWorkspace&     particleWorkspace;
     //- Per-step mutable boundary state: the solved wall temperatures and the
@@ -107,6 +107,11 @@ private:
         std::vector<Real> fm;
         std::vector<Real> fe;
         std::vector<Vec3> fpv;
+        //- Total (wave + particle) step flux after the B3 donor theta,
+        //- before the symmetric B4 realizability factor.
+        std::vector<Real> preFm;
+        std::vector<Real> preFe;
+        std::vector<Vec3> preFpv;
         //- B3 mass limiter: outflow budget of every cell and the factor it
         //- implies (per cell, then per face after the ghost exchange).
         std::vector<Real> outWaveMass;

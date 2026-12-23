@@ -15,7 +15,7 @@
 #include "infra/snapshotWriter.H"
 #include "numerics/boundaryClosure.H"
 #include "numerics/reconstruction.H"
-#include "operators/particle/particleOperator.H"
+#include "operators/particle/particleBackend.H"
 #include "operators/particle/particleWorkspace.H"
 #include "operators/wave/waveOperator.H"
 #include "run/outputScheduler.H"
@@ -68,6 +68,7 @@ private:
     PetscErrorCode stepOnce();
     PetscErrorCode setInitialState();
     PetscErrorCode setInitialStateH5();
+    PetscErrorCode initializeQuietBackground(const Real rhoRef, const Real TRef);
     PetscErrorCode checkSteady();
     PetscErrorCode accumulateOnlineAverage(const Real dt);
 
@@ -89,7 +90,7 @@ private:
     Kinetics         kinetics;
     TimeControl      timeControl;
 
-    ParticleOperator particles;
+    ParticleBackend  particles;
     WaveOperator     wave;
     Committer        committer;
     StepOperator     stepper;

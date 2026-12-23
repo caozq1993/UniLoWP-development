@@ -121,7 +121,7 @@ PetscErrorCode TimeControl::selectTimeStep
         if (rateInvMax >= gRateInv*(1.0 - 1.0e-14))
         {
             const ConservedState& w = state.total[worstCell];
-            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+            const Real eInt = internalEnergyDensity(w);
             const Real enthalpyTotal =
                 (w.rhoE + (gas.gamma() - 1.0)*eInt)/w.rho;
             LOG_ANY

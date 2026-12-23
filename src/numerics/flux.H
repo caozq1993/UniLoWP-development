@@ -213,6 +213,10 @@ inline WaveInterfaceState interfaceState
     const Real nTan = (gas.dof() - 1.0);
 
     waveState.rho = AL + AR;
+    if (!(waveState.rho > 0) || !std::isfinite(waveState.rho))
+    {
+        return WaveInterfaceState();
+    }
     for (int a = 0; a < nd; ++a)
     {
         if (a == dir)
@@ -263,9 +267,14 @@ inline WaveInterfaceState interfaceState
     const Real T = eint*(gas.gamma() - 1.0)/gas.R;
 
     //- Reject only non-finite/denormal mixtures that cannot form a usable
-    //- equilibrium state; the physically meaningful fallbacks follow below.
+    //- equilibrium state; a projected near-vacuum state is a normal empty
+    //- interface, not a numerical fallback.
     constexpr Real ifaceRhoFloor = 1.0e-250;
-    if (waveState.rho > ifaceRhoFloor && std::isfinite(waveState.rho) && eint > 0
+    if (waveState.rho <= ifaceRhoFloor)
+    {
+        return WaveInterfaceState();
+    }
+    if (std::isfinite(waveState.rho) && eint > 0
         && std::isfinite(T) && std::isfinite(magSqr(waveState.U)))
     {
         waveState.T = T;
@@ -273,7 +282,10 @@ inline WaveInterfaceState interfaceState
         return waveState;
     }
 
-    if (nFallback != nullptr) ++*nFallback;
+    //- Only a failure of the two-sided compatibility mixture is a true
+    //- interface fallback; one-sided/empty interfaces are ordinary vacuum
+    //- closures.
+    if (nFallback != nullptr && validL && validR) ++*nFallback;
 
     //- Exactly one usable side: fall back to that side's own conserved
     //- state, which conservedToPrimitive already accepted as realizable.
@@ -507,9 +519,13 @@ inline void computeWaveInterfaceParts
     const GasModel& gas,
     const ConservedState&     conservedL,
     const ConservedState&     conservedR,
+    const ConservedState&     fullL,
+    const ConservedState&     fullR,
     const Real      nuFace,
     const FaceGradient& g,
     const bool      wallFace,
+    const Real      waveL,
+    const Real      waveR,
     const bool      wantDt,
     GksParts&       parts,
     PetscInt*       nIfFallback = nullptr
@@ -522,37 +538,50 @@ inline void computeWaveInterfaceParts
         parts.Mdt[n]       = 0;
     }
 
-    //- WPD-I Eq.(52)-(57): the single interface target state U_Gamma is
-    //- fixed by the conservative compatibility of the upwind reconstructed
-    //- states.  On a one-sided vacuum face the dead side is zero and
-    //- interfaceState returns the half-space compatibility Maxwellian of
-    //- the live side.  Transport properties are gas properties and do not
-    //- scale with the wave share.
+    //- Wall closure and compatibility fallback diagnostics use the single
+    //- interface target state U_Gamma fixed by conservative compatibility of
+    //- the upwind reconstructed states.  On a one-sided vacuum face the dead
+    //- side is zero and interfaceState returns the half-space compatibility
+    //- Maxwellian of the live side.  Internal and processor fluid faces use
+    //- the projected half-space wave flux below; transport properties are gas
+    //- properties of the full compatibility state and do not scale with the
+    //- wave share.
     //-
     //- M_ij*lambda_m and M_ij*lambda_t are not assembled explicitly here:
     //- for a Maxwellian target the closed-form nsStress() and
     //- integralDtMoment() below are algebraically identical to Eq.(54)-(55)
     //- (verified to round-off for nDOF=3).  The nDOF>3 case is the formal
     //- single-temperature extension outside the paper's monatomic 5-moment M.
-    const WaveInterfaceState stF = interfaceState
+    const WaveInterfaceState stEuler = interfaceState
     (
         dir, nd, gas, conservedL, conservedR, nIfFallback
     );
-    const Real rho = stF.rho;
-    const Vec3& U  = stF.U;
-    const Real T   = stF.T;
-    const Real p   = stF.p;
+    const WaveInterfaceState stFull = interfaceState
+    (
+        dir, nd, gas, fullL, fullR, nullptr
+    );
+    const Real rho = stEuler.rho;
+    const Vec3& U  = stEuler.U;
+    const Real T   = stEuler.T;
+    const Real p   = stEuler.p;
 
     //- Eq.(61): mu = p tau, so a face with tau = 1/nuFace has mu = p/nuFace.
-    const Real mu = (nuFace > SMALL_) ? p/nuFace : Real(0);
+    //- Transport properties are gas properties of the full compatibility
+    //- state; they do not scale with the projected wave share.
+    const Real pFull = (stFull.rho > 0) ? stFull.p : p;
+    const Real mu = (nuFace > SMALL_) ? pFull/nuFace : Real(0);
 
     Real tn[3] = {0, 0, 0};
     Real qn = 0;
     nsStress(mu, gas, g, dir, nd, tn, qn);
 
-    //- A0 group: Euler flux of the single compatibility target U_Gamma
-    //- (Eq.(57)).  The caller supplies the face A0/A1 weight; the wave share
-    //- is never baked into the target state.
+    //- A0 group.  The trajectory-honest wave part is the per-side weighted
+    //- sum of the two half-space equilibrium fluxes:
+    //-   F_W^{eq} = w_L F_half^+ (U_L) + w_R F_half^- (U_R).
+    //- On a uniform interface (w_L=w_R=w) this equals w times the full Euler
+    //- flux; on a dense-vacuum interface the dense side emits with full
+    //- strength while the vacuum noise gets weight w_R -> 0.  Solid walls
+    //- retain the existing WPD-II wall closure.
     if (wallFace)
     {
         parts.fluxEquil[0] = 0;
@@ -562,21 +591,31 @@ inline void computeWaveInterfaceParts
         }
         parts.fluxEquil[1 + nd] = 0;
     }
-    else if (!(stF.rho > 0))
-    {
-        for (int n = 0; n < nd + 2; ++n) parts.fluxEquil[n] = 0;
-    }
     else
     {
-        const Real cpR = gas.cp()/gas.R;
-        parts.fluxEquil[0] = stF.rho*stF.U[dir];
-        for (int a = 0; a < nd; ++a)
+        //- Projected half-space wave flux (the only fluid-face closure):
+        //-   F_W^eq = w_L F_half^+(U_L) + w_R F_half^-(U_R).
+        PrimitiveState pL, pR;
+        if (conservedToPrimitive(fullL, gas, pL))
         {
-            parts.fluxEquil[1 + a] = stF.rho*stF.U[a]*stF.U[dir]
-                + ((a == dir) ? stF.p : Real(0));
+            Real FL[NQMAX] = {};
+            const Real sigL = std::sqrt(std::max(gas.R*pL.T, Real(0)));
+            halfSpaceFlux(dir, nd, gas, pL.rho, pL.U, sigL, true, FL);
+            for (int n = 0; n < nd + 2; ++n)
+            {
+                parts.fluxEquil[n] += waveL*FL[n];
+            }
         }
-        parts.fluxEquil[1 + nd] = stF.rho*stF.U[dir]
-            *(0.5*magSqr(stF.U) + cpR*gas.R*stF.T);
+        if (conservedToPrimitive(fullR, gas, pR))
+        {
+            Real FR[NQMAX] = {};
+            const Real sigR = std::sqrt(std::max(gas.R*pR.T, Real(0)));
+            halfSpaceFlux(dir, nd, gas, pR.rho, pR.U, sigR, false, FR);
+            for (int n = 0; n < nd + 2; ++n)
+            {
+                parts.fluxEquil[n] += waveR*FR[n];
+            }
+        }
     }
 
     //- The A1 group is a Navier-Stokes correction measured against the same
@@ -592,8 +631,10 @@ inline void computeWaveInterfaceParts
     for (int n = 0; n < nd + 2; ++n) fluxFull[n] = fluxEqCenter[n];
     for (int a = 0; a < nd; ++a) fluxFull[1 + a] -= tn[a];
 
+    const Vec3& Uvisc = (stFull.rho > 0 && std::isfinite(magSqr(stFull.U)))
+        ? stFull.U : U;
     Real ue = 0;
-    for (int a = 0; a < nd; ++a) ue += U[a]*tn[a];
+    for (int a = 0; a < nd; ++a) ue += Uvisc[a]*tn[a];
     fluxFull[1 + nd] -= ue;
     fluxFull[1 + nd] += qn + qShakhov;
 
@@ -604,13 +645,17 @@ inline void computeWaveInterfaceParts
 
     if (wantDt)
     {
-        //- Eq.(55): the time derivative moment.  On a one-sided vacuum face
-        //- the caller passes zero spatial/tangential micro-slopes (no
-        //- two-sided reconstruction), so integralDtMoment returns exactly
-        //- zero and Eq.(55) gives lambda_t = 0 as well.
+        //- Eq.(55): the time derivative moment.  Fluid faces evaluate it on
+        //- the full compatibility state (the projected weights are carried by
+        //- the Euler group), avoiding the nonlinear mixture of projected
+        //- states corrupting the time correction on near-vacuum faces.  Wall
+        //- faces keep the ghost-cell compatibility state.
+        const Real rhoMdt = wallFace ? rho : stFull.rho;
+        const Vec3& UMdt  = wallFace ? U : stFull.U;
+        const Real TMdt   = wallFace ? T : stFull.T;
         integralDtMoment
         (
-            dir, nd, rho, U, T, gas, g, parts.Mdt, wallFace
+            dir, nd, rhoMdt, UMdt, TMdt, gas, g, parts.Mdt, wallFace
         );
     }
 }
@@ -622,6 +667,8 @@ inline void waveFlux
     const GasModel&    gas,
     const ConservedState&        consL,
     const ConservedState&        consR,
+    const ConservedState&        fullL,
+    const ConservedState&        fullR,
     const FaceGradient&    g,
     const bool         wallFace,
     const FaceWeights& w,        //- single face eta with its A0/A1/tau
@@ -631,23 +678,24 @@ inline void waveFlux
     PetscInt*          nIfFallback = nullptr
 )
 {
-    //- WPD-I Eq.(57)-(59) with the Eq.(46) NS closure:
-    //-   F_W = A0 F_E(U_Gamma) + A1 F_NS(U_Gamma) + 0.5*dt*A0*Mdt(U_Gamma)
-    //- because fluxVisc is already the complete -tau*(spatial + time moment)
-    //- NS correction, so the -A1*tau part of Eq.(59)'s b_t is contained in it
-    //- and must not be subtracted again.  Both-live, one-sided vacuum and
-    //- boundary faces share this single formula; only the FaceWeights (and
-    //- the zero micro-slopes on vacuum faces) differ.
+    //- WPD-I Eq.(57)-(59) with the Eq.(46) NS closure.  Fluid faces use the
+    //- trajectory-honest per-side half-space Euler wave flux
+    //-   w_L F_half^+(U_L) + w_R F_half^-(U_R)
+    //- (uniform faces reduce to A0 F_E; dense-vacuum faces keep the dense
+    //- emission and isolate the vacuum noise).  The NS/Shakhov group keeps
+    //- the harmonic face A1 weight.  fluxVisc already contains the complete
+    //- -tau*(spatial + time moment) NS correction for fluid faces.
     const bool includeDt = (dtStep > VSMALL_);
 
     GksParts p;
     computeWaveInterfaceParts
     (
-        dir, nd, gas, consL, consR, w.nuFace, g,
-        wallFace, includeDt, p, nIfFallback
+        dir, nd, gas, consL, consR, fullL, fullR, w.nuFace, g,
+        wallFace, w.weightL, w.weightR,
+        includeDt, p, nIfFallback
     );
 
-    const Real a0 = w.A0Face;
+    const Real a0 = wallFace ? w.A0Face : Real(1);
     //- On an interior fluid face fluxVisc already contains the full
     //- -tau*Dt NS moment, so only the equilibrium time average 0.5*dt*A0*Mdt
     //- remains.  On a solid wall the ghost-cell construction splits the
@@ -656,7 +704,7 @@ inline void waveFlux
     //- the WPD-II Eq.(45)-(46) wall closure therefore retains the
     //- -A1*tau*Mdt pressure-relaxation term.
     const Real wallDt = wallFace ? w.A1Face*w.tauFace : Real(0);
-    const Real bt = includeDt ? (0.5*dtStep*a0 - wallDt) : Real(0);
+    const Real bt = includeDt ? (0.5*dtStep*w.A0Face - wallDt) : Real(0);
     for (int n = 0; n < nd + 2; ++n)
     {
         F[n] = a0*p.fluxEquil[n];

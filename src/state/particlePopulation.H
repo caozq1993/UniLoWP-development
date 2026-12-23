@@ -11,10 +11,9 @@
 namespace wpd
 {
 
-//- Structure-of-arrays parcel pool: the PERSISTENT particle data only.
-//- No algorithm lives here (sampling, transport, collision, moments are
-//- operators/particle/ParticleOperator); addParticle/compact are the only
-//- data-management primitives.
+//- Structure-of-arrays parcel mirror: the PERSISTENT particle data only.
+//- The particle algorithm lives in the Rust backend (src/particles); this
+//- C++ mirror is used only for restart and snapshot serialization.
 class ParticlePopulation
 {
 public:
@@ -30,34 +29,6 @@ public:
     PetscInt aliveCount = 0;                          // live parcel count
 
     PetscInt count() const { return aliveCount; }
-
-    //- Append a live parcel.  nCells bounds the host-cell validation.
-    PetscErrorCode addParticle
-    (
-        MPI_Comm       comm,
-        const PetscInt nCells,
-        const PetscInt celli,
-        const Vec3&    pos,
-        const Vec3&    v,
-        const Real     eint,
-        const Real     massIn,
-        const std::uint64_t key
-    );
-
-    //- Compact only once enough dead slots have accumulated; this keeps the
-    //- O(N) array move off the per-step hot path.
-    PetscBool needsCompact(const Real frac = 0.2) const
-    {
-        const std::size_t n = alive.size();
-        if (n == 0) return PETSC_FALSE;
-        return static_cast<PetscBool>
-        (
-            (n - static_cast<std::size_t>(aliveCount))
-            > static_cast<std::size_t>(frac*static_cast<Real>(n))
-        );
-    }
-
-    PetscErrorCode compact();
 };
 
 }

@@ -41,21 +41,18 @@ PetscErrorCode SnapshotWriter::writeSnapshot
     const std::vector<ConservedState>&            src,
     const std::vector<WallProps::Data>& wallDiag,
     double                              time,
-    const std::vector<ConservedState>*            waveMoments,
-    const std::vector<ConservedState>*            particleMoments,
-    const std::vector<PetscInt>*        cellRank,
     const std::string*                  collectionStem
 ) const
 {
     PetscCheck
     (
         hdf.supported(), mesh.comm, PETSC_ERR_SUP,
-        "HDF5 output needs one cell shape per grid (triangle/quad/hex)"
+        "HDF5 output supports uniform or mixed triangle/quad/hex/wedge meshes"
     );
     PetscCall(hdf.write
     (
         hdfFilename(filename), src, time, useDouble, deflate,
-        wallDiag, waveMoments, particleMoments, cellRank, collectionStem
+        wallDiag, collectionStem
     ));
     return PETSC_SUCCESS;
 }

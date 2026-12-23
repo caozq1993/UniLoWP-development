@@ -10,13 +10,14 @@
 #include "config/gasModel.H"
 #include "infra/mesh.H"
 #include "numerics/reconstruction.H"
-#include "operators/particle/particleOperator.H"
 #include "state/runState.H"
 #include "step/kineticFrame.H"
 #include "step/stepWorkspace.H"
 
 namespace wpd
 {
+
+class ParticleBackend;
 
 //- Builds the start-of-step kinetic context and fills the frozen arrays in
 //- the StepWorkspace.  build() runs unconditionally each step; the previous
@@ -41,6 +42,11 @@ public:
 
     PetscErrorCode setReference(const Real rhoIn) { refRho = rhoIn; return PETSC_SUCCESS; }
 
+    //- Optional particle backend owning the live parcel cloud: when set,
+    //- the Eq.(6) heat flux q_P is evaluated through the backend instead of
+    //- the C++ ParticlePopulation mirror.
+    void setParticleBackend(ParticleBackend* backend) { particleBackend = backend; }
+
     //- Start-of-step kinetic context: prim, cellRate, nu, horizon, plus the
     //- realizability audit of the total state.  Runs on EVERY step.
     PetscErrorCode build
@@ -58,7 +64,6 @@ public:
         StepWorkspace&      stepWorkspace,
         const KineticFrame& kineticFrame,
         RunState&           state,
-        ParticlePopulation& pop,
         Reconstruction&     reconstruction,
         const Real          dt
     );
@@ -106,7 +111,8 @@ private:
     (
         StepWorkspace&           stepWorkspace,
         const KineticFrame&      kineticFrame,
-        const std::vector<ConservedState>& total
+        const std::vector<ConservedState>& total,
+        const std::vector<CellMode>& cellMode
     );
     PetscErrorCode updateSourceFactor
     (
@@ -121,13 +127,15 @@ private:
         StepWorkspace&           stepWorkspace,
         const KineticFrame&      kineticFrame,
         const std::vector<ConservedState>& total,
-        ParticlePopulation&      pop,
-        Reconstruction&          reconstruction
+        Reconstruction&          reconstruction,
+        const std::vector<Real>* sampleEff
     );
 
     const Mesh&     mesh;
     const Props&    props;
     const GasModel& gas;
+
+    ParticleBackend* particleBackend = nullptr;
 
     //- Physical primitive envelope (see setEnvelope).  Vacuum is classified
     //- only by realizability and the WPD weights, never by a density floor.

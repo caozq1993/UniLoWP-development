@@ -38,10 +38,17 @@ int main(int argc, char** argv)
         CHKERRQ(ierr);
 
         //- Hot restart (the binary restart file of a previous run) takes
-        //- precedence over the initial-field path.
+        //- precedence over the initial-field path.  When `restart.write` is
+        //- on, a missing file starts a fresh run that writes its first
+        //- restart at the next output/final point.
         if (!props.restartFile.empty())
         {
-            if (!std::filesystem::exists(props.restartFile))
+            if (std::filesystem::exists(props.restartFile))
+            {
+                ierr = loop.readRestart(props.restartFile);
+                CHKERRQ(ierr);
+            }
+            else if (!props.restartWrite)
             {
                 PetscErrorPrintf
                 (
@@ -51,8 +58,6 @@ int main(int argc, char** argv)
                 ierr = PETSC_ERR_FILE_OPEN;
                 CHKERRQ(ierr);
             }
-            ierr = loop.readRestart(props.restartFile);
-            CHKERRQ(ierr);
         }
 
         ierr = loop.run();

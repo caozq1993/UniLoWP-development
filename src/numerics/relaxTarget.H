@@ -71,7 +71,7 @@ struct RelaxTarget
 inline bool temperatureResolvable(const ConservedState& w)
 {
     if (!(w.rho > 0) || !std::isfinite(w.rho)) return false;
-    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    const Real eInt = internalEnergyDensity(w);
     return eInt > 0 && std::isfinite(eInt);
 }
 
@@ -108,7 +108,7 @@ inline RelaxTarget makeRelaxTarget
         return makeRelaxTarget(Real(0), Vec3(0, 0, 0), Real(0), gas, qIn);
     }
 
-    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+    const Real eInt = internalEnergyDensity(w);
     if (!(eInt > 0) || !std::isfinite(eInt))
     {
         return makeRelaxTarget(Real(0), Vec3(0, 0, 0), Real(0), gas, qIn);

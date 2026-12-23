@@ -1,6 +1,7 @@
 #include "step/kinetics.H"
 
 #include "numerics/kineticModel.H"
+#include "operators/particle/particleBackend.H"
 #include "core/logging.H"
 
 #include <algorithm>
@@ -148,15 +149,17 @@ PetscErrorCode Kinetics::computeKineticContext
         CellPrimitive p;
         if (w.rho > 0)
         {
-            const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/w.rho;
+            const Real eInt = internalEnergyDensity(w);
             p.rho = w.rho;
             p.U   = w.rhoU/w.rho;
             p.T   = (eInt > 0) ? 2.0*eInt/(ndof*w.rho*Rgas) : Real(0);
-            //- The primitives below feed CFL, nu, horizon, the relaxation
-            //- target and the source sampling.  A near-vacuum cell can carry
-            //- a noisy T ~ 1/rho; bounding it here prevents a single cell
-            //- from collapsing dt or injecting a high-energy source.  The
-            //- conserved state is not modified.
+            //- Unified admissible primitive for the kinetic context (CFL,
+            //- nu, horizon, relaxation target and source sampling).  A
+            //- near-vacuum conserved state has T ~ 1/rho and can carry a
+            //- spurious hot primitive; bounding it here prevents the source
+            //- and time scale from amplifying that noise.  The wave flux
+            //- itself uses the projected conserved states, so this bound does
+            //- not silently alter the total update.
             if (p.T > temperatureMaxEnv) ++nClampT;
             p.T = std::min(p.T, temperatureMaxEnv);
             const Real um = mag(p.U);
@@ -201,7 +204,8 @@ PetscErrorCode Kinetics::updateNu
     PetscInt nEmpty = 0;
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        if (!mesh.isOwned(c)) { kineticFrame.nu[c] = 0; continue; }
+        //- Ghost cells receive the same nu as their owner image: processor
+        //- faces must see one consistent horizon/weight on both ranks.
         const ConservedState& w = total[c];
         const Real T = kineticFrame.prim[c].T;
 
@@ -258,9 +262,8 @@ PetscErrorCode Kinetics::computeHorizon
     Real horLo = GREAT_, horHi = 0;
     PetscInt nActive = 0;
 
-    //- updateNu() leaves nu = 0 on ghost cells, but their horizon is still
-    //- needed by the wall diagnostics.  The fallback is applied here, once,
-    //- and nowhere else.
+    //- Every cell (owned and ghost) uses the same admissible nu computed by
+    //- updateNu(); no raw-state recomputation is mixed into the horizon.
     const std::size_t n = static_cast<std::size_t>(mesh.nCells);
     PetscCheck
     (
@@ -272,8 +275,7 @@ PetscErrorCode Kinetics::computeHorizon
     );
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
-        nuEta[static_cast<std::size_t>(c)] =
-            mesh.isOwned(c) ? kineticFrame.nu[c] : nuOfState(total[c]);
+        nuEta[static_cast<std::size_t>(c)] = kineticFrame.nu[c];
     }
 
     //- Eq.(50),(60),(81): the single production point of T_c, eta_c and the
@@ -355,20 +357,6 @@ PetscErrorCode Kinetics::updateTotalState
     {
         const ConservedState& w = total[c];
 
-        if (!finiteConserved(w))
-        {
-            std::fprintf
-            (
-                stderr,
-                "[us-fail] rank=%d step=%d cell=%d tag=finite rho=%.9e "
-                "rhoU=(%.9e,%.9e,%.9e) rhoE=%.9e\n",
-                static_cast<int>(PetscGlobalRank), static_cast<int>(step),
-                static_cast<int>(c), static_cast<double>(w.rho),
-                static_cast<double>(w.rhoU.x), static_cast<double>(w.rhoU.y),
-                static_cast<double>(w.rhoU.z), static_cast<double>(w.rhoE)
-            );
-            std::fflush(stderr);
-        }
         PetscCheck
         (
             finiteConserved(w), mesh.comm, PETSC_ERR_FP,
@@ -418,7 +406,7 @@ PetscErrorCode Kinetics::updateTotalState
                 static_cast<int>(step), static_cast<int>(c),
                 static_cast<double>(w.rho),
                 static_cast<double>(w.rhoE),
-                static_cast<double>(w.rhoE - 0.5*magSqr(w.rhoU)/w.rho)
+                static_cast<double>(internalEnergyDensity(w))
             );
         }
     }
@@ -468,75 +456,109 @@ PetscErrorCode Kinetics::computeParcelResolution
 (
     StepWorkspace&           stepWorkspace,
     const KineticFrame&      kineticFrame,
-    const std::vector<ConservedState>& total
+    const std::vector<ConservedState>& total,
+    const std::vector<CellMode>& cellMode
 )
 {
     const PetscInt nRef = props.refParcelsPerCell;
+    const PetscInt nc = mesh.nCells;
+    const Real nRefReal = static_cast<Real>(nRef);
 
-    Real mMin = GREAT_, mMax = 0, nMin = GREAT_, nMax = 0, nSum = 0;
+    //- Uniform reference allocation (WPD-I anchored contract):
+    //-   parcelMass = rho*V / N_r,  targetCount = beta * N_r.
+    //- No extra near-vacuum factor and no importance-driven global
+    //- redistribution: every active cell keeps its reference statistical
+    //- resolution N_r, and the total budget tracks the WPD particle share
+    //- without concentrating parcels on individual ranks.
+    Real parcelMassMin = GREAT_, parcelMassMax = 0;
+    Real parcelCountMin = GREAT_, parcelCountMax = 0, parcelCountSum = 0;
     PetscInt ownedCellCount = 0;
 
-    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    for (PetscInt c = 0; c < nc; ++c)
     {
-        stepWorkspace.parcelMassCell[c] = total[c].rho
-                              *mesh.cellVolume[c]/static_cast<Real>(nRef);
+        const Real betaC = kineticFrame.horizon.betaCell(static_cast<int>(c));
+        const bool quiet = (c < static_cast<PetscInt>(cellMode.size())
+            && cellMode[c] == CellMode::QuietBackground);
+        const Real rhoV = total[c].rho*mesh.cellVolume[c];
 
-        //- Parcel-count cap of the reweighting pass: a memory bound only, the
-        //- mass itself is carried by the parcels (P is not re-anchored).
-        //- The particle share beta_c = exp(-eta_c) is produced by the horizon.
+        //- targetCount * parcelMass = beta*rho*V keeps the particle share
+        //- beta*rho*V anchored while parcelMass = rho*V/N_r fixes the
+        //- reference statistical resolution of every active cell.
+        stepWorkspace.parcelMassCell[c] =
+            rhoV/std::max(nRefReal, VSMALL_);
         stepWorkspace.parcelCountTarget[c] =
-            kineticFrame.horizon.betaCell(static_cast<int>(c))
-            *static_cast<Real>(nRef);
-
-        //- Hard bound P <= U for the particle-mass projection.  P is defined
-        //- by the particle equation, not by an e^{-eta} share of U, so no
-        //- e^{-eta} anchor is imposed here.
-        stepWorkspace.parcelMassTarget[c] = total[c].rho*mesh.cellVolume[c];
+            quiet ? Real(0) : betaC*nRefReal;
+        stepWorkspace.parcelMassTarget[c] =
+            quiet ? Real(0) : rhoV;
 
         if (!mesh.isOwned(c) || !(total[c].rho > 0)) continue;
-        mMin = std::min(mMin, stepWorkspace.parcelMassCell[c]);
-        mMax = std::max(mMax, stepWorkspace.parcelMassCell[c]);
-        nMin = std::min(nMin, stepWorkspace.parcelCountTarget[c]);
-        nMax = std::max(nMax, stepWorkspace.parcelCountTarget[c]);
-        nSum += stepWorkspace.parcelCountTarget[c];
+        parcelMassMin = std::min
+        (
+            parcelMassMin, stepWorkspace.parcelMassCell[c]
+        );
+        parcelMassMax = std::max
+        (
+            parcelMassMax, stepWorkspace.parcelMassCell[c]
+        );
+        parcelCountMin = std::min
+        (
+            parcelCountMin, stepWorkspace.parcelCountTarget[c]
+        );
+        parcelCountMax = std::max
+        (
+            parcelCountMax, stepWorkspace.parcelCountTarget[c]
+        );
+        parcelCountSum += stepWorkspace.parcelCountTarget[c];
         ++ownedCellCount;
     }
 
+    //- A rank whose owned cells are all exact-zero vacuum has no positive
+    //- density cell; reduce the resolution statistics globally before
+    //- checking so such a rank does not fail locally.
+    Real minimumStatistics[2] = {parcelMassMin, parcelCountMin};
+    Real maximumStatistics[2] = {parcelMassMax, parcelCountMax};
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, minimumStatistics, 2, MPIU_REAL, MPI_MIN, mesh.comm
+    ));
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, maximumStatistics, 2, MPIU_REAL, MPI_MAX, mesh.comm
+    ));
+    Real sumStatistics[2] =
+    {
+        parcelCountSum, static_cast<Real>(ownedCellCount)
+    };
+    PetscCallMPI(MPI_Allreduce
+    (
+        MPI_IN_PLACE, sumStatistics, 2, MPIU_REAL, MPI_SUM, mesh.comm
+    ));
+
     PetscCheck
     (
-        mMax > 0 && std::isfinite(mMax) && mMin > 0,
+        maximumStatistics[0] > 0
+        && std::isfinite(maximumStatistics[0])
+        && minimumStatistics[0] > 0,
         mesh.comm, PETSC_ERR_FP,
         "computeParcelResolution: invalid per-cell parcel mass "
         "min=%.6e max=%.6e",
-        static_cast<double>(mMin), static_cast<double>(mMax)
+        static_cast<double>(minimumStatistics[0]),
+        static_cast<double>(maximumStatistics[0])
     );
 
     if (debugLevel() >= 2)
     {
-        Real g[4] = {mMin, mMax, nMin, nMax};
-        PetscCallMPI(MPI_Allreduce
-        (
-            MPI_IN_PLACE, g, 2, MPIU_REAL, MPI_MIN, mesh.comm
-        ));
-        PetscCallMPI(MPI_Allreduce
-        (
-            MPI_IN_PLACE, g + 2, 2, MPIU_REAL, MPI_MAX, mesh.comm
-        ));
-        Real sum[2] = {nSum, static_cast<Real>(ownedCellCount)};
-        PetscCallMPI(MPI_Allreduce
-        (
-            MPI_IN_PLACE, sum, 2, MPIU_REAL, MPI_SUM, mesh.comm
-        ));
-
         LOG
         (
             2, "[particles] resolution N_r=%d/cell: "
             "live target min=%.2f mean=%.2f max=%.2f, m_p in [%.3e, %.3e] kg",
             static_cast<int>(nRef),
-            static_cast<double>(g[2]),
-            static_cast<double>(sum[0]/std::max(sum[1], Real(1))),
-            static_cast<double>(g[3]),
-            static_cast<double>(g[0]), static_cast<double>(g[1])
+            static_cast<double>(minimumStatistics[1]),
+            static_cast<double>(sumStatistics[0]
+                /std::max(sumStatistics[1], Real(1))),
+            static_cast<double>(maximumStatistics[1]),
+            static_cast<double>(minimumStatistics[0]),
+            static_cast<double>(maximumStatistics[0])
         );
     }
     return PETSC_SUCCESS;
@@ -636,20 +658,35 @@ PetscErrorCode Kinetics::computeRelaxationTarget
     StepWorkspace&           stepWorkspace,
     const KineticFrame&      kineticFrame,
     const std::vector<ConservedState>& total,
-    ParticlePopulation&      pop,
-    Reconstruction&          reconstruction
+    Reconstruction&          reconstruction,
+    const std::vector<Real>* sampleEff
 )
 {
     const PetscInt nc = mesh.nCells;
 
+    PetscCheck
+    (
+        particleBackend != nullptr, mesh.comm, PETSC_ERR_PLIB,
+        "computeRelaxationTarget requires the Rust ParticleBackend"
+    );
     std::vector<Vec3> qP;//- heat flux from particle, Eq.(6)
-    PetscCall(particleHeatFlux(pop, mesh, total, qP));
+    PetscCall(particleBackend->particleHeatFlux(total, qP));
 
     PetscInt nWithQ = 0;
+    PetscInt nRegularized = 0;
+    Real confLo = 1;
     Real qLo = GREAT_, qHi = 0;
+    //- Statistical confidence scale of the previous particle sample:
+    //- c = N_eff/(N_eff + N_crit), with N_crit = 64 corresponding to a
+    //- ~12.5% relative moment error.  Only cells with truly under-sampled
+    //- particle moments are regularized toward the previous stable target;
+    //- as N_eff grows the correction vanishes and the original WPD target G
+    //- is recovered.
+    constexpr Real nCrit = 64;
     for (PetscInt c = 0; c < nc; ++c)
     {
         stepWorkspace.cellGradients[c] = reconstruction.cellGradient(c);
+        const RelaxTarget prior = stepWorkspace.target[c];
 
         RelaxTarget t = makeRelaxTarget
         (
@@ -676,11 +713,45 @@ PetscErrorCode Kinetics::computeRelaxationTarget
                 t.q = Vec3(0, 0, 0);
             }
         }
+
+        if (t.valid() && prior.valid() && sampleEff != nullptr
+            && static_cast<std::size_t>(c) < sampleEff->size())
+        {
+            const Real nEff = (*sampleEff)[static_cast<std::size_t>(c)];
+            if (std::isfinite(nEff) && nEff >= 0)
+            {
+                const Real conf = nEff/(nEff + nCrit);
+                if (conf < 1)
+                {
+                    t.U = conf*t.U + (1 - conf)*prior.U;
+                    t.T = conf*t.T + (1 - conf)*prior.T;
+                    t.q = conf*t.q;
+                    if (!(t.T > 0) || !std::isfinite(t.T)
+                        || !std::isfinite(t.U.x) || !std::isfinite(t.U.y)
+                        || !std::isfinite(t.U.z))
+                    {
+                        t = prior;
+                    }
+                    ++nRegularized;
+                    confLo = std::min(confLo, conf);
+                }
+            }
+        }
         stepWorkspace.target[c] = t;
     }
 
     if (debugLevel() >= 2)
     {
+        if (nRegularized > 0)
+        {
+            LOG
+            (
+                2, "[wpd] relaxation target G regularized on %d cells "
+                "(min confidence %.3e)",
+                static_cast<int>(nRegularized),
+                static_cast<double>(confLo)
+            );
+        }
         if (!(qLo < GREAT_)) qLo = qHi = 0;
         PetscCallMPI(MPI_Allreduce
         (
@@ -712,12 +783,14 @@ PetscErrorCode Kinetics::prepare
     StepWorkspace&      stepWorkspace,
     const KineticFrame& kineticFrame,
     RunState&           state,
-    ParticlePopulation& pop,
     Reconstruction&     reconstruction,
     const Real          dt
 )
 {
-    PetscCall(computeParcelResolution(stepWorkspace, kineticFrame, state.total));
+    PetscCall(computeParcelResolution
+    (
+        stepWorkspace, kineticFrame, state.total, state.cellMode
+    ));
 
     //- Scheme B: Green-Gauss + Barth-Jespersen limited primitive slopes.
     PetscCall
@@ -725,7 +798,8 @@ PetscErrorCode Kinetics::prepare
         reconstruction.update
         (
             state.total, &kineticFrame.horizon.cellEtaField(), &kineticFrame.nu,
-            &kineticFrame.horizon.horizonTimeField()
+            &kineticFrame.horizon.horizonTimeField(), &state.cellMode,
+            &state.backgroundState
         )
     );
 
@@ -733,7 +807,47 @@ PetscErrorCode Kinetics::prepare
     PetscCall(updateSourceFactor(stepWorkspace, kineticFrame, state.total, reconstruction, dt));
 
     //- Eq.(4): the single relaxation target G (rho, U, T, q) of every cell.
-    PetscCall(computeRelaxationTarget(stepWorkspace, kineticFrame, state.total, pop, reconstruction));
+    const std::vector<Real>* sampleEff = nullptr;
+    if (particleBackend != nullptr)
+    {
+        const std::vector<Real>& se = particleBackend->sampleEffective();
+        if (se.size() >= static_cast<std::size_t>(mesh.nCells))
+        {
+            sampleEff = &se;
+        }
+    }
+    PetscCall(computeRelaxationTarget
+    (
+        stepWorkspace, kineticFrame, state.total, reconstruction, sampleEff
+    ));
+
+    //- Analytic-level background component: a quiescent equilibrium cell has
+    //- a known deterministic Maxwellian target G = G_bg (zero heat flux), so
+    //- its source target does not inherit any roundoff-level noise from the
+    //- perturbations that may have entered below activation.
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        if (c >= static_cast<PetscInt>(state.cellMode.size())
+            || state.cellMode[c] != CellMode::QuietBackground)
+        {
+            continue;
+        }
+        RelaxTarget t;
+        const ConservedState& bg = state.backgroundState[c];
+        if (isResolvable(bg))
+        {
+            const Real eInt = internalEnergyDensity(bg);
+            const Real T = 2.0*eInt/(gas.dof()*bg.rho*gas.R);
+            if (T > 0 && std::isfinite(T))
+            {
+                t = makeRelaxTarget
+                (
+                    bg.rho, bg.rhoU/bg.rho, T, gas, Vec3(0, 0, 0)
+                );
+            }
+        }
+        stepWorkspace.target[c] = t;
+    }
 
     return PETSC_SUCCESS;
 }
@@ -743,7 +857,7 @@ Real Kinetics::nuOfState(const ConservedState& w) const
 {
     const Real rho = w.rho;
     if (!(rho > 0)) return Real(0);
-    const Real eInt = w.rhoE - 0.5*magSqr(w.rhoU)/rho;
+    const Real eInt = internalEnergyDensity(w);
     if (!(eInt > 0)) return Real(0);
     const Real T = 2.0*eInt/(gas.dof()*rho*gas.R);
     if (!(T > 0)) return Real(0);

@@ -48,6 +48,11 @@ struct FacePack
     Real        theta = 1.0;
     //- Symmetric positivity factor of the remote owner cell (B4).
     Real        positivityFactor = 1.0;
+    //- Quiet-background mode of the remote owner cell (automatic layer).
+    std::uint8_t cellMode = 0;
+    //- Analytic equilibrium background state of the remote owner cell.
+    ConservedState backgroundState;
+    Real cellVolume = 0.0;
 };
 
 class Reconstruction
@@ -69,7 +74,9 @@ public:
         const std::vector<ConservedState>&   tot,
         const std::vector<Real>*   cellEta = nullptr,
         const std::vector<Real>*   nu      = nullptr,
-        const std::vector<Real>*   horizonTime = nullptr
+        const std::vector<Real>*   horizonTime = nullptr,
+        const std::vector<CellMode>* cellMode = nullptr,
+        const std::vector<ConservedState>* backgroundState = nullptr
     );
 
     //- Exchange the per-cell mass-limiter factor of the processor-face
@@ -145,7 +152,9 @@ private:
         const std::vector<ConservedState>&  tot,
         const std::vector<Real>*  cellEta,
         const std::vector<Real>*  nu,
-        const std::vector<Real>*  horizonTime
+        const std::vector<Real>*  horizonTime,
+        const std::vector<CellMode>* cellMode,
+        const std::vector<ConservedState>* backgroundState = nullptr
     );
 
     //- Shared implementation of the processor-face factor exchanges.

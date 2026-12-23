@@ -60,7 +60,7 @@ PetscErrorCode WallSolve::solve
     (
         patch.kind == PatchKind::symmetry
         || patch.kind == PatchKind::wedge
-        || patch.kind == PatchKind::slipWall
+        || patch.kind == PatchKind::adiabaticSpecularWall
     );
 
     GhostIn gi;

@@ -21,7 +21,6 @@ struct WaveStepDiagnostics
     PetscInt positivityLimitedFaces     = 0;   //- faces scaled by the positivity factor
     PetscInt interfaceFallbacks   = 0;   //- interfaceState fallbacks (must stay 0)
     PetscInt invalidBaseCells      = 0;   //- B4 base states the factor cannot repair
-    PetscInt wallMassResidual  = 0;   //- wall faces with nonzero wave mass flux
 };
 
 //- Particle-channel counters of one step.
@@ -29,12 +28,6 @@ struct ParticleStepDiagnostics
 {
     PetscInt relaxationSink     = 0;   //- relaxation sink count
     PetscInt symmetryHits      = 0;
-    PetscInt diffuseWallHits  = 0;
-    PetscInt vacuumEscapes = 0;
-    PetscInt migratedOut  = 0;
-    PetscInt migratedIn   = 0;
-    Real     symmetryImpulse   = 0;
-    PetscInt parcelCount     = 0;
 };
 
 //- Eq.(51) update of one step: extrema and the vacuum/positivity projection.

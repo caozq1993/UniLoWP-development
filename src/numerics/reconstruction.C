@@ -65,14 +65,19 @@ PetscErrorCode Reconstruction::update
     const std::vector<ConservedState>& tot,
     const std::vector<Real>* cellEta,
     const std::vector<Real>* nu,
-    const std::vector<Real>* horizonTime
+    const std::vector<Real>* horizonTime,
+    const std::vector<CellMode>* cellMode,
+    const std::vector<ConservedState>* backgroundState
 )
 {
     PetscCall(computePrimitiveValues(tot));
     PetscCall(computeCellGradients());
     PetscCall(computeFaceIncrements(tot));
     PetscCall(computeTangentialGradients());
-    PetscCall(exchangeFacePacks(tot, cellEta, nu, horizonTime));
+    PetscCall(exchangeFacePacks
+    (
+        tot, cellEta, nu, horizonTime, cellMode, backgroundState
+    ));
 
     LOG
     (
@@ -658,7 +663,9 @@ PetscErrorCode Reconstruction::exchangeFacePacks
     const std::vector<ConservedState>& tot,
     const std::vector<Real>* cellEta,
     const std::vector<Real>* nu,
-    const std::vector<Real>* horizonTime
+    const std::vector<Real>* horizonTime,
+    const std::vector<CellMode>* cellMode,
+    const std::vector<ConservedState>* backgroundState
 )
 {
     const PetscInt nf = mesh.nFaces;
@@ -676,7 +683,7 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         if (mesh.faceKind[f] == FaceKind::processor) procFaces.push_back(f);
     }
 
-    constexpr PetscInt recordElements     = 28;
+    constexpr PetscInt recordElements     = 35;
     constexpr PetscInt payloadElements = recordElements + 3;
     using PackRecord = std::array<Real, recordElements>;
 
@@ -725,6 +732,17 @@ PetscErrorCode Reconstruction::exchangeFacePacks
         //- Horizon time of the owner cell for the WPD-II distance-weighted
         //- face closure.
         rec[27] = (horizonTime != nullptr) ? (*horizonTime)[o] : Real(0);
+        //- Quiet-background mode of the owner cell (0 active, 1 quiet).
+        rec[28] = (cellMode != nullptr)
+            ? static_cast<Real>(static_cast<unsigned char>((*cellMode)[o]))
+            : Real(0);
+        rec[29] = mesh.cellVolume[o];
+        const ConservedState bg = (backgroundState != nullptr
+            && static_cast<std::size_t>(o) < backgroundState->size())
+            ? (*backgroundState)[o] : ConservedState();
+        rec[30] = bg.rho;
+        rec[31] = bg.rhoU.x; rec[32] = bg.rhoU.y; rec[33] = bg.rhoU.z;
+        rec[34] = bg.rhoE;
 
         recOfFace[f] = rec;
         hasRec[f] = 1;
@@ -876,6 +894,12 @@ PetscErrorCode Reconstruction::exchangeFacePacks
             neighborPack.cellEta = p[25];
             neighborPack.nu      = p[26];
             neighborPack.cellTemperature   = p[27];
+            neighborPack.cellMode = static_cast<std::uint8_t>(
+                static_cast<int>(p[28] + 0.5));
+            neighborPack.cellVolume = p[29];
+            neighborPack.backgroundState.rho  = p[30];
+            neighborPack.backgroundState.rhoU = Vec3(p[31], p[32], p[33]);
+            neighborPack.backgroundState.rhoE = p[34];
             neighborPacks[f] = neighborPack;
             hasNeighborPack[f] = 1;
             processorRank[f] = r;

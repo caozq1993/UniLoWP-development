@@ -52,12 +52,24 @@ void KineticHorizon::update
     }
 }
 
+Real KineticHorizon::projectionWeight
+(
+    const Real horizonTime,
+    const Real nu
+)
+{
+    const Real eta = std::max(horizonTime, Real(0))*std::max(nu, Real(0));
+    return (eta > 0 && std::isfinite(eta)) ? Real(1 - std::exp(-eta)) : Real(0);
+}
+
 FaceWeights KineticHorizon::internalFace
 (
     const Real TL,
     const Real TR,
     const Real dL,
     const Real dR,
+    const Real nuL,
+    const Real nuR,
     const Real nuFace
 )
 {
@@ -70,7 +82,20 @@ FaceWeights KineticHorizon::internalFace
     w.nuFace  = std::max(nuFace, Real(0));
     w.etaFace = Tface*w.nuFace;
     horizonWeights(w.etaFace, w.A0Face, w.A1Face);
+    //- First-order NS/Shakhov two-sided relaxation weight: use the harmonic
+    //- mean of the two cell collision frequencies, so a dense-vacuum face
+    //- has nuHarm -> 0 and A1 -> 0 (no spurious viscous/heat flux driven by
+    //- a vacuum gradient).  On smooth dense faces nuHarm reduces to the
+    //- common cell value.
+    const Real nuLc = std::max(nuL, Real(0));
+    const Real nuRc = std::max(nuR, Real(0));
+    const Real nuHarm = (nuLc > 0 && nuRc > 0)
+        ? (2.0*nuLc*nuRc/(nuLc + nuRc)) : Real(0);
+    Real a0Harm = 0;
+    horizonWeights(Tface*nuHarm, a0Harm, w.A1Face);
     w.tauFace = (w.nuFace > SMALL_) ? 1.0/w.nuFace : Real(0);
+    w.weightL = projectionWeight(Tface, nuL);
+    w.weightR = projectionWeight(Tface, nuR);
     return w;
 }
 
@@ -85,6 +110,8 @@ FaceWeights KineticHorizon::singleSidedFace
     horizonWeights(w.etaFace, w.A0Face, w.A1Face);
     w.nuFace  = std::max(nuLive, Real(0));
     w.tauFace = (w.nuFace > SMALL_) ? 1.0/w.nuFace : Real(0);
+    w.weightL = 0;
+    w.weightR = 0;
     return w;
 }
 

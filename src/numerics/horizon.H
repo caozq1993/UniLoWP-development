@@ -20,6 +20,12 @@ struct FaceWeights
     Real A1Face   = 0;   //- 1 - (1 + etaFace) exp(-etaFace)
     Real nuFace   = 0;   //- face collision frequency used by the GKS parts
     Real tauFace  = 0;   //- 1/nuFace, used by b_t
+    //- Per-side trajectory weights w_k = 1 - exp(-T_ij*nu_k) of the
+    //- projected half-space wave closure:
+    //-   F_W^eq = w_L F_half^+(U_L) + w_R F_half^-(U_R).
+    //- The wall closure does not use them.
+    Real weightL  = 0;
+    Real weightR  = 0;
 };
 
 //- Cell-level horizon bookkeeping of WPD-I Eq.(50),(60),(81).
@@ -73,8 +79,13 @@ public:
         Real TR,
         Real dL,
         Real dR,
+        Real nuL,
+        Real nuR,
         Real nuFace
     );
+
+    //- Per-side trajectory weight w = 1 - exp(-T_h*nu).
+    static Real projectionWeight(Real horizonTime, Real nu);
 
     //- Single-sided live-vacuum face: the vacuum side has no relaxation state,
     //- so it is absent from the face average and the live cell supplies the

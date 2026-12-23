@@ -24,7 +24,7 @@ struct WallFace
     Real  normalDistance       = 0;                 //- |(x_c - x_f).n| span of d/normalDistance
     PetscBool boundaryConditionIsWall = PETSC_FALSE;   //- the BC solved a wall state
     PetscBool isWall   = PETSC_FALSE;   //- isothermalWall
-    PetscBool mirror   = PETSC_FALSE;   //- symmetry / wedge / slipWall
+    PetscBool mirror   = PETSC_FALSE;   //- symmetry / wedge / adiabaticSpecularWall
     Vec3  particleMomentumCorrection      = Vec3(0, 0, 0); //- one-sided particle correction
     Real  particleEnergyCorrection   = 0;
 };

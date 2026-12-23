@@ -1,0 +1,17 @@
+[package]
+name = "wpd-particles"
+version = "0.1.0"
+edition = "2021"
+description = "CPU particle subsystem for UniloWP-redesign (C ABI static library)"
+license = "MIT"
+
+[lib]
+name = "wpd_particles"
+path = "rust/lib.rs"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"

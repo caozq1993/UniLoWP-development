@@ -36,7 +36,7 @@ BoundaryCondition::BoundaryCondition(const MeshPatch& patch)
     {
         case PatchKind::symmetry:
         case PatchKind::wedge:
-        case PatchKind::slipWall:
+        case PatchKind::adiabaticSpecularWall:
             particleAction_ = ParticleAction::specular;
             break;
         case PatchKind::isothermalWall:
@@ -82,7 +82,7 @@ void BoundaryCondition::computeGhostState(const GhostIn& in, GhostOut& out) cons
     {
         case PatchKind::symmetry:
         case PatchKind::wedge:
-        case PatchKind::slipWall:
+        case PatchKind::adiabaticSpecularWall:
         {
             out.isWall = true;
             if (!(interiorDensity > 0) || !(interiorTemperature > 0))
@@ -173,14 +173,24 @@ void BoundaryCondition::computeGhostState(const GhostIn& in, GhostOut& out) cons
             break;
         }
 
-        case PatchKind::vacuum:
+        //------------------------------------------------ zero-gradient outlet
+        case PatchKind::zeroGradientOutlet:
         {
             out.isWall = false;
-            ghost = ConservedState();
+            if (!(interiorDensity > 0) || !(interiorTemperature > 0))
+            {
+                ghost = ConservedState();
+                break;
+            }
+            const Vec3 UgL = globalToFaceFrame(interiorVelocity, in.e, dimension);
+            ghost.rho  = interiorDensity;
+            ghost.rhoU = interiorDensity*UgL;
+            ghost.rhoE = 0.5*interiorDensity
+                *(magSqr(UgL) + in.dof*gasConstant*interiorTemperature);
             break;
         }
 
-        //--------------------------------------------------------------- outlet
+        //------------------------------------------------------ ambient outlet
         case PatchKind::outlet:
         {
             out.isWall = false;
@@ -195,8 +205,8 @@ void BoundaryCondition::computeGhostState(const GhostIn& in, GhostOut& out) cons
             const Real normalVelocity = UgL[0];
 
             //- Supersonic outflow has no incoming characteristic; extrapolate
-            //- the interior state.  Without a configured ambient state the
-            //- patch uses zero-gradient extrapolation.
+            //- the interior state.  A configured outlet is otherwise driven by
+            //- its ambient rho/T pressure state.
             if (normalVelocity >= a || !(rho_ > 0) || !(T_ > 0))
             {
                 ghost.rho  = interiorDensity;

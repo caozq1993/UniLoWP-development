@@ -133,8 +133,10 @@ HdfWriter::HdfWriter(const Mesh& meshIn, const GasModel& gasIn)
 
 PetscInt HdfWriter::globalVerticesPerCell() const
 {
-    PetscInt localNpe = -1;
-    bool localOk = true;
+    const PetscInt sentinel = std::numeric_limits<PetscInt>::max();
+    PetscInt localLo = sentinel;
+    PetscInt localHi = -1;
+    PetscInt localBad = 0;
 
     for (PetscInt c = 0; c < mesh.nCells; ++c)
     {
@@ -143,40 +145,41 @@ PetscInt HdfWriter::globalVerticesPerCell() const
         std::vector<PetscInt> verts;
         if (mesh.orderedCellVertices(c, verts) != PETSC_SUCCESS)
         {
-            localOk = false;
+            localBad = 1;
             break;
         }
-        if (verts.empty())
+        const PetscInt n = static_cast<PetscInt>(verts.size());
+        const bool allowed = (mesh.dim == 2)
+            ? (n == 3 || n == 4)
+            : (n == 6 || n == 8);
+        if (!allowed)
         {
-            localOk = false;
+            localBad = 1;
             break;
         }
-        if (localNpe < 0) localNpe = static_cast<PetscInt>(verts.size());
-        else if (localNpe != static_cast<PetscInt>(verts.size()))
-        {
-            localOk = false;
-            break;
-        }
+        localLo = std::min(localLo, n);
+        localHi = std::max(localHi, n);
     }
-    PetscInt bad = localOk ? 0 : 1;
     PetscInt badTotal = 0;
-    MPI_Allreduce(&bad, &badTotal, 1, MPIU_INT, MPI_SUM, mesh.comm);
-    if (badTotal > 0) return -1;
+    MPI_Allreduce(&localBad, &badTotal, 1, MPIU_INT, MPI_SUM, mesh.comm);
+    if (badTotal > 0) return -2;
 
-    const PetscInt sentinel = std::numeric_limits<PetscInt>::max();
-    PetscInt lo = (localNpe < 0) ? sentinel : localNpe;
-    PetscInt hi = (localNpe < 0) ? -1 : localNpe;
-    MPI_Allreduce(MPI_IN_PLACE, &lo, 1, MPIU_INT, MPI_MIN, mesh.comm);
-    MPI_Allreduce(MPI_IN_PLACE, &hi, 1, MPIU_INT, MPI_MAX, mesh.comm);
+    PetscInt lo = sentinel;
+    PetscInt hi = -1;
+    MPI_Allreduce(&localLo, &lo, 1, MPIU_INT, MPI_MIN, mesh.comm);
+    MPI_Allreduce(&localHi, &hi, 1, MPIU_INT, MPI_MAX, mesh.comm);
 
-    if (hi < 0 || lo != hi) return -1;
+    if (hi < 0) return -1;
+    //- -1 means a valid mixed mesh (e.g. hexahedra + wedges in 3-D).
+    if (lo != hi) return -1;
     return hi;
 }
 
 bool HdfWriter::supported() const
 {
     const PetscInt verticesPerCell = globalVerticesPerCell();
-    if (verticesPerCell < 0) return false;
+    if (verticesPerCell == -2 || verticesPerCell == 0) return false;
+    if (verticesPerCell < 0) return true;
 
     if (mesh.dim == 2) return verticesPerCell == 3 || verticesPerCell == 4;
     //- 3-D: wedge (5-degree prisms) and hexahedron.
@@ -191,26 +194,23 @@ PetscErrorCode HdfWriter::write
     PetscBool                           useDouble,
     PetscInt                            deflate,
     const std::vector<WallProps::Data>& wall,
-    const std::vector<ConservedState>*            waveMoments,
-    const std::vector<ConservedState>*            particleMoments,
-    const std::vector<PetscInt>*        cellRank,
     const std::string*                  collectionStem
 ) const
 {
     namespace fs = std::filesystem;
 
-    const PetscInt verticesPerCell = globalVerticesPerCell();
+    const PetscInt shapeCode = globalVerticesPerCell();
     PetscCheck
     (
-        verticesPerCell > 0, mesh.comm, PETSC_ERR_SUP,
-        "HDF5 writer needs one cell shape per grid"
+        shapeCode != -2 && shapeCode != 0, mesh.comm, PETSC_ERR_SUP,
+        "HDF5 writer supports uniform or mixed triangle/quad/hex/wedge meshes"
     );
+    const bool mixedShapes = (shapeCode < 0);
+    const PetscInt verticesPerCell = mixedShapes ? 0 : shapeCode;
 
     const int rank   = static_cast<int>(PetscGlobalRank);
     const int nRanks = static_cast<int>(PetscGlobalSize);
     const hid_t htype = useDouble ? H5T_NATIVE_DOUBLE : H5T_NATIVE_FLOAT;
-    const bool haveExtra = (waveMoments != nullptr && particleMoments != nullptr
-                            && cellRank != nullptr);
 
     //- Owned cells: ordered vertices, VTK type, cell centroid and the six
     //- output fields.  The centroid makes the HDF5 self-sufficient for the
@@ -218,9 +218,6 @@ PetscErrorCode HdfWriter::write
     std::vector<std::vector<PetscInt>> cells;
     std::vector<double> centers;               // 3 values per cell
     std::vector<double> field;                 // 6 values per cell
-    std::vector<double> waveField;             // 5 values per cell (audit)
-    std::vector<double> partField;             // 5 values per cell (audit)
-    std::vector<PetscInt> rankField;           // 1 value per cell (audit)
     std::vector<PetscInt> uniq;                // mesh vertex ids, first seen
     std::unordered_map<PetscInt, int> v2u;
 
@@ -232,7 +229,7 @@ PetscErrorCode HdfWriter::write
         PetscCall(mesh.orderedCellVertices(c, verts));
         PetscCheck
         (
-            static_cast<PetscInt>(verts.size()) == verticesPerCell,
+            mixedShapes || static_cast<PetscInt>(verts.size()) == verticesPerCell,
             mesh.comm, PETSC_ERR_SUP,
             "HDF5 writer needs one cell shape per grid"
         );
@@ -269,30 +266,6 @@ PetscErrorCode HdfWriter::write
         field.push_back(static_cast<double>(T));
         field.push_back(static_cast<double>(rho*gas.R*T));
 
-        //- Audit fields: the wave and particle moments of the same cell
-        //- (U_W = U - U_P; both are written as five primitives each) and the
-        //- owning rank.
-        if (haveExtra)
-        {
-            const auto put5 = [this](const ConservedState& conservedState, std::vector<double>& out)
-            {
-                PrimitiveState q;
-                if (conservedToPrimitive(conservedState, gas, q))
-                {
-                    out.push_back(static_cast<double>(q.rho));
-                    out.push_back(static_cast<double>(q.U.x));
-                    out.push_back(static_cast<double>(q.U.y));
-                    out.push_back(static_cast<double>(q.U.z));
-                    out.push_back(static_cast<double>(q.T));
-                }
-                else
-                {
-                    out.insert(out.end(), {0.0, 0.0, 0.0, 0.0, 0.0});
-                }
-            };            put5((*waveMoments)[c], waveField);
-            put5((*particleMoments)[c], partField);
-            rankField.push_back((*cellRank)[c]);
-        }
     }
 
     const PetscInt nLocalCells = static_cast<PetscInt>(cells.size());
@@ -314,6 +287,37 @@ PetscErrorCode HdfWriter::write
         nCellsTotal += cellCounts[static_cast<std::size_t>(r)];
     }
     const PetscInt myCellOffset = cellOffset[static_cast<std::size_t>(rank)];
+
+    //- Mixed-topology connectivity: XDMF Mixed stores, per cell, the topology
+    //- type id followed by its node ids.  Allocate one contiguous global slab
+    //- per rank in flattened connectivity ordering.
+    PetscInt nLocalConn = 0;
+    PetscInt myConnOffset = 0;
+    PetscInt nConnTotal = 0;
+    if (mixedShapes)
+    {
+        for (const auto& verts : cells)
+        {
+            nLocalConn += 1 + static_cast<PetscInt>(verts.size());
+        }
+        std::vector<PetscInt> connCounts(static_cast<std::size_t>(nRanks), 0);
+        std::vector<PetscInt> connOffset(static_cast<std::size_t>(nRanks), 0);
+        PetscCallMPI(MPI_Allgather
+        (
+            &nLocalConn, 1, MPIU_INT,
+            connCounts.data(), 1, MPIU_INT, mesh.comm
+        ));
+        for (int r = 0; r < nRanks; ++r)
+        {
+            connOffset[static_cast<std::size_t>(r)] = nConnTotal;
+            nConnTotal += connCounts[static_cast<std::size_t>(r)];
+        }
+        myConnOffset = connOffset[static_cast<std::size_t>(rank)];
+    }
+    else
+    {
+        nConnTotal = nCellsTotal * verticesPerCell;
+    }
 
     //- Global node numbering.  Rank 0 walks the ranks in order and hands out
     //- ids to previously unseen coordinates, so every rank owns one contiguous
@@ -622,25 +626,86 @@ PetscErrorCode HdfWriter::write
         WPD_H5CALL(H5Dclose(set));
     }
 
-    //- Cells: connectivity and the six fields.  The cell type is not stored:
-    //- the XDMF topology element already names it, so nothing reads a
-    //- per-cell type array.
+    //- Cells: connectivity and the six fields.
     {
-        const hsize_t cdims[2] =
-        {
-            static_cast<hsize_t>(nCellsTotal), static_cast<hsize_t>(verticesPerCell)
-        };
-        const hsize_t cchunk[2] =
-        {
-            std::min<hsize_t>(static_cast<hsize_t>(nCellsTotal)
-                              ? static_cast<hsize_t>(nCellsTotal) : 1, 65536),
-            static_cast<hsize_t>(verticesPerCell)
-        };
         hid_t setConn = -1;
-        PetscCall(createSet
-        (
-            "/Cells/Connectivity", H5T_NATIVE_INT32, 2, cdims, cchunk, setConn
-        ));
+        if (mixedShapes)
+        {
+            const hsize_t cdims[1] = {static_cast<hsize_t>(nConnTotal)};
+            const hsize_t cchunk[1] =
+            {
+                std::min<hsize_t>(static_cast<hsize_t>(nConnTotal)
+                                  ? static_cast<hsize_t>(nConnTotal) : 1, 65536)
+            };
+            PetscCall(createSet
+            (
+                "/Cells/Connectivity", H5T_NATIVE_INT32, 1,
+                cdims, cchunk, setConn
+            ));
+
+            std::vector<int32_t> conn;
+            conn.reserve(static_cast<std::size_t>(nLocalConn));
+            for (const auto& verts : cells)
+            {
+                //- XDMF Mixed record starts with the topology type id:
+                //- Triangle=4, Quadrilateral=5, Wedge=8, Hexahedron=9.
+                const PetscInt n = static_cast<PetscInt>(verts.size());
+                const PetscInt typeId = (mesh.dim == 2)
+                    ? (n == 3 ? 4 : 5)
+                    : (n == 6 ? 8 : 9);
+                conn.push_back(static_cast<int32_t>(typeId));
+                for (const PetscInt v : verts)
+                {
+                    const int u = v2u.at(v);
+                    conn.push_back(static_cast<int32_t>(
+                        myGid[static_cast<std::size_t>(u)]));
+                }
+            }
+            const hsize_t cstart[1] = {static_cast<hsize_t>(myConnOffset)};
+            const hsize_t ccount[1] = {static_cast<hsize_t>(nLocalConn)};
+            writeSlab(setConn, H5T_NATIVE_INT32, 1, cstart, ccount, conn.data());
+        }
+        else
+        {
+            const hsize_t cdims[2] =
+            {
+                static_cast<hsize_t>(nCellsTotal),
+                static_cast<hsize_t>(verticesPerCell)
+            };
+            const hsize_t cchunk[2] =
+            {
+                std::min<hsize_t>(static_cast<hsize_t>(nCellsTotal)
+                                  ? static_cast<hsize_t>(nCellsTotal) : 1, 65536),
+                static_cast<hsize_t>(verticesPerCell)
+            };
+            PetscCall(createSet
+            (
+                "/Cells/Connectivity", H5T_NATIVE_INT32, 2,
+                cdims, cchunk, setConn
+            ));
+
+            std::vector<int32_t> conn
+            (
+                static_cast<std::size_t>(nLocalCells*verticesPerCell)
+            );
+            for (PetscInt i = 0; i < nLocalCells; ++i)
+            {
+                const auto& verts = cells[static_cast<std::size_t>(i)];
+                for (PetscInt k = 0; k < verticesPerCell; ++k)
+                {
+                    const int u = v2u.at(verts[static_cast<std::size_t>(k)]);
+                    conn[static_cast<std::size_t>(i*verticesPerCell + k)] =
+                        myGid[static_cast<std::size_t>(u)];
+                }
+            }
+            const hsize_t cstart[2] = {static_cast<hsize_t>(myCellOffset), 0};
+            const hsize_t ccount[2] =
+            {
+                static_cast<hsize_t>(nLocalCells),
+                static_cast<hsize_t>(verticesPerCell)
+            };
+            writeSlab(setConn, H5T_NATIVE_INT32, 2, cstart, ccount, conn.data());
+        }
 
         const hsize_t tdims[1] = {static_cast<hsize_t>(nCellsTotal)};
         const hsize_t tchunk[1] =
@@ -659,29 +724,7 @@ PetscErrorCode HdfWriter::write
                 htype, 1, tdims, tchunk, sets[f]
             ));
         }
-        std::vector<int32_t> conn
-        (
-            static_cast<std::size_t>(nLocalCells*verticesPerCell)
-        );
         std::vector<double> fbuf(static_cast<std::size_t>(nLocalCells));
-
-        for (PetscInt i = 0; i < nLocalCells; ++i)
-        {
-            const auto& verts = cells[static_cast<std::size_t>(i)];
-            for (PetscInt k = 0; k < verticesPerCell; ++k)
-            {
-                const int u = v2u.at(verts[static_cast<std::size_t>(k)]);
-                conn[static_cast<std::size_t>(i*verticesPerCell + k)] =
-                    myGid[static_cast<std::size_t>(u)];
-            }
-        }
-
-        const hsize_t cstart[2] = {static_cast<hsize_t>(myCellOffset), 0};
-        const hsize_t ccount[2] =
-        {
-            static_cast<hsize_t>(nLocalCells), static_cast<hsize_t>(verticesPerCell)
-        };
-        writeSlab(setConn, H5T_NATIVE_INT32, 2, cstart, ccount, conn.data());
 
         const hsize_t tstart[1] = {static_cast<hsize_t>(myCellOffset)};
         const hsize_t tcount[1] = {static_cast<hsize_t>(nLocalCells)};
@@ -705,86 +748,6 @@ PetscErrorCode HdfWriter::write
                 ptr = static_cast<const void*>(tmp.data());
             }
             writeSlab(sets[f], htype, 1, tstart, tcount, ptr);
-        }
-
-        //- Audit fields (auditBadCells runs): U_W, U_P primitives and the
-        //- owning rank of every cell.  Written with the same hyperslab
-        //- pattern as the six main fields.
-        if (haveExtra)
-        {
-            //- Slab writer for one per-cell double field; the dataset must
-            //- already be created (PetscCall cannot cross the lambda).
-            auto writeCellDoubles = [&](hid_t s,
-                                        const std::vector<double>& vals)
-            {
-                std::vector<double> fb(static_cast<std::size_t>(nLocalCells));
-                for (PetscInt i = 0; i < nLocalCells; ++i)
-                {
-                    fb[static_cast<std::size_t>(i)] =
-                        vals[static_cast<std::size_t>(i)];
-                }
-                std::vector<float> tmp;
-                const void* ptr = nullptr;
-                if (useDouble)
-                {
-                    ptr = static_cast<const void*>(fb.data());
-                }
-                else if (nLocalCells > 0)
-                {
-                    tmp.assign(fb.begin(), fb.end());
-                    ptr = static_cast<const void*>(tmp.data());
-                }
-                writeSlab(s, htype, 1, tstart, tcount, ptr);
-            };
-
-            const char* wnames[5] = {"rhoW", "uW", "vW", "wW", "TW"};
-            const char* pnames[5] = {"rhoP", "uP", "vP", "wP", "TP"};
-            for (int f = 0; f < 5; ++f)
-            {
-                //- waveField/partField hold 5 values per cell, already in
-                //- dataset order: strip the interleave into one field.
-                std::vector<double> col(static_cast<std::size_t>(nLocalCells));
-                for (PetscInt i = 0; i < nLocalCells; ++i)
-                {
-                    col[static_cast<std::size_t>(i)] =
-                        waveField[static_cast<std::size_t>(5*i + f)];
-                }
-                hid_t s = -1;
-                PetscCall(createSet
-                (
-                    (std::string("/Fields/") + wnames[f]).c_str(),
-                    htype, 1, tdims, tchunk, s
-                ));
-                writeCellDoubles(s, col);
-                WPD_H5CALL(H5Dclose(s));
-
-                for (PetscInt i = 0; i < nLocalCells; ++i)
-                {
-                    col[static_cast<std::size_t>(i)] =
-                        partField[static_cast<std::size_t>(5*i + f)];
-                }
-                PetscCall(createSet
-                (
-                    (std::string("/Fields/") + pnames[f]).c_str(),
-                    htype, 1, tdims, tchunk, s
-                ));
-                writeCellDoubles(s, col);
-                WPD_H5CALL(H5Dclose(s));
-            }
-
-            hid_t sRank = -1;
-            PetscCall(createSet
-            (
-                "/Fields/rank", H5T_NATIVE_INT32, 1, tdims, tchunk, sRank
-            ));
-            std::vector<int32_t> rb(static_cast<std::size_t>(nLocalCells));
-            for (PetscInt i = 0; i < nLocalCells; ++i)
-            {
-                rb[static_cast<std::size_t>(i)] = static_cast<int32_t>(
-                    rankField[static_cast<std::size_t>(i)]);
-            }
-            writeSlab(sRank, H5T_NATIVE_INT32, 1, tstart, tcount, rb.data());
-            WPD_H5CALL(H5Dclose(sRank));
         }
 
         //- Cell centroids (N x 3), always float64: the Python post-processing
@@ -840,7 +803,8 @@ PetscErrorCode HdfWriter::write
             (
                 "/Info/npe", H5T_NATIVE_INT32, 1, one, nullptr, setVerticesPerCell
             ));
-            const int32_t vVerticesPerCell = static_cast<int32_t>(verticesPerCell);
+            const int32_t vVerticesPerCell = static_cast<int32_t>(
+                mixedShapes ? -1 : verticesPerCell);
             writeSlab(setVerticesPerCell, H5T_NATIVE_INT32, 1, istart, icount, &vVerticesPerCell);
             WPD_H5CALL(H5Dclose(setVerticesPerCell));
             WPD_H5CALL(H5Gclose(grpInfo));
@@ -991,35 +955,56 @@ PetscErrorCode HdfWriter::write
         //- Also drop any record carrying this time: two grids at the same XDMF
         //- time are collapsed by ParaView into an empty dataset, so the index
         //- must keep one grid per distinct time.
-        std::vector<std::array<std::string, 6>> rows;
+        std::vector<std::array<std::string, 7>> rows;
         {
             std::ifstream in(indexPath);
-            double tt = 0;
-            int parsedCellCount = 0, parsedNodeCount = 0;
-            int parsedVerticesPerCell = 0, parsedDim = 0;
-            std::string fn;
-            while
-            (
-                in >> tt >> parsedCellCount >> parsedNodeCount
-                   >> parsedVerticesPerCell >> parsedDim >> fn
-            )
+            std::string line;
+            while (std::getline(in, line))
             {
+                std::istringstream ls(line);
+                double parsedTime = 0.0;
+                int parsedCellCount = 0, parsedNodeCount = 0;
+                int parsedVerticesPerCell = 0, parsedDim = 0;
+                std::string tok, fn;
+                if (!(ls >> parsedTime >> parsedCellCount >> parsedNodeCount
+                         >> parsedVerticesPerCell >> parsedDim >> tok))
+                {
+                    continue;
+                }
+                long long parsedConnSize = 0;
+                if (ls >> fn)
+                {
+                    //- Seven-field record: time cells nodes npe dim connSize file
+                    try { parsedConnSize = std::stoll(tok); }
+                    catch (...) { continue; }
+                }
+                else
+                {
+                    //- Legacy six-field record: time cells nodes npe dim file
+                    fn = tok;
+                    parsedConnSize = (parsedVerticesPerCell > 0)
+                        ? static_cast<long long>(parsedCellCount)
+                          * parsedVerticesPerCell : 0;
+                }
                 if (fn == path.filename().string()) continue;
-                if (tt == time) continue;
+                if (parsedTime == time) continue;
                 rows.push_back
                 (
                     {
-                        timeStamp(tt), std::to_string(parsedCellCount),
+                        timeStamp(parsedTime), std::to_string(parsedCellCount),
                         std::to_string(parsedNodeCount),
                         std::to_string(parsedVerticesPerCell),
-                        std::to_string(parsedDim), fn
+                        std::to_string(parsedDim),
+                        std::to_string(parsedConnSize), fn
                     }
                 );
             }
         }
         rows.push_back({timeStamp(time), std::to_string(nCellsTotal),
-                        std::to_string(nNodesTotal), std::to_string(verticesPerCell),
-                        std::to_string(mesh.dim), path.filename().string()});
+                        std::to_string(nNodesTotal),
+                        std::to_string(mixedShapes ? -1 : verticesPerCell),
+                        std::to_string(mesh.dim), std::to_string(nConnTotal),
+                        path.filename().string()});
 
         const std::string indexTmp = indexPath + ".tmp";
         {
@@ -1027,7 +1012,8 @@ PetscErrorCode HdfWriter::write
             for (const auto& r : rows)
             {
                 idx << r[0] << ' ' << r[1] << ' ' << r[2] << ' '
-                    << r[3] << ' ' << r[4] << ' ' << r[5] << '\n';
+                    << r[3] << ' ' << r[4] << ' ' << r[5] << ' '
+                    << r[6] << '\n';
             }
             idx.flush();
             if (!idx.good()) indexOk = 0;
@@ -1056,20 +1042,24 @@ PetscErrorCode HdfWriter::write
             << "\" GridType=\"Collection\" CollectionType=\"Temporal\">\n";
         for (const auto& r : rows)
         {
+            const int rowNpe = std::stoi(r[3]);
+            const int rowDim = std::stoi(r[4]);
+            const bool rowMixed = (rowNpe < 0);
             xml << "      <Grid Name=\"t" << r[0] << "\" GridType=\"Uniform\">\n"
                 << "        <Time Value=\"" << r[0] << "\"/>\n"
                 << "        <Topology TopologyType=\""
-                << xdmfTopology(std::stoi(r[3]), std::stoi(r[4]))
+                << (rowMixed ? "Mixed" : xdmfTopology(rowNpe, rowDim))
                 << "\" NumberOfElements=\"" << r[1] << "\">\n"
-                << "          <DataItem Dimensions=\"" << r[1] << ' ' << r[3]
+                << "          <DataItem Dimensions=\""
+                << (rowMixed ? r[5] : (r[1] + " " + r[3]))
                 << "\" NumberType=\"Int\" Precision=\"4\" Format=\"HDF\">"
-                << r[5] << ":/Cells/Connectivity</DataItem>\n"
+                << r[6] << ":/Cells/Connectivity</DataItem>\n"
                 << "        </Topology>\n"
                 << "        <Geometry GeometryType=\"XYZ\">\n"
                 << "          <DataItem Dimensions=\"" << r[2]
                 << " 3\" NumberType=\"Float\" Precision=\"" << fprec
                 << "\" Format=\"HDF\">"
-                << r[5] << ":/Points/XYZ</DataItem>\n"
+                << r[6] << ":/Points/XYZ</DataItem>\n"
                 << "        </Geometry>\n";
             const char* names[6] = {"rho", "u", "v", "w", "T", "p"};
             for (const char* n : names)
@@ -1079,31 +1069,7 @@ PetscErrorCode HdfWriter::write
                     << "          <DataItem Dimensions=\"" << r[1]
                     << "\" NumberType=\"Float\" Precision=\"" << fprec
                     << "\" Format=\"HDF\">"
-                    << r[5] << ":/Fields/" << n << "</DataItem>\n"
-                    << "        </Attribute>\n";
-            }
-            if (haveExtra)
-            {
-                const char* extra[10] =
-                {
-                    "rhoW", "uW", "vW", "wW", "TW",
-                    "rhoP", "uP", "vP", "wP", "TP"
-                };
-                for (const char* n : extra)
-                {
-                    xml << "        <Attribute Name=\"" << n
-                        << "\" AttributeType=\"Scalar\" Center=\"Cell\">\n"
-                        << "          <DataItem Dimensions=\"" << r[1]
-                        << "\" NumberType=\"Float\" Precision=\"" << fprec
-                        << "\" Format=\"HDF\">"
-                        << r[5] << ":/Fields/" << n << "</DataItem>\n"
-                        << "        </Attribute>\n";
-                }
-                xml << "        <Attribute Name=\"rank\" "
-                    << "AttributeType=\"Scalar\" Center=\"Cell\">\n"
-                    << "          <DataItem Dimensions=\"" << r[1]
-                    << "\" NumberType=\"Int\" Precision=\"4\" Format=\"HDF\">"
-                    << r[5] << ":/Fields/rank</DataItem>\n"
+                    << r[6] << ":/Fields/" << n << "</DataItem>\n"
                     << "        </Attribute>\n";
             }
             xml << "      </Grid>\n";

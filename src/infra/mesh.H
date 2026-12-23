@@ -156,6 +156,13 @@ public:
         std::vector<PetscInt>& verts
     ) const;
 
+    //- Read-only sampling decomposition for the Rust particle backend.
+    const std::vector<std::vector<CellSampleSimplex>>&
+    particleSampleSimplexes() const
+    {
+        return cellSampleSimplexes;
+    }
+
 private:
 
     PetscErrorCode buildConnectivity();

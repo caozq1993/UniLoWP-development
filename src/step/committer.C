@@ -25,7 +25,7 @@ PetscErrorCode Committer::apply
     Real& minRho    = result.update.minRho;
     PetscInt& nEmptiedCells      = result.update.emptiedCells;
     PetscInt& nVacuumProjectedCells      = result.update.vacuumProjectedCells;
-    PetscInt& nPositivityFallback  = result.update.positivityFallback;
+    result.update.positivityFallback = 0;
 
     //- Empty or non-realizable cells are replaced by their particle moments
     //- and the discarded mass/energy is booked.  No density threshold is used.
@@ -46,10 +46,21 @@ PetscErrorCode Committer::apply
         maxDrhoU = std::max(maxDrhoU, mag(inc.rhoU));
         maxDrhoE = std::max(maxDrhoE, std::fabs(inc.rhoE));
 
-        //- A strictly empty state carries no primitive moments.  Keep the
-        //- particle representation when it is realizable and book the
-        //- difference.  There is no density threshold: every positive,
-        //- realizable state proceeds to the ordinary positivity check.
+        //- A quiet cell in its exact zero background is an algebraic zero
+        //- state, not a failed update.  Keep it untouched without booking a
+        //- vacuum projection; a real incoming flux will make w non-zero and
+        //- follow the ordinary activation/update path below.
+        if (state.cellMode[c] == CellMode::QuietBackground
+            && isExactVacuum(w)
+            && isExactVacuum(state.backgroundState[c]))
+        {
+            continue;
+        }
+
+        //- A strictly empty state carries no primitive moments.  The new
+        //- face-symmetric realizability limiter (wave + parcel flux) must
+        //- keep every positive-density update resolvable; no particle-moment
+        //- projection (U:=P) is allowed because it is non-conservative.
         if (!(w.rho > 0))
         {
             PetscCheck
@@ -63,48 +74,74 @@ PetscErrorCode Committer::apply
                 static_cast<double>(mesh.cellCenter[c].z),
                 static_cast<double>(w.rho)
             );
-            const Real V = mesh.cellVolume[c];
+            PetscCheck
+            (
+                isExactVacuum(w), mesh.comm, PETSC_ERR_FP,
+                "applyIncrement: step %d cell %d rho=0 but non-zero "
+                "momentum/energy after Eq.(51): rhoU=(%.6e,%.6e,%.6e) rhoE=%.6e",
+                static_cast<int>(step), static_cast<int>(c),
+                static_cast<double>(w.rhoU.x), static_cast<double>(w.rhoU.y),
+                static_cast<double>(w.rhoU.z), static_cast<double>(w.rhoE)
+            );
             ++nEmptiedCells;
-            const ConservedState& P = particleMoments[c];
-            const bool okP = (P.rho > 0) && temperatureResolvable(P);
-            result.vacuumLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;
-            result.vacuumLedgerEnergy += (w.rhoE - (okP ? P.rhoE : Real(0)))*V;
-            w = okP ? P : ConservedState();
-            ++nVacuumProjectedCells;
             continue;
         }
 
-        //- B4: the symmetric positivity limiter keeps the wave update inside
-        //- the realizable set, so this branch should stay empty.  If the
-        //- limiter could not restore positivity the wave content of the cell
-        //- is not representable; keep the particle moments and book the
-        //- discarded part, exactly as for a vacuum cell.
-        if (!temperatureResolvable(w))
+        //- B4 must leave a strictly positive internal energy in every
+        //- resolved cell; a failure is a limiter defect, not an invitation
+        //- to discard mass/energy into a projection ledger.
+        PetscCheck
+        (
+            temperatureResolvable(w), mesh.comm, PETSC_ERR_FP,
+            "applyIncrement: step %d cell %d centre (%.4e,%.4e,%.4e) "
+            "left eInt=%.6e after Eq.(51) despite the face-symmetric "
+            "realizability limiter (rho=%.6e rhoE=%.6e)",
+            static_cast<int>(step), static_cast<int>(c),
+            static_cast<double>(mesh.cellCenter[c].x),
+            static_cast<double>(mesh.cellCenter[c].y),
+            static_cast<double>(mesh.cellCenter[c].z),
+            static_cast<double>(internalEnergyDensity(w)),
+            static_cast<double>(w.rho), static_cast<double>(w.rhoE)
+        );
+    }
+
+    //- Automatic quiet-background activation: a quiet cell leaves its exact
+    //- background only when a net active-neighbour flux changes its conserved
+    //- state above the internal roundoff floor, or when a parcel crosses into
+    //- it.  Activation does not modify the conserved state, so it is exactly
+    //- conservative; the next source pass seeds particles from this state.
+    PetscInt nActivated = 0;
+    for (PetscInt c = 0; c < mesh.nCells; ++c)
+    {
+        if (!mesh.isOwned(c)) continue;
+        if (state.cellMode[c] != CellMode::QuietBackground) continue;
+        const ConservedState& w  = state.total[c];
+        const ConservedState& bg = state.backgroundState[c];
+        const ConservedState& P  = particleMoments[c];
+        const Real V = mesh.cellVolume[c];
+        Real measure = 0;
+        if (state.backgroundMassScale[c] > VSMALL_)
         {
-            const Real V = mesh.cellVolume[c];
-            const ConservedState& P = particleMoments[c];
-            const bool okP = (P.rho > 0) && temperatureResolvable(P);
-            WARN
-            (
-                "applyIncrement: step %d cell %d centre (%.4e,%.4e,%.4e) "
-                "left eInt=%.6e after Eq.(51) despite the B4 limiter; "
-                "projecting to the particle moments "
-                "(P.rho=%.6e P.rhoE=%.6e resolvable=%d)",
-                static_cast<int>(step), static_cast<int>(c),
-                static_cast<double>(mesh.cellCenter[c].x),
-                static_cast<double>(mesh.cellCenter[c].y),
-                static_cast<double>(mesh.cellCenter[c].z),
-                static_cast<double>(w.rhoE - 0.5*magSqr(w.rhoU)/w.rho),
-                static_cast<double>(P.rho),
-                static_cast<double>(P.rhoE),
-                static_cast<int>(temperatureResolvable(P))
-            );
-            result.vacuumLedgerMass   += (w.rho  - (okP ? P.rho  : Real(0)))*V;
-            result.vacuumLedgerEnergy += (w.rhoE - (okP ? P.rhoE : Real(0)))*V;
-            w = okP ? P : ConservedState();
-            ++nVacuumProjectedCells;
-            ++nPositivityFallback;
-            continue;
+            const Real M = state.backgroundMassScale[c];
+            measure = std::max(measure, std::fabs(w.rho - bg.rho)*V/M);
+            measure = std::max(measure, P.rho*V/M);
+        }
+        if (state.backgroundMomentumScale[c] > VSMALL_)
+        {
+            const Real Pscale = state.backgroundMomentumScale[c];
+            measure = std::max(measure, mag(w.rhoU - bg.rhoU)*V/Pscale);
+            measure = std::max(measure, mag(P.rhoU)*V/Pscale);
+        }
+        if (state.backgroundEnergyScale[c] > VSMALL_)
+        {
+            const Real Escale = state.backgroundEnergyScale[c];
+            measure = std::max(measure, std::fabs(w.rhoE - bg.rhoE)*V/Escale);
+            measure = std::max(measure, std::fabs(P.rhoE)*V/Escale);
+        }
+        if (measure >= Real(1))
+        {
+            state.cellMode[c] = CellMode::Active;
+            ++nActivated;
         }
     }
 
@@ -141,11 +178,14 @@ PetscErrorCode Committer::apply
     (
         2, "[solver] applyIncrement Eq.(51): max|drho|=%.3e "
         "max|drhoU|=%.3e max|drhoE|=%.3e minRho=%.3e "
-        "emptied=%d vacuumProj(local)=%d positivityFallback(total)=%d",
+        "emptied=%d vacuumProj(local)=%d positivityFallback(total)=%d "
+        "activated=%d",
         static_cast<double>(maxDrho), static_cast<double>(maxDrhoU),
         static_cast<double>(maxDrhoE),
         static_cast<double>(minRho), static_cast<int>(nEmptiedCells),
-        static_cast<int>(nVacuumProjectedCells), static_cast<int>(nPositivityFallback)
+        static_cast<int>(nVacuumProjectedCells),
+        static_cast<int>(result.update.positivityFallback),
+        static_cast<int>(nActivated)
     );
 
     return PETSC_SUCCESS;
