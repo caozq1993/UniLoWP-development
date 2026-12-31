@@ -1,0 +1,18 @@
+# Build products
+build/
+unilowp_asan
+*.o
+*.d
+
+# Run logs (regenerated on every run)
+log.*
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
